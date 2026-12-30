@@ -149,6 +149,8 @@ pub struct FleetSessionSpec {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FleetRequest {
     pub sessions: Vec<FleetSessionSpec>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent_session: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +163,8 @@ pub struct FleetItemResult {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
 }
@@ -680,6 +684,7 @@ pub async fn spawn_fleet(hub: &Arc<PtyHub>, req: &FleetRequest, owner: String) -
                             session_id: String::new(),
                             name: launch.name,
                             dir: launch.dir,
+                            worker: String::new(),
                             error: e.to_string(),
                         };
                     }
@@ -694,6 +699,7 @@ pub async fn spawn_fleet(hub: &Arc<PtyHub>, req: &FleetRequest, owner: String) -
                         session_id: info.id,
                         name: info.launch.name,
                         dir: info.launch.dir,
+                        worker: info.worker,
                         error: String::new(),
                     }
                 }
@@ -703,6 +709,7 @@ pub async fn spawn_fleet(hub: &Arc<PtyHub>, req: &FleetRequest, owner: String) -
                     session_id: String::new(),
                     name: launch.name,
                     dir: launch.dir,
+                    worker: String::new(),
                     error: e.to_string(),
                 },
             }
@@ -771,6 +778,7 @@ mod tests {
                         worktree: None,
                     },
                 ],
+                ..Default::default()
             },
             String::new(),
         )

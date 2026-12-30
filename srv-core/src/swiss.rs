@@ -758,7 +758,23 @@ pub async fn run_web_cli(args: &[String]) -> Result<()> {
     // 2. Standalone PTY Worker + optional Admin Provisioner Daemon (`--worker-socket`)
     if let Some(wsock) = worker_socket {
         let hub = PtyHub::new(default_home_dir());
-        let _wh = spawn_worker_unix(wsock.clone(), hub).await?;
+        let _wh = spawn_worker_unix(wsock.clone(), hub.clone()).await?;
+        let _ch = if let Some(ctrl_env) = std::env::var_os("SRV_WEB_CONTROL") {
+            let cp = PathBuf::from(ctrl_env);
+            if !cp.as_os_str().is_empty() && cp != wsock {
+                let h = spawn_worker_unix(cp.clone(), hub.clone()).await?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&cp, std::fs::Permissions::from_mode(0o600));
+                }
+                Some(h)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let _ah = if let Some(asock) = admin_socket {
             Some(spawn_admin_unix(asock, Arc::new(LinuxProvisioner::default())).await?)
         } else {

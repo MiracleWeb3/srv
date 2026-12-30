@@ -19,7 +19,7 @@ use crate::ansi::clean;
 use crate::dirs::{list_dirs, list_files, preview_file, resolve_target_path, write_file_atomic};
 use crate::exec_engine::{run_exec_request, ExecAPIRequest};
 use crate::files::{build_merkle_manifest, surgical_replace, ShardedHashCache};
-use crate::grants::{now_unix, random_hex, resolve_allowed_path};
+use crate::grants::{now_unix, random_hex, resolve_allowed_path, valid_worker_id};
 use crate::proc_stats::read_system_stats_cached;
 use crate::screen::{build_wire_frame, StreamClientState};
 use crate::sound_packs::{list_sound_packs, serve_pack_clip};
@@ -70,6 +70,8 @@ pub struct LaunchSpec {
     pub effort: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent_session: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +493,7 @@ impl PtyHub {
         set_nonblocking(master)?;
         set_nonblocking(read_fd)?;
 
+        let id = random_hex(16);
         let c_prog = CString::new(prog.as_str())?;
         let mut c_args: Vec<CString> = Vec::with_capacity(argv.len() + 1);
         c_args.push(c_prog.clone());
@@ -500,6 +503,41 @@ impl PtyHub {
         let mut c_ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         c_ptrs.push(std::ptr::null());
         let c_dir = CString::new(work_dir.to_string_lossy().as_bytes())?;
+        let c_term_k = CString::new("TERM").unwrap();
+        let c_term_v = CString::new("xterm-256color").unwrap();
+        let c_path_k = CString::new("PATH").unwrap();
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        let mut path_parts: Vec<String> = Vec::new();
+        for extra in [
+            self.home.join(".local/bin"),
+            self.home.join(".cargo/bin"),
+            self.home.join(".opencode/bin"),
+            self.home.join(".npm-global/bin"),
+            PathBuf::from("/usr/local/lib/srv-web/agents"),
+        ] {
+            let s = extra.to_string_lossy().into_owned();
+            if extra.is_dir() && !cur_path.split(':').any(|p| p == s) && !path_parts.contains(&s) {
+                path_parts.push(s);
+            }
+        }
+        if !cur_path.is_empty() {
+            path_parts.push(cur_path);
+        }
+        let c_path_v = CString::new(path_parts.join(":")).ok();
+        let c_sid_k = CString::new("SRV_SESSION_ID").unwrap();
+        let c_sid_v = CString::new(id.as_str())?;
+        let c_owner_k = CString::new("SRV_SESSION_OWNER").unwrap();
+        let c_owner_v = if !owner.is_empty() {
+            Some(CString::new(owner.as_str())?)
+        } else {
+            None
+        };
+        let c_parent_k = CString::new("SRV_PARENT_SESSION_ID").unwrap();
+        let c_parent_v = if !spec.parent_session.is_empty() {
+            Some(CString::new(spec.parent_session.as_str())?)
+        } else {
+            None
+        };
 
         let pid = unsafe { libc::fork() };
         if pid < 0 {
@@ -525,9 +563,25 @@ impl PtyHub {
                     libc::close(slave);
                 }
                 let _ = libc::chdir(c_dir.as_ptr());
-                let term_k = CString::new("TERM").unwrap();
-                let term_v = CString::new("xterm-256color").unwrap();
-                libc::setenv(term_k.as_ptr(), term_v.as_ptr(), 1);
+                let prev_umask = libc::umask(0o022);
+                if prev_umask != 0o077 {
+                    libc::umask(prev_umask);
+                }
+                libc::setenv(c_term_k.as_ptr(), c_term_v.as_ptr(), 1);
+                if let Some(ref v) = c_path_v {
+                    libc::setenv(c_path_k.as_ptr(), v.as_ptr(), 1);
+                }
+                libc::setenv(c_sid_k.as_ptr(), c_sid_v.as_ptr(), 1);
+                if let Some(ref v) = c_owner_v {
+                    libc::setenv(c_owner_k.as_ptr(), v.as_ptr(), 1);
+                } else {
+                    libc::unsetenv(c_owner_k.as_ptr());
+                }
+                if let Some(ref v) = c_parent_v {
+                    libc::setenv(c_parent_k.as_ptr(), v.as_ptr(), 1);
+                } else {
+                    libc::unsetenv(c_parent_k.as_ptr());
+                }
                 libc::execvp(c_prog.as_ptr(), c_ptrs.as_ptr());
                 libc::_exit(127);
             }
@@ -538,7 +592,6 @@ impl PtyHub {
             libc::close(slave);
         }
 
-        let id = random_hex(16);
         let now = now_millis();
         let info = SessionInfo {
             launch: spec.clone(),
@@ -686,6 +739,129 @@ impl PtyHub {
             false
         }
     }
+
+    /// Resolves `(parent_session_id, owner)` for a Unix socket caller PID by walking its
+    /// kernel-verified ancestor PID chain against active PTY sessions, with a fallback to
+    /// `/proc/<pid>/environ` (`SRV_SESSION_ID` / `SRV_SESSION_OWNER`) for reparented children.
+    pub fn resolve_caller_session(&self, peer_pid: i32) -> Option<(String, String)> {
+        if peer_pid <= 1 || peer_pid == std::process::id() as i32 {
+            return None;
+        }
+        let pid_map: HashMap<i32, (String, String)> = {
+            let g = self.sessions.read().unwrap();
+            g.values()
+                .filter(|s| s.child_pid > 0)
+                .map(|s| (s.child_pid, (s.id.clone(), s.owner.clone())))
+                .collect()
+        };
+
+        if !pid_map.is_empty() {
+            let mut cur = peer_pid;
+            for _ in 0..64 {
+                if let Some(found) = pid_map.get(&cur) {
+                    return Some(found.clone());
+                }
+                let Some(ppid) = read_proc_ppid(cur) else {
+                    break;
+                };
+                if ppid <= 1 || ppid == cur {
+                    break;
+                }
+                cur = ppid;
+            }
+        }
+
+        // Fallback for detached/reparented subprocesses (setsid / nohup / double-fork)
+        let (env_sid, env_owner) = read_proc_srv_env(peer_pid);
+        if let Some(ref sid) = env_sid {
+            if let Some(sess) = self.get(sid) {
+                return Some((sess.id.clone(), sess.owner.clone()));
+            }
+        }
+        if let Some(owner) = env_owner {
+            if valid_worker_id(&owner) {
+                return Some((env_sid.unwrap_or_default(), owner));
+            }
+        }
+        None
+    }
+}
+
+fn read_proc_ppid(pid: i32) -> Option<i32> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    let after = raw.get(rparen + 1..)?.trim_start();
+    // Fields after "(comm)": state(0) ppid(1) pgrp(2) session(3) ...
+    after.split_whitespace().nth(1)?.parse::<i32>().ok()
+}
+
+fn read_proc_srv_env(pid: i32) -> (Option<String>, Option<String>) {
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return (None, None);
+    };
+    let mut sid = None;
+    let mut owner = None;
+    for entry in raw.split(|&b| b == 0) {
+        if let Some(v) = entry.strip_prefix(b"SRV_SESSION_ID=") {
+            let s = String::from_utf8_lossy(v).trim().to_string();
+            if !s.is_empty() {
+                sid = Some(s);
+            }
+        } else if let Some(v) = entry.strip_prefix(b"SRV_SESSION_OWNER=") {
+            let s = String::from_utf8_lossy(v).trim().to_string();
+            if !s.is_empty() {
+                owner = Some(s);
+            }
+        }
+    }
+    (sid, owner)
+}
+
+fn resolve_effective_owner_and_parent(
+    hub: &PtyHub,
+    viewer_hdr: &str,
+    parent_hdr: &str,
+    owner_hdr: &str,
+    body_parent: &str,
+    peer_pid: Option<i32>,
+) -> (String, String) {
+    let explicit_parent = if !body_parent.trim().is_empty() {
+        body_parent.trim()
+    } else {
+        parent_hdr.trim()
+    };
+
+    if !viewer_hdr.trim().is_empty() {
+        return (viewer_hdr.trim().to_string(), explicit_parent.to_string());
+    }
+
+    if !explicit_parent.is_empty() {
+        if let Some(parent_sess) = hub.get(explicit_parent) {
+            return (parent_sess.owner.clone(), parent_sess.id.clone());
+        }
+        let oh = owner_hdr.trim();
+        if !oh.is_empty() && valid_worker_id(oh) {
+            return (oh.to_string(), explicit_parent.to_string());
+        }
+    }
+
+    if let Some(pid) = peer_pid {
+        if let Some((psid, owner)) = hub.resolve_caller_session(pid) {
+            let parent = if !explicit_parent.is_empty() {
+                explicit_parent.to_string()
+            } else {
+                psid
+            };
+            return (owner, parent);
+        }
+    }
+
+    let oh = owner_hdr.trim();
+    if !oh.is_empty() && valid_worker_id(oh) {
+        return (oh.to_string(), explicit_parent.to_string());
+    }
+
+    (String::new(), explicit_parent.to_string())
 }
 
 fn json_resp<T: Serialize>(status: StatusCode, val: &T) -> Response<Full<Bytes>> {
@@ -749,7 +925,15 @@ fn hex_val(b: u8) -> Option<u8> {
 
 pub async fn handle_worker_request(
     hub: Arc<PtyHub>,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    handle_worker_request_with_peer(hub, req, None).await
+}
+
+pub async fn handle_worker_request_with_peer(
+    hub: Arc<PtyHub>,
     mut req: Request<Incoming>,
+    peer_pid: Option<i32>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -757,6 +941,18 @@ pub async fn handle_worker_request(
     let viewer_id = req
         .headers()
         .get("x-srv-viewer")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let parent_session_hdr = req
+        .headers()
+        .get("x-srv-parent-session")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let session_owner_hdr = req
+        .headers()
+        .get("x-srv-session-owner")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
@@ -815,10 +1011,25 @@ pub async fn handle_worker_request(
             let Ok(body) = req.into_body().collect().await else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
             };
-            let Ok(freq) = serde_json::from_slice::<FleetRequest>(&body.to_bytes()) else {
+            let Ok(mut freq) = serde_json::from_slice::<FleetRequest>(&body.to_bytes()) else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
             };
-            let resp = spawn_fleet(&hub, &freq, viewer_id).await;
+            let (effective_owner, effective_parent) = resolve_effective_owner_and_parent(
+                &hub,
+                &viewer_id,
+                &parent_session_hdr,
+                &session_owner_hdr,
+                &freq.parent_session,
+                peer_pid,
+            );
+            if !effective_parent.is_empty() {
+                for item in &mut freq.sessions {
+                    if item.launch.parent_session.trim().is_empty() {
+                        item.launch.parent_session = effective_parent.clone();
+                    }
+                }
+            }
+            let resp = spawn_fleet(&hub, &freq, effective_owner).await;
             return Ok(json_resp(StatusCode::OK, &resp));
         }
         (Method::POST, ["sessions", "ask-batch"]) => {
@@ -861,10 +1072,21 @@ pub async fn handle_worker_request(
             let Ok(body) = req.into_body().collect().await else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
             };
-            let Ok(spec) = serde_json::from_slice::<LaunchSpec>(&body.to_bytes()) else {
+            let Ok(mut spec) = serde_json::from_slice::<LaunchSpec>(&body.to_bytes()) else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
             };
-            match hub.spawn_session(spec, viewer_id) {
+            let (effective_owner, effective_parent) = resolve_effective_owner_and_parent(
+                &hub,
+                &viewer_id,
+                &parent_session_hdr,
+                &session_owner_hdr,
+                &spec.parent_session,
+                peer_pid,
+            );
+            if spec.parent_session.trim().is_empty() && !effective_parent.is_empty() {
+                spec.parent_session = effective_parent;
+            }
+            match hub.spawn_session(spec, effective_owner) {
                 Ok(sess) => return Ok(json_resp(StatusCode::OK, &sess.snapshot_info(false))),
                 Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
             }
@@ -1076,9 +1298,39 @@ pub async fn handle_worker_request(
             let Ok(body) = req.into_body().collect().await else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
             };
-            let Ok(exec_req) = serde_json::from_slice::<ExecAPIRequest>(&body.to_bytes()) else {
+            let Ok(mut exec_req) = serde_json::from_slice::<ExecAPIRequest>(&body.to_bytes()) else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
             };
+            let (effective_owner, effective_parent) = resolve_effective_owner_and_parent(
+                &hub,
+                &viewer_id,
+                &parent_session_hdr,
+                &session_owner_hdr,
+                "",
+                peer_pid,
+            );
+            if !effective_owner.is_empty() {
+                exec_req
+                    .item
+                    .env
+                    .insert("SRV_SESSION_OWNER".into(), effective_owner.clone());
+                if !effective_parent.is_empty() {
+                    exec_req
+                        .item
+                        .env
+                        .entry("SRV_SESSION_ID".into())
+                        .or_insert_with(|| effective_parent.clone());
+                }
+                for sub in &mut exec_req.commands {
+                    sub.env
+                        .insert("SRV_SESSION_OWNER".into(), effective_owner.clone());
+                    if !effective_parent.is_empty() {
+                        sub.env
+                            .entry("SRV_SESSION_ID".into())
+                            .or_insert_with(|| effective_parent.clone());
+                    }
+                }
+            }
             match run_exec_request(&hub.home, &exec_req, policy_allowed_dirs.as_deref()).await {
                 Ok(resp) => return Ok(json_resp(StatusCode::OK, &resp)),
                 Err((code, msg)) => {
@@ -1576,10 +1828,13 @@ pub async fn spawn_worker_unix(
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
+            let peer_pid = stream.peer_cred().ok().and_then(|c| c.pid());
             let io = TokioIo::new(stream);
             let h = hub.clone();
             tokio::spawn(async move {
-                let svc = service_fn(move |req| handle_worker_request(h.clone(), req));
+                let svc = service_fn(move |req| {
+                    handle_worker_request_with_peer(h.clone(), req, peer_pid)
+                });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(io, svc)
                     .with_upgrades()

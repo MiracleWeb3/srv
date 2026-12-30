@@ -264,7 +264,7 @@ impl GatewayState {
                 },
             ),
         ];
-        let Ok((st, Some(rows))) = unix_json_call::<Vec<serde_json::Value>>(
+        let Ok((st, Some(mut rows))) = unix_json_call::<Vec<serde_json::Value>>(
             &upstream,
             Method::GET,
             uri,
@@ -279,8 +279,11 @@ impl GatewayState {
         if !st.is_success() {
             return Vec::new();
         }
-        if let Viewer::FullAccessGrant { grant_id, .. } = viewer {
-            return rows
+        if viewer.is_owner_level() {
+            self.sync_upstream_session_owners(&rows);
+        }
+        match viewer {
+            Viewer::FullAccessGrant { grant_id, .. } => rows
                 .into_iter()
                 .filter(|r| {
                     r.get("id")
@@ -288,9 +291,154 @@ impl GatewayState {
                         .map(|sid| self.grant_owns_session(grant_id, sid))
                         .unwrap_or(false)
                 })
-                .collect();
+                .map(|mut r| {
+                    strip_worker_field(&mut r);
+                    r
+                })
+                .collect(),
+            Viewer::RootOwner { .. } => {
+                self.annotate_root_worker_field(&mut rows);
+                rows
+            }
+            Viewer::IsolatedGrant { .. } => rows,
         }
-        rows
+    }
+
+    pub fn sync_upstream_session_owners(&self, rows: &[serde_json::Value]) {
+        let grants_snap = self.grants.snapshot();
+        let mut to_add: Vec<(String, String)> = Vec::new();
+        {
+            let cur = self.grant_sessions.read().unwrap();
+            for row in rows {
+                let Some(sid) = row
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(owner) = row
+                    .get("worker")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if valid_worker_id(owner)
+                    && grants_snap.get(owner).is_some()
+                    && cur.get(sid).map(String::as_str) != Some(owner)
+                {
+                    to_add.push((sid.to_string(), owner.to_string()));
+                }
+            }
+        }
+        if !to_add.is_empty() {
+            let snapshot = {
+                let mut g = self.grant_sessions.write().unwrap();
+                for (sid, owner) in to_add {
+                    g.insert(sid, owner);
+                }
+                g.clone()
+            };
+            self.persist_grant_sessions(&snapshot);
+        }
+    }
+
+    pub fn annotate_root_worker_field(&self, rows: &mut [serde_json::Value]) {
+        let cur = self.grant_sessions.read().unwrap();
+        if cur.is_empty() {
+            return;
+        }
+        for row in rows {
+            let Some(obj) = row.as_object_mut() else {
+                continue;
+            };
+            let has_worker = obj
+                .get("worker")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            if has_worker {
+                continue;
+            }
+            if let Some(sid) = obj.get("id").and_then(|v| v.as_str()) {
+                if let Some(owner) = cur.get(sid) {
+                    obj.insert("worker".into(), serde_json::json!(owner));
+                }
+            }
+        }
+    }
+
+    pub async fn ensure_grant_owns_session(
+        &self,
+        grant_id: &str,
+        sid: &str,
+        upstream: &Path,
+    ) -> bool {
+        if self.grant_owns_session(grant_id, sid) {
+            return true;
+        }
+        if sid.is_empty() || !valid_worker_id(grant_id) {
+            return false;
+        }
+        let uri = format!("/api/session-access/{sid}");
+        let Ok((st, Some(info))) = unix_json_call::<serde_json::Value>(
+            upstream,
+            Method::GET,
+            &uri,
+            &[("X-Srv-Role", "owner")],
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        else {
+            return false;
+        };
+        if !st.is_success() {
+            return false;
+        }
+        if info.get("worker").and_then(|v| v.as_str()) == Some(grant_id) {
+            self.record_grant_session(sid, grant_id);
+            return true;
+        }
+        false
+    }
+
+    pub async fn resolve_parent_grant_owner(
+        &self,
+        parent_sid: &str,
+        upstream: &Path,
+    ) -> Option<String> {
+        if parent_sid.is_empty() {
+            return None;
+        }
+        if let Some(owner) = self.grant_session_owner(parent_sid) {
+            if self.grants.snapshot().get(&owner).is_some() {
+                return Some(owner);
+            }
+        }
+        let uri = format!("/api/session-access/{parent_sid}");
+        let Ok((st, Some(info))) = unix_json_call::<serde_json::Value>(
+            upstream,
+            Method::GET,
+            &uri,
+            &[("X-Srv-Role", "owner")],
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        else {
+            return None;
+        };
+        if !st.is_success() {
+            return None;
+        }
+        let owner = info.get("worker").and_then(|v| v.as_str())?;
+        if valid_worker_id(owner) && self.grants.snapshot().get(owner).is_some() {
+            self.record_grant_session(parent_sid, owner);
+            return Some(owner.to_string());
+        }
+        None
     }
 
     pub fn grant_owns_session(&self, grant_id: &str, sid: &str) -> bool {
@@ -748,6 +896,83 @@ fn parse_query_pairs(q: &str) -> Vec<(String, String)> {
             None => (pct_decode(part), String::new()),
         })
         .collect()
+}
+
+fn strip_worker_field(v: &mut serde_json::Value) {
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("worker");
+    }
+}
+
+fn extract_created_session_ids(v: &serde_json::Value) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    if let Some(sid) = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let worker = v
+            .get("worker")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push((sid.to_string(), worker));
+    }
+    for key in ["results", "sessions"] {
+        if let Some(arr) = v.get(key).and_then(|x| x.as_array()) {
+            for item in arr {
+                let sid = item
+                    .get("session_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty());
+                if let Some(sid) = sid {
+                    let worker = item
+                        .get("worker")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    out.push((sid.to_string(), worker));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn match_owned_selector(owned: &[serde_json::Value], selector: &str) -> Option<String> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return None;
+    }
+    for r in owned {
+        if r.get("id").and_then(|v| v.as_str()) == Some(sel) {
+            return Some(sel.to_string());
+        }
+    }
+    let low = sel.to_ascii_lowercase();
+    let prefix: Vec<&str> = owned
+        .iter()
+        .filter_map(|r| r.get("id").and_then(|v| v.as_str()))
+        .filter(|id| id.to_ascii_lowercase().starts_with(&low))
+        .collect();
+    if prefix.len() == 1 {
+        return Some(prefix[0].to_string());
+    }
+    let exact_name: Vec<&str> = owned
+        .iter()
+        .filter(|r| {
+            r.get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| n.trim().eq_ignore_ascii_case(sel))
+                .unwrap_or(false)
+        })
+        .filter_map(|r| r.get("id").and_then(|v| v.as_str()))
+        .collect();
+    if exact_name.len() == 1 {
+        return Some(exact_name[0].to_string());
+    }
+    None
 }
 
 fn is_zero_i64_ref(v: &i64) -> bool {
@@ -1337,6 +1562,137 @@ pub async fn handle_request(
         return Ok(json_resp(StatusCode::OK, &cat));
     }
 
+    // RootOwner `/api/sessions` GET syncs upstream child-session ownership & annotates `worker`.
+    if viewer.is_root_admin() && route == "sessions" && method == Method::GET {
+        let up_uri = match &raw_query {
+            Some(q) => format!("/api/sessions?{q}"),
+            None => "/api/sessions".to_string(),
+        };
+        let Ok((st, Some(mut rows))) = unix_json_call::<Vec<serde_json::Value>>(
+            &upstream,
+            Method::GET,
+            &up_uri,
+            &[("X-Srv-Role", "owner")],
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        else {
+            return Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+        };
+        if !st.is_success() {
+            return Ok(text_resp(st, "upstream error"));
+        }
+        state.sync_upstream_session_owners(&rows);
+        state.annotate_root_worker_field(&mut rows);
+        return Ok(json_resp(StatusCode::OK, &rows));
+    }
+
+    // RootOwner `POST /api/sessions` and `POST /api/sessions/fleet` preserve parent-session
+    // grant ownership when invoked from inside a grant-owned session (e.g. via `srv mcp` or API).
+    if viewer.is_root_admin()
+        && method == Method::POST
+        && (route == "sessions" || route == "sessions/fleet")
+    {
+        let parent_hdr = req
+            .headers()
+            .get("x-srv-parent-session")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let owner_hdr = req
+            .headers()
+            .get("x-srv-session-owner")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let Ok(body) = req.into_body().collect().await else {
+            return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
+        };
+        let body_bytes = body.to_bytes();
+        let body_parent = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+            .ok()
+            .and_then(|v| {
+                v.get("parent_session")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default();
+        let effective_parent = if !body_parent.is_empty() {
+            body_parent
+        } else {
+            parent_hdr
+        };
+        let mut inherited_grant: Option<String> = if !effective_parent.is_empty() {
+            state
+                .resolve_parent_grant_owner(&effective_parent, &upstream)
+                .await
+        } else {
+            None
+        };
+        if inherited_grant.is_none()
+            && !owner_hdr.is_empty()
+            && valid_worker_id(&owner_hdr)
+            && state.grants.snapshot().get(&owner_hdr).is_some()
+        {
+            inherited_grant = Some(owner_hdr.clone());
+        }
+
+        let target_uri = match &raw_query {
+            Some(q) => format!("/api/{route}?{q}"),
+            None => format!("/api/{route}"),
+        };
+        let mut hdrs: Vec<(&str, &str)> = vec![
+            ("X-Srv-Role", "owner"),
+            ("Content-Type", "application/json"),
+        ];
+        if let Some(ref gid) = inherited_grant {
+            hdrs.push(("X-Srv-Viewer", gid.as_str()));
+        }
+        if !effective_parent.is_empty() {
+            hdrs.push(("X-Srv-Parent-Session", effective_parent.as_str()));
+        }
+        if !owner_hdr.is_empty() {
+            hdrs.push(("X-Srv-Session-Owner", owner_hdr.as_str()));
+        }
+        let timeout = if route == "sessions/fleet" {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(10)
+        };
+        let Ok((st, ct, resp_bytes)) =
+            unix_raw_call(&upstream, Method::POST, &target_uri, &hdrs, body_bytes, timeout).await
+        else {
+            return Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+        };
+        if st.is_success() {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
+                let grants_snap = state.grants.snapshot();
+                let mut changed = false;
+                for (sid, resp_worker) in extract_created_session_ids(&v) {
+                    let owner = resp_worker
+                        .filter(|w| valid_worker_id(w) && grants_snap.get(w).is_some())
+                        .or_else(|| inherited_grant.clone());
+                    if let Some(gid) = owner {
+                        state.record_grant_session(&sid, &gid);
+                        state.route_cache.insert(sid, upstream.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    state.notify_events();
+                }
+            }
+        }
+        let mut b = Response::builder().status(st);
+        if let Some(c) = ct {
+            b = b.header(header::CONTENT_TYPE, c);
+        }
+        return Ok(add_security_headers(b.body(Full::new(resp_bytes)).unwrap()));
+    }
+
     // Enforce strict session privacy for FullAccessGrant (never see or touch owner sessions!)
     if let Viewer::FullAccessGrant { grant_id, .. } = &viewer {
         if route == "catalog" && method == Method::GET {
@@ -1383,6 +1739,7 @@ pub async fn handle_request(
             if !st.is_success() {
                 return Ok(text_resp(st, "upstream error"));
             }
+            state.sync_upstream_session_owners(&rows);
             let filtered: Vec<serde_json::Value> = rows
                 .into_iter()
                 .filter(|row| {
@@ -1390,6 +1747,10 @@ pub async fn handle_request(
                         .and_then(|v| v.as_str())
                         .map(|sid| state.grant_owns_session(grant_id, sid))
                         .unwrap_or(false)
+                })
+                .map(|mut row| {
+                    strip_worker_field(&mut row);
+                    row
                 })
                 .collect();
             return Ok(json_resp(StatusCode::OK, &filtered));
@@ -1405,12 +1766,13 @@ pub async fn handle_request(
             {
                 return Ok(resp);
             }
-            let Ok((st, ct, resp_bytes)) = unix_raw_call(
+            let Ok((st, ct, mut resp_bytes)) = unix_raw_call(
                 &upstream,
                 Method::POST,
                 "/api/sessions",
                 &[
                     ("X-Srv-Role", "owner"),
+                    ("X-Srv-Viewer", grant_id.as_str()),
                     ("Content-Type", "application/json"),
                 ],
                 body_bytes,
@@ -1421,10 +1783,15 @@ pub async fn handle_request(
                 return Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable"));
             };
             if st.is_success() {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
+                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
                     if let Some(sid) = v.get("id").and_then(|x| x.as_str()) {
                         state.record_grant_session(sid, grant_id);
                         state.route_cache.insert(sid.to_string(), upstream.clone());
+                        state.notify_events();
+                    }
+                    strip_worker_field(&mut v);
+                    if let Ok(clean_bytes) = serde_json::to_vec(&v) {
+                        resp_bytes = Bytes::from(clean_bytes);
                     }
                 }
             }
@@ -1449,37 +1816,130 @@ pub async fn handle_request(
         if needs_body_guard {
             if parts.len() == 3
                 && parts[0] == "sessions"
-                && !state.grant_owns_session(grant_id, parts[1])
+                && !state
+                    .ensure_grant_owns_session(grant_id, parts[1], &upstream)
+                    .await
             {
                 return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
             }
             let Ok(body) = req.into_body().collect().await else {
                 return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
             };
-            let body_bytes = body.to_bytes();
+            let mut body_bytes = body.to_bytes();
             // Enforce strict session privacy on ask-batch / wait so a full_access grant
-            // can never target or observe an owner's session IDs.
+            // can never target or observe an owner's session IDs (while seamlessly accessing
+            // both its own and child sessions by ID or name).
             if route == "sessions/ask-batch" || route == "sessions/wait" {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-                    let mut unauthorized = false;
-                    if let Some(arr) = v.get("ids").and_then(|x| x.as_array()) {
-                        for id in arr.iter().filter_map(|x| x.as_str()) {
-                            if !state.grant_owns_session(grant_id, id) {
-                                unauthorized = true;
+                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                    let mut owned_cache: Option<Vec<serde_json::Value>> = None;
+                    let mut modified = false;
+
+                    if route == "sessions/wait" {
+                        let raw_sels: Vec<String> = v
+                            .get("sessions")
+                            .or_else(|| v.get("ids"))
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if raw_sels.is_empty() || raw_sels.iter().any(|s| s.trim() == "*") {
+                            let owned = state.collect_sessions_json(&viewer, false).await;
+                            let owned_ids: Vec<String> = owned
+                                .iter()
+                                .filter_map(|r| {
+                                    r.get("id").and_then(|x| x.as_str()).map(str::to_string)
+                                })
+                                .collect();
+                            if owned_ids.is_empty() {
+                                return Ok(json_resp(
+                                    StatusCode::OK,
+                                    &serde_json::json!({
+                                        "matched": false,
+                                        "timed_out": true,
+                                        "elapsed_ms": 0,
+                                        "sessions": [],
+                                    }),
+                                ));
                             }
-                        }
-                    }
-                    if let Some(arr) = v.get("prompts").and_then(|x| x.as_array()) {
-                        for item in arr {
-                            if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
-                                if !state.grant_owns_session(grant_id, id) {
-                                    unauthorized = true;
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("sessions".into(), serde_json::json!(owned_ids));
+                                obj.remove("ids");
+                            }
+                            modified = true;
+                        } else {
+                            let mut resolved_ids = Vec::with_capacity(raw_sels.len());
+                            for sel in &raw_sels {
+                                if state
+                                    .ensure_grant_owns_session(grant_id, sel, &upstream)
+                                    .await
+                                {
+                                    resolved_ids.push(sel.clone());
+                                    continue;
                                 }
+                                if owned_cache.is_none() {
+                                    owned_cache =
+                                        Some(state.collect_sessions_json(&viewer, false).await);
+                                }
+                                let Some(matched) =
+                                    match_owned_selector(owned_cache.as_deref().unwrap_or(&[]), sel)
+                                else {
+                                    return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+                                };
+                                resolved_ids.push(matched);
+                            }
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("sessions".into(), serde_json::json!(resolved_ids));
+                                obj.remove("ids");
+                            }
+                            modified = true;
+                        }
+                    }
+
+                    if route == "sessions/ask-batch" {
+                        if let Some(arr) = v.get_mut("prompts").and_then(|x| x.as_array_mut()) {
+                            for item in arr.iter_mut() {
+                                let sel = item
+                                    .get("session")
+                                    .or_else(|| item.get("id"))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if sel.is_empty() {
+                                    return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+                                }
+                                let resolved = if state
+                                    .ensure_grant_owns_session(grant_id, &sel, &upstream)
+                                    .await
+                                {
+                                    sel
+                                } else {
+                                    if owned_cache.is_none() {
+                                        owned_cache =
+                                            Some(state.collect_sessions_json(&viewer, false).await);
+                                    }
+                                    let Some(matched) = match_owned_selector(
+                                        owned_cache.as_deref().unwrap_or(&[]),
+                                        &sel,
+                                    ) else {
+                                        return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+                                    };
+                                    matched
+                                };
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert("session".into(), serde_json::json!(resolved));
+                                }
+                                modified = true;
                             }
                         }
                     }
-                    if unauthorized {
-                        return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+
+                    if modified {
+                        if let Ok(encoded) = serde_json::to_vec(&v) {
+                            body_bytes = Bytes::from(encoded);
+                        }
                     }
                 }
             }
@@ -1500,12 +1960,13 @@ pub async fn handle_request(
                 Some(q) => format!("/api/{route}?{q}"),
                 None => format!("/api/{route}"),
             };
-            let Ok((st, ct, resp_bytes)) = unix_raw_call(
+            let Ok((st, ct, mut resp_bytes)) = unix_raw_call(
                 &upstream,
                 Method::POST,
                 &target_uri,
                 &[
                     ("X-Srv-Role", "owner"),
+                    ("X-Srv-Viewer", grant_id.as_str()),
                     ("Content-Type", "application/json"),
                 ],
                 body_bytes,
@@ -1516,14 +1977,25 @@ pub async fn handle_request(
                 return Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable"));
             };
             if route == "sessions/fleet" && st.is_success() {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
-                    if let Some(arr) = v.get("sessions").and_then(|x| x.as_array()) {
-                        for item in arr {
-                            if let Some(sid) = item.get("id").and_then(|x| x.as_str()) {
-                                state.record_grant_session(sid, grant_id);
-                                state.route_cache.insert(sid.to_string(), upstream.clone());
+                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
+                    let mut changed = false;
+                    for (sid, _) in extract_created_session_ids(&v) {
+                        state.record_grant_session(&sid, grant_id);
+                        state.route_cache.insert(sid, upstream.clone());
+                        changed = true;
+                    }
+                    for key in ["results", "sessions"] {
+                        if let Some(arr) = v.get_mut(key).and_then(|x| x.as_array_mut()) {
+                            for item in arr.iter_mut() {
+                                strip_worker_field(item);
                             }
                         }
+                    }
+                    if let Ok(clean_bytes) = serde_json::to_vec(&v) {
+                        resp_bytes = Bytes::from(clean_bytes);
+                    }
+                    if changed {
+                        state.notify_events();
                     }
                 }
             }
@@ -1534,9 +2006,67 @@ pub async fn handle_request(
             return Ok(add_security_headers(b.body(Full::new(resp_bytes)).unwrap()));
         }
 
+        if parts.len() == 3 && parts[0] == "sessions" && parts[2] == "name" && method == Method::POST
+        {
+            let sid = parts[1];
+            if !state
+                .ensure_grant_owns_session(grant_id, sid, &upstream)
+                .await
+            {
+                return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+            }
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let target_uri = format!("/api/sessions/{sid}/name");
+            let Ok((st, ct, mut resp_bytes)) = unix_raw_call(
+                &upstream,
+                Method::POST,
+                &target_uri,
+                &[
+                    ("X-Srv-Role", "owner"),
+                    ("X-Srv-Viewer", grant_id.as_str()),
+                    ("Content-Type", "application/json"),
+                ],
+                body.to_bytes(),
+                Duration::from_secs(10),
+            )
+            .await
+            else {
+                return Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+            };
+            if st.is_success() {
+                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
+                    strip_worker_field(&mut v);
+                    if let Ok(clean_bytes) = serde_json::to_vec(&v) {
+                        resp_bytes = Bytes::from(clean_bytes);
+                    }
+                }
+                state.notify_events();
+            }
+            let mut b = Response::builder().status(st);
+            if let Some(c) = ct {
+                b = b.header(header::CONTENT_TYPE, c);
+            }
+            return Ok(add_security_headers(b.body(Full::new(resp_bytes)).unwrap()));
+        }
+
+        if parts.len() == 2 && parts[0] == "session-access" {
+            let sid = parts[1];
+            if !state
+                .ensure_grant_owns_session(grant_id, sid, &upstream)
+                .await
+            {
+                return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+            }
+        }
+
         if parts.len() == 3 && parts[0] == "sessions" {
             let sid = parts[1];
-            if !state.grant_owns_session(grant_id, sid) {
+            if !state
+                .ensure_grant_owns_session(grant_id, sid, &upstream)
+                .await
+            {
                 return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
             }
         }
@@ -1591,6 +2121,7 @@ pub async fn handle_request(
             if let Some(sid) = sid_to_clean {
                 state.route_cache.remove(&sid);
                 state.delete_grant_session(&sid);
+                state.notify_events();
             }
             Ok(add_security_headers(resp))
         }
@@ -2230,6 +2761,356 @@ mod tests {
         // Clean up live PTYs
         hub.close(owner_sid);
         hub.close(w_sid);
+        handle.abort();
+        worker_handle.abort();
+        let _ = std::fs::remove_file(&worker_sock);
+    }
+
+    #[tokio::test]
+    async fn grant_parent_session_children_and_grandchildren_are_visible_to_parent_owner_and_root() {
+        let worker_sock = std::env::temp_dir().join(format!(
+            "srv-core-gw-parent-inherit-{}.sock",
+            std::process::id()
+        ));
+        let hub = PtyHub::new(std::env::temp_dir());
+        let worker_handle = spawn_worker_unix(worker_sock.clone(), hub.clone())
+            .await
+            .unwrap();
+
+        let store = Arc::new(GrantStore::from_grants_in_memory(vec![Grant {
+            id: "hydro".into(),
+            label: "Hydro".into(),
+            token: "hydro-bearer-token-123456789012".into(),
+            token_version: 1,
+            status: "active".into(),
+            full_access: true,
+            allow_desktop: true,
+            allow_web: true,
+            allow_shell: true,
+            ..Default::default()
+        }]));
+        let state = GatewayState::new(
+            GatewayConfig {
+                domain: "srv.test".into(),
+                owner_key: "owner-secret-key".into(),
+                signing_secret: "signing-secret-key".into(),
+                owner_upstream: Some(worker_sock.clone()),
+                ..Default::default()
+            },
+            store,
+        );
+        let (addr, handle) = spawn_gateway("127.0.0.1:0".parse().unwrap(), state)
+            .await
+            .unwrap();
+        let hydro_tok = "hydro-bearer-token-123456789012";
+
+        // 1. Root Owner spawns a private PTY session; hydro spawns parent PTY session
+        let post_json = |tok: &'static str, path: String, extra_hdr: String, body: String| async move {
+            http_req(
+                addr,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {tok}\r\n{extra_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await
+        };
+
+        let owner_resp = post_json(
+            "owner-secret-key",
+            "/api/sessions".into(),
+            String::new(),
+            r#"{"agent":"shell","name":"owner-private"}"#.into(),
+        )
+        .await;
+        assert!(owner_resp.starts_with("HTTP/1.1 200"), "owner spawn: {owner_resp}");
+        let owner_sid = serde_json::from_str::<serde_json::Value>(
+            owner_resp.split("\r\n\r\n").nth(1).unwrap(),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let hydro_resp = post_json(
+            hydro_tok,
+            "/api/sessions".into(),
+            String::new(),
+            r#"{"agent":"shell","name":"hydro-parent"}"#.into(),
+        )
+        .await;
+        assert!(hydro_resp.starts_with("HTTP/1.1 200"), "hydro spawn: {hydro_resp}");
+        let hydro_json: serde_json::Value =
+            serde_json::from_str(hydro_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let hydro_parent_sid = hydro_json["id"].as_str().unwrap().to_string();
+        assert!(
+            hydro_json.get("worker").is_none(),
+            "worker field must be stripped for FullAccessGrant's own session: {hydro_json}"
+        );
+
+        // Helper: run a raw Unix-socket POST inside a live PTY shell with ZERO extra headers!
+        let sock_str = worker_sock.to_string_lossy().to_string();
+        let spawn_from_inside_pty = |sess: Arc<crate::pty_worker::PtySession>, api_path: &str, json_payload: &str, marker: &str| {
+            let cmd = format!(
+                r#"python3 -c 'import socket; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect("{sock_str}"); b=b"""{json_payload}"""; req=f"POST {api_path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {{len(b)}}\r\nConnection: close\r\n\r\n".encode()+b; s.sendall(req); print("{marker}:" + s.recv(65536).decode(errors="ignore").splitlines()[-1])'"#
+            );
+            sess.write_input("prompt", &cmd, "").unwrap();
+        };
+
+        // 2. Inside `hydro-parent` PTY, spawn a child session directly on worker_sock (bypassing gateway!)
+        let parent_pty = hub.get(&hydro_parent_sid).unwrap();
+        spawn_from_inside_pty(
+            parent_pty.clone(),
+            "/api/sessions",
+            r#"{"agent":"shell","name":"hydro-child-direct"}"#,
+            "CHILD_CREATED",
+        );
+
+        let mut child_sid = String::new();
+        for _ in 0..80 {
+            if let Some(found) = hub
+                .list(false)
+                .into_iter()
+                .find(|s| s.launch.name == "hydro-child-direct")
+            {
+                assert_eq!(found.worker, "hydro", "child must inherit hydro owner via SO_PEERCRED");
+                assert_eq!(found.launch.parent_session, hydro_parent_sid);
+                child_sid = found.id;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !child_sid.is_empty(),
+            "child session not created; parent output:\n{}",
+            parent_pty.output_text(40)
+        );
+
+        // 2b. BEFORE calling GET /api/sessions, verify hydro can directly access the child's output!
+        let direct_out = http_req(
+            addr,
+            &format!(
+                "GET /api/sessions/{child_sid}/output HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {hydro_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            direct_out.starts_with("HTTP/1.1 200"),
+            "hydro must immediately access child session output: {direct_out}"
+        );
+
+        // 3. Inside `hydro-child-direct` PTY, spawn a 2nd-hop grandchild fleet directly on worker_sock!
+        let child_pty = hub.get(&child_sid).unwrap();
+        spawn_from_inside_pty(
+            child_pty.clone(),
+            "/api/sessions/fleet",
+            r#"{"sessions":[{"agent":"shell","name":"hydro-gc-1"},{"agent":"shell","name":"hydro-gc-2"}]}"#,
+            "GC_CREATED",
+        );
+
+        let mut gc_ids = Vec::new();
+        for _ in 0..80 {
+            let list = hub.list(false);
+            let g1 = list.iter().find(|s| s.launch.name == "hydro-gc-1");
+            let g2 = list.iter().find(|s| s.launch.name == "hydro-gc-2");
+            if let (Some(a), Some(b)) = (g1, g2) {
+                assert_eq!(a.worker, "hydro");
+                assert_eq!(b.worker, "hydro");
+                assert_eq!(a.launch.parent_session, child_sid);
+                assert_eq!(b.launch.parent_session, child_sid);
+                gc_ids.push(a.id.clone());
+                gc_ids.push(b.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            gc_ids.len(),
+            2,
+            "grandchild fleet not created; child output:\n{}",
+            child_pty.output_text(40)
+        );
+
+        // 4. Hydro spawns a fleet directly via gateway (verifying results[].session_id recording!)
+        let gw_fleet = post_json(
+            hydro_tok,
+            "/api/sessions/fleet".into(),
+            String::new(),
+            r#"{"sessions":[{"agent":"shell","name":"hydro-gw-fleet"}]}"#.into(),
+        )
+        .await;
+        assert!(gw_fleet.starts_with("HTTP/1.1 200"), "gw fleet: {gw_fleet}");
+        let gw_fleet_json: serde_json::Value =
+            serde_json::from_str(gw_fleet.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let gw_fleet_sid = gw_fleet_json["results"][0]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 5. Root Owner (simulating `srv mcp` inside hydro-parent with owner token) spawns via gateway
+        //    with X-Srv-Parent-Session header -> must inherit hydro ownership!
+        let mcp_child = post_json(
+            "owner-secret-key",
+            "/api/sessions".into(),
+            format!("X-Srv-Parent-Session: {hydro_parent_sid}\r\n"),
+            r#"{"agent":"shell","name":"hydro-via-mcp"}"#.into(),
+        )
+        .await;
+        assert!(mcp_child.starts_with("HTTP/1.1 200"), "mcp child: {mcp_child}");
+        let mcp_child_sid = serde_json::from_str::<serde_json::Value>(
+            mcp_child.split("\r\n\r\n").nth(1).unwrap(),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 6. Inside Root Owner's private PTY, spawn an owner child directly on worker_sock ->
+        //    MUST remain strictly private from hydro!
+        let owner_pty = hub.get(&owner_sid).unwrap();
+        spawn_from_inside_pty(
+            owner_pty.clone(),
+            "/api/sessions",
+            r#"{"agent":"shell","name":"owner-child-private"}"#,
+            "OWNER_CHILD",
+        );
+
+        let mut owner_child_sid = String::new();
+        for _ in 0..80 {
+            if let Some(found) = hub
+                .list(false)
+                .into_iter()
+                .find(|s| s.launch.name == "owner-child-private")
+            {
+                assert!(
+                    found.worker.is_empty(),
+                    "root owner's child session must NOT inherit any grant: {:?}",
+                    found.worker
+                );
+                owner_child_sid = found.id;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !owner_child_sid.is_empty(),
+            "owner child not created; output:\n{}",
+            owner_pty.output_text(40)
+        );
+
+        // 7. Verify visibility for BOTH hydro AND Root Owner!
+        let hydro_list_raw = http_req(
+            addr,
+            &format!(
+                "GET /api/sessions HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {hydro_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(hydro_list_raw.starts_with("HTTP/1.1 200"));
+        let hydro_rows: Vec<serde_json::Value> =
+            serde_json::from_str(hydro_list_raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let hydro_names: Vec<&str> = hydro_rows
+            .iter()
+            .filter_map(|r| r.get("name").and_then(|v| v.as_str()))
+            .collect();
+        for expected in [
+            "hydro-parent",
+            "hydro-child-direct",
+            "hydro-gc-1",
+            "hydro-gc-2",
+            "hydro-gw-fleet",
+            "hydro-via-mcp",
+        ] {
+            assert!(
+                hydro_names.contains(&expected),
+                "hydro missing expected session {expected}; got {hydro_names:?}"
+            );
+        }
+        assert!(!hydro_names.contains(&"owner-private"), "privacy leak!");
+        assert!(!hydro_names.contains(&"owner-child-private"), "owner child privacy leak!");
+        for r in &hydro_rows {
+            assert!(
+                r.get("worker").is_none(),
+                "worker should be stripped in hydro's own list: {r}"
+            );
+        }
+
+        // Root Owner sees ALL 8 sessions, with hydro's 6 tagged worker="hydro" and owner's 2 untagged!
+        let root_list_raw = http_req(
+            addr,
+            "GET /api/sessions HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer owner-secret-key\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(root_list_raw.starts_with("HTTP/1.1 200"));
+        let root_rows: Vec<serde_json::Value> =
+            serde_json::from_str(root_list_raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(root_rows.len(), 8, "root should see all 8 sessions: {root_rows:?}");
+        for r in &root_rows {
+            let name = r["name"].as_str().unwrap_or("");
+            if name.starts_with("hydro-") {
+                assert_eq!(r["worker"].as_str(), Some("hydro"), "root view worker tag: {r}");
+            } else {
+                assert!(
+                    r.get("worker").and_then(|v| v.as_str()).unwrap_or("").is_empty(),
+                    "owner session should have empty worker: {r}"
+                );
+            }
+        }
+
+        // Hydro is strictly denied access to owner-child-private (404 on output & session-access)
+        let leak_out = http_req(
+            addr,
+            &format!(
+                "GET /api/sessions/{owner_child_sid}/output HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {hydro_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(leak_out.starts_with("HTTP/1.1 404"), "owner child output leak: {leak_out}");
+
+        let leak_acc = http_req(
+            addr,
+            &format!(
+                "GET /api/session-access/{owner_child_sid} HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {hydro_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(leak_acc.starts_with("HTTP/1.1 404"), "owner child session-access leak: {leak_acc}");
+
+        // Hydro wait with sessions=["*"] only returns hydro's 6 sessions (never owner's!)
+        let wait_all = post_json(
+            hydro_tok,
+            "/api/sessions/wait".into(),
+            String::new(),
+            r#"{"sessions":["*"],"mode":"any","states":["ready","waiting","exited"],"timeout_sec":2}"#.into(),
+        )
+        .await;
+        assert!(wait_all.starts_with("HTTP/1.1 200"), "wait_all: {wait_all}");
+        let wait_json: serde_json::Value =
+            serde_json::from_str(wait_all.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let waited_ids: Vec<&str> = wait_json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        assert!(!waited_ids.contains(&owner_sid.as_str()));
+        assert!(!waited_ids.contains(&owner_child_sid.as_str()));
+        assert!(waited_ids.contains(&child_sid.as_str()));
+
+        // Cleanup
+        for id in [
+            owner_sid,
+            owner_child_sid,
+            hydro_parent_sid,
+            child_sid,
+            gw_fleet_sid,
+            mcp_child_sid,
+        ]
+        .into_iter()
+        .chain(gc_ids)
+        {
+            hub.close(&id);
+        }
         handle.abort();
         worker_handle.abort();
         let _ = std::fs::remove_file(&worker_sock);

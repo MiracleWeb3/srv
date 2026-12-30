@@ -576,6 +576,8 @@ pub struct McpServer {
     http: HttpsClient,
     base_hop: i64,
     max_hops: i64,
+    parent_session_id: String,
+    session_owner: String,
 }
 
 impl McpServer {
@@ -594,13 +596,34 @@ impl McpServer {
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
+        let parent_session_id = std::env::var("SRV_SESSION_ID")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let session_owner = std::env::var("SRV_SESSION_OWNER")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         Self {
             cfg_path,
             default_host,
             http,
             base_hop,
             max_hops: 4,
+            parent_session_id,
+            session_owner,
         }
+    }
+
+    fn spawn_context_headers(&self) -> Vec<(&str, &str)> {
+        let mut hdrs = Vec::with_capacity(2);
+        if !self.parent_session_id.is_empty() {
+            hdrs.push(("X-Srv-Parent-Session", self.parent_session_id.as_str()));
+        }
+        if !self.session_owner.is_empty() {
+            hdrs.push(("X-Srv-Session-Owner", self.session_owner.as_str()));
+        }
+        hdrs
     }
 
     fn load_nodes(&self) -> Result<Vec<NodeServer>> {
@@ -1193,12 +1216,15 @@ impl McpServer {
                     if let Some(p) = args.get("parallel").and_then(Value::as_bool) {
                         fleet_body.insert("parallel".into(), json!(p));
                     }
+                    let spawn_hdrs = self.spawn_context_headers();
                     let fleet_resp = match self
-                        .node_call(
+                        .node_call_ex(
                             &node,
                             Method::POST,
                             "/api/sessions/fleet",
                             Some(Value::Object(fleet_body)),
+                            &spawn_hdrs,
+                            Duration::from_secs(60),
                         )
                         .await
                     {
@@ -1259,8 +1285,16 @@ impl McpServer {
                     default_auto_trust,
                     shared_repo,
                 );
+                let spawn_hdrs = self.spawn_context_headers();
                 let info = match self
-                    .node_call(&node, Method::POST, "/api/sessions", Some(body))
+                    .node_call_ex(
+                        &node,
+                        Method::POST,
+                        "/api/sessions",
+                        Some(body),
+                        &spawn_hdrs,
+                        Duration::from_secs(60),
+                    )
                     .await
                 {
                     Ok(v) => v,
