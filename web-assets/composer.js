@@ -78,6 +78,7 @@ function rawInput(text) {
     notice('Terminal not connected');
     return false;
   }
+  if (typeof markSessionUserInput === 'function') markSessionUserInput(active);
   socket.send(wsEncoder.encode(text));
   return true;
 }

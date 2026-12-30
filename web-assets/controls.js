@@ -229,7 +229,6 @@ function installTouchScroll() {
   let startX = 0, startY = 0, lastX = 0, lastY = 0, lastT = 0, startT = 0;
   let accumY = 0, vy = 0, vx = 0;
   let inertiaRaf = 0;
-  let longPressTimer = null;
   let pinch = null;
 
   function stopInertia() {
@@ -239,11 +238,6 @@ function installTouchScroll() {
     }
   }
   cancelTouchInertia = stopInertia;
-
-  function clearLongPress() {
-    clearTimeout(longPressTimer);
-    longPressTimer = null;
-  }
 
   function stepSize(clientX, clientY) {
     const { cellH } = cellCoordsAt(clientX, clientY);
@@ -332,7 +326,6 @@ function installTouchScroll() {
       return;
     }
     stopInertia();
-    clearLongPress();
 
     if (e.touches.length === 2) {
       if (window.Fluid?.gesture && !window.Fluid.gesture.claim(scrollOwner)) return;
@@ -369,15 +362,6 @@ function installTouchScroll() {
     accumY = 0;
     vy = 0;
     vx = 0;
-
-    longPressTimer = setTimeout(() => {
-      longPressTimer = null;
-      if (mode !== 'pending') return;
-      mode = 'longpress';
-      if (prefs('haptics', true)) navigator.vibrate?.(12);
-      setView('reader');
-      notice('Reader view · select and copy any text');
-    }, 560);
   }, { passive: false, capture: true });
 
   viewEl.addEventListener('touchmove', e => {
@@ -398,7 +382,7 @@ function installTouchScroll() {
       }
       return;
     }
-    if (e.touches.length !== 1 || mode === 'idle' || mode === 'longpress') return;
+    if (e.touches.length !== 1 || mode === 'idle') return;
 
     const t = e.touches[0];
     const now = performance.now();
@@ -410,7 +394,6 @@ function installTouchScroll() {
 
     if (mode === 'pending') {
       if (Math.hypot(totalX, totalY) < 7) return;
-      clearLongPress();
       if (window.Fluid?.gesture && !window.Fluid.gesture.claim(scrollOwner)) {
         mode = 'idle';
         return;
@@ -447,7 +430,6 @@ function installTouchScroll() {
   }, { passive: false, capture: true });
 
   function finishTouch(e) {
-    clearLongPress();
     if (mode === 'pinch') {
       if (e.touches.length < 2) {
         pinch = null;

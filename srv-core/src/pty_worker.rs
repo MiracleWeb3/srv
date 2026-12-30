@@ -163,7 +163,6 @@ impl PtySession {
         }
         let mut g = self.inner.lock().unwrap();
         g.info.launch.name = trimmed.to_string();
-        g.info.updated = now_millis();
         drop(g);
         self.changed.notify_waiters();
         Ok(())
@@ -271,7 +270,6 @@ impl PtySession {
         g.vt.resize(cols, rows);
         g.info.launch.cols = cols;
         g.info.launch.rows = rows;
-        g.info.updated = now_millis();
         drop(g);
         self.changed.notify_waiters();
         Ok(())
@@ -282,7 +280,7 @@ impl PtySession {
         let mut info = g.info.clone();
         info.exited = g.exited;
         info.shell = g.vt.shell_active || info.launch.agent.eq_ignore_ascii_case("shell");
-        if with_preview {
+        if with_preview || (!info.shell && !info.exited) {
             let mut plain = String::with_capacity(g.vt.cols() * g.vt.rows());
             g.vt.render_plain_into(&mut plain);
             let lines: Vec<String> = plain
@@ -291,8 +289,11 @@ impl PtySession {
                 .filter(|l| !l.is_empty())
                 .collect();
             let start = lines.len().saturating_sub(16);
-            info.preview = lines[start..].to_vec();
-            info.waiting = detect_waiting_approval(&info.preview, info.shell, info.exited);
+            let tail = &lines[start..];
+            info.waiting = detect_waiting_approval(tail, info.shell, info.exited);
+            if with_preview {
+                info.preview = tail.to_vec();
+            }
         }
         info
     }

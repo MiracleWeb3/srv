@@ -33,10 +33,12 @@ let appMode = 'terminal'; // 'terminal' | 'grid' | 'files' | 'access'
 let board = false;
 let boardSignature = '';
 let sidebarSignature = '';
-let view = prefs('view', 'terminal');
+let view = 'terminal';
 let linkReady = false;
 let historyLines = [];
-let recentStatus = new Map();
+const sessionAlertState = new Map();
+let sessionAlertsInitialized = false;
+let webLastSoundAt = 0;
 let liveEnded = false;
 let sheetKind = '';
 let rowSignature = '';
@@ -646,26 +648,140 @@ function showNotifBanner({ session = null, kind = 'completed', titleText = '', d
   notifBannerTimer = setTimeout(() => { if (!notifBannerHover) dismissNotifBanner(); }, ttl);
 }
 
-function triggerSessionAlert(session, kind) {
+function webNotifySoundEnabled() {
+  return prefs('notifySound', !isMobileViewport());
+}
+
+function markSessionUserInput(id) {
+  if (!id) return;
+  const tr = sessionAlertState.get(id);
+  if (tr) tr.lastUserInputAt = Date.now();
+}
+
+function triggerSessionAlert(session, kind, elapsedSecs = 0) {
+  if (!session || session.worker) return;
+  if (session.shell || String(session.agent || '').toLowerCase() === 'shell') return;
   const viewingSame = appMode === 'terminal' && session.id === active && (!isMobileViewport() || mobileInChat) && !document.hidden;
+  if (viewingSame) return;
+
+  const now = Date.now();
   let streak = 0;
   if (kind === 'completed') {
-    const now = Date.now();
     webCompletionStreak = (now - webLastCompletionAt <= 180000) ? Math.min(9, webCompletionStreak + 1) : 1;
     webLastCompletionAt = now;
     streak = webCompletionStreak;
   }
   const streakStep = Math.max(0, streak - 1);
-  if (prefs('vibrate', false)) {
+  const canPlayAudio = webNotifySoundEnabled() && (now - webLastSoundAt >= 6000);
+  if (canPlayAudio) {
+    webLastSoundAt = now;
+  }
+  if (prefs('vibrate', false) && (now - webLastSoundAt < 100 || !webNotifySoundEnabled())) {
     navigator.vibrate?.(kind === 'question' ? [18, 35, 24] : kind === 'error' ? [45, 35, 45] : 38);
   }
-  const playPromise = prefs('notifySound', true) ? playWebSound(kind, null, streakStep) : Promise.resolve(null);
-  if (prefs('notifyBanner', true) && !viewingSame) {
+  const playPromise = canPlayAudio ? playWebSound(kind, null, streakStep) : Promise.resolve(null);
+  if (prefs('notifyBanner', true)) {
     Promise.resolve(playPromise).then(quote => {
-      showNotifBanner({ session, kind, voiceQuote: quote || '', streak });
+      showNotifBanner({ session, kind, voiceQuote: quote || '', elapsedSecs, streak });
     });
   }
 }
+
+function trackWebSessionAlerts(rows) {
+  const now = Date.now();
+  const seen = new Set();
+  for (const s of rows) {
+    seen.add(s.id);
+    const isForeign = !!s.worker;
+    const isShell = !!(s.shell || String(s.agent || '').toLowerCase() === 'shell');
+    const isWaiting = !s.exited && !isShell && !!s.waiting;
+    const updatedMs = Number(s.updated) || 0;
+    let tr = sessionAlertState.get(s.id);
+    if (!tr) {
+      sessionAlertState.set(s.id, {
+        lastUpdated: updatedMs,
+        waiting: isWaiting,
+        activeStartedAt: 0,
+        lastActivityAt: 0,
+        busyChanges: 0,
+        wasBusy: false,
+        notifiedIdle: true,
+        lastAlertAt: 0,
+        lastUserInputAt: 0,
+      });
+      continue;
+    }
+
+    const wasWaiting = tr.waiting;
+    tr.waiting = isWaiting;
+    const updatedAdvanced = updatedMs > tr.lastUpdated;
+    if (updatedAdvanced) tr.lastUpdated = updatedMs;
+
+    if (!sessionAlertsInitialized || isForeign || isShell || s.exited) {
+      tr.wasBusy = false;
+      tr.notifiedIdle = true;
+      tr.activeStartedAt = 0;
+      tr.busyChanges = 0;
+      continue;
+    }
+
+    if (isWaiting) {
+      const elapsed = tr.activeStartedAt ? Math.round((now - tr.activeStartedAt) / 1000) : 0;
+      tr.wasBusy = false;
+      tr.notifiedIdle = true;
+      tr.activeStartedAt = 0;
+      tr.busyChanges = 0;
+      if (!wasWaiting && (now - tr.lastAlertAt >= 25000)) {
+        tr.lastAlertAt = now;
+        triggerSessionAlert(s, 'question', elapsed);
+      }
+      continue;
+    }
+
+    if (updatedAdvanced) {
+      const fromUserEcho = (now - tr.lastUserInputAt) < 3500;
+      if (!fromUserEcho) {
+        if (!tr.activeStartedAt || (now - tr.lastActivityAt) > 15000) {
+          tr.activeStartedAt = now;
+          tr.busyChanges = 1;
+        } else {
+          tr.busyChanges += 1;
+        }
+        tr.lastActivityAt = now;
+        // Require sustained multi-update agent activity (>= 3 updates over >= 6s) before arming Done alert.
+        if (tr.busyChanges >= 3 && (now - tr.activeStartedAt) >= 6000) {
+          tr.wasBusy = true;
+          tr.notifiedIdle = false;
+        }
+      }
+    }
+  }
+  for (const id of Array.from(sessionAlertState.keys())) {
+    if (!seen.has(id)) sessionAlertState.delete(id);
+  }
+  sessionAlertsInitialized = true;
+}
+
+function pollWebSessionCompletions() {
+  if (!sessionAlertsInitialized) return;
+  const now = Date.now();
+  for (const s of sessions) {
+    if (s.exited || s.worker || s.shell || String(s.agent || '').toLowerCase() === 'shell') continue;
+    const tr = sessionAlertState.get(s.id);
+    if (!tr || tr.waiting || !tr.wasBusy || tr.notifiedIdle) continue;
+    // Wait 12s of genuine quiet before declaring an agent turn done (avoids mid-turn LLM thinking pauses).
+    if ((now - tr.lastActivityAt) < 12000) continue;
+    const elapsed = tr.activeStartedAt ? Math.round((tr.lastActivityAt - tr.activeStartedAt) / 1000) : 0;
+    tr.wasBusy = false;
+    tr.notifiedIdle = true;
+    tr.activeStartedAt = 0;
+    tr.busyChanges = 0;
+    if ((now - tr.lastAlertAt) < 25000) continue;
+    tr.lastAlertAt = now;
+    triggerSessionAlert(s, 'completed', elapsed);
+  }
+}
+setInterval(pollWebSessionCompletions, 3000);
 
 function button(text, action) {
   const el = document.createElement('button');
@@ -872,7 +988,18 @@ function applySessions(rawRows) {
   const prevById = new Map(sessions.map(s => [s.id, s]));
   const rows = (Array.isArray(rawRows) ? rawRows : [])
     .filter(session => !session.exited)
-    .map(s => (!s.preview && prevById.get(s.id)?.preview) ? { ...s, preview: prevById.get(s.id).preview } : s);
+    .map(s => {
+      const prev = prevById.get(s.id);
+      if (!prev) return s;
+      const keepPreview = !s.preview && prev.preview;
+      const keepWaiting = !Array.isArray(s.preview) && !s.waiting && prev.waiting && s.updated === prev.updated;
+      if (!keepPreview && !keepWaiting) return s;
+      return {
+        ...s,
+        ...(keepPreview ? { preview: prev.preview } : {}),
+        ...(keepWaiting ? { waiting: true } : {}),
+      };
+    });
 
   if (pendingSessionId) {
     if (rows.some(s => s.id === pendingSessionId)) {
@@ -886,14 +1013,7 @@ function applySessions(rawRows) {
   }
 
   const previous = current();
-  const nextStatus = new Map(rows.map(s => [s.id, status(s)]));
-  if (recentStatus.size > 0) {
-    const waitingNow = rows.find(s => recentStatus.get(s.id) && recentStatus.get(s.id) !== 'Waiting' && nextStatus.get(s.id) === 'Waiting');
-    const doneNow = !waitingNow && rows.find(s => recentStatus.get(s.id) === 'Running' && nextStatus.get(s.id) === 'Ready');
-    if (waitingNow) triggerSessionAlert(waitingNow, 'question');
-    else if (doneNow) triggerSessionAlert(doneNow, 'completed');
-  }
-  recentStatus = nextStatus;
+  trackWebSessionAlerts(rows);
   sessions = rows;
 
   const liveIds = new Set(rows.map(s => s.id));
@@ -1369,6 +1489,7 @@ function openMobileChat(id, opts = {}) {
   const keepHubScroll = hubEl ? hubEl.scrollTop : 0;
 
   mobileInChat = true;
+  if (view === 'reader') view = 'terminal';
   select(id);
   armMobileBack();
 
@@ -1397,6 +1518,7 @@ function exitMobileChat(opts = {}) {
 
   renderChatsHub();
   mobileInChat = false;
+  if (view === 'reader') view = 'terminal';
 
   if (shouldAnimate && mobileNav.pop()) return;
 
@@ -2082,7 +2204,8 @@ function restoreActiveScroll(entry) {
 
 function setView(value, remember = true) {
   view = value;
-  if (remember) save('view', value);
+  // Never persist temporary Reader view across reloads or chat switches.
+  if (remember && value !== 'reader') save('view', value);
   const keepChatLayer = mobileInChat || navTransition === 'pop' || navTransition === 'swipe';
   const showHub = isMobileViewport() && appMode === 'terminal' && !keepChatLayer;
   $('terminal-view').hidden = appMode !== 'terminal' || !active || value === 'reader' || showHub;
@@ -2193,6 +2316,7 @@ function createPoolEntry(id) {
   t.onData(text => {
     if (entry.id !== active) return;
     if (!current()?.read_only && entry.socket?.readyState === WebSocket.OPEN) {
+      markSessionUserInput(entry.id);
       entry.socket.send(wsEncoder.encode(text));
     }
   });
@@ -3331,7 +3455,7 @@ function settings(opts = {}) {
       makeSheetRow('check', 'Preview Done', () => playWebSound('completed')),
       makeSheetRow('bolt', 'Test Liquid Trophy Banner', async () => {
         dialog.close();
-        const quote = prefs('notifySound', true) ? await playWebSound('question') : null;
+        const quote = webNotifySoundEnabled() ? await playWebSound('question') : null;
         showNotifBanner({
           kind: 'question',
           agent: current()?.agent || 'claude',
@@ -3378,7 +3502,7 @@ function settings(opts = {}) {
     [
       makeSwitchRow('bell', 'Alert Banners', prefs('notifyBanner', true), on => save('notifyBanner', on)),
       bannerStyleRow,
-      makeSwitchRow('bolt', 'Alert Sounds', prefs('notifySound', true), on => {
+      makeSwitchRow('bolt', 'Alert Sounds', webNotifySoundEnabled(), on => {
         save('notifySound', on);
         if (on) playWebSound('completed');
       }),
