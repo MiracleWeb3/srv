@@ -65,56 +65,55 @@ unsafe fn is_clean_ascii_avx2(bytes: &[u8]) -> bool {
 
     let len = bytes.len();
     let ptr = bytes.as_ptr();
-    let ones = _mm256_set1_epi8(1);
-    let thirty_two = _mm256_set1_epi8(32);
-    let c_nl = _mm256_set1_epi8(b'\n' as i8);
-    let c_tab = _mm256_set1_epi8(b'\t' as i8);
-
-    #[inline(always)]
-    unsafe fn check32(
-        v: __m256i,
-        ones: __m256i,
-        thirty_two: __m256i,
-        c_nl: __m256i,
-        c_tab: __m256i,
-    ) -> __m256i {
-        // (b + 1) as i8 > 32 is 0xFF iff 0x20 <= b <= 0x7e (all 0x00..0x1f and 0x7f..0xff yield 0x00).
-        let printable = _mm256_cmpgt_epi8(_mm256_add_epi8(v, ones), thirty_two);
-        let ws = _mm256_or_si256(_mm256_cmpeq_epi8(v, c_nl), _mm256_cmpeq_epi8(v, c_tab));
-        _mm256_or_si256(printable, ws)
-    }
+    let c_9 = _mm256_set1_epi8(9);
+    let c_11 = _mm256_set1_epi8(11);
+    let c_117 = _mm256_set1_epi8(117);
+    let c_21 = _mm256_set1_epi8(21);
 
     let mut i = 0usize;
-    let mut acc = _mm256_set1_epi8(-1);
+    let mut acc_max = _mm256_setzero_si256();
+    let mut acc_min = _mm256_set1_epi8(-1);
 
-    // 4x unrolled (128 bytes per loop) to saturate Zen/Intel dual 256-bit load ports.
+    // 4x unrolled (128 bytes/iter), 4 ALU uops per 32-byte vector with zero compares in the loop.
+    // Valid bytes {0x09, 0x0a, 0x20..=0x7e} iff unsigned (b - 9) <= 117 AND unsigned (b - 11) >= 21:
+    //   0x00..=0x08 -> b-9 in 247..=255 (>117)
+    //   0x09..=0x0a -> b-9 in 0..=1 (<=117), b-11 in 254..=255 (>=21)
+    //   0x0b..=0x1f -> b-11 in 0..=20 (<21)
+    //   0x20..=0x7e -> b-9 in 23..=117 (<=117), b-11 in 21..=115 (>=21)
+    //   0x7f..=0xff -> b-9 in 118..=246 (>117)
     while i + 128 <= len {
         let v0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
         let v1 = _mm256_loadu_si256(ptr.add(i + 32) as *const __m256i);
         let v2 = _mm256_loadu_si256(ptr.add(i + 64) as *const __m256i);
         let v3 = _mm256_loadu_si256(ptr.add(i + 96) as *const __m256i);
 
-        let ok0 = check32(v0, ones, thirty_two, c_nl, c_tab);
-        let ok1 = check32(v1, ones, thirty_two, c_nl, c_tab);
-        let ok2 = check32(v2, ones, thirty_two, c_nl, c_tab);
-        let ok3 = check32(v3, ones, thirty_two, c_nl, c_tab);
+        let m01 = _mm256_max_epu8(_mm256_sub_epi8(v0, c_9), _mm256_sub_epi8(v1, c_9));
+        let m23 = _mm256_max_epu8(_mm256_sub_epi8(v2, c_9), _mm256_sub_epi8(v3, c_9));
+        acc_max = _mm256_max_epu8(acc_max, _mm256_max_epu8(m01, m23));
 
-        let block_ok = _mm256_and_si256(_mm256_and_si256(ok0, ok1), _mm256_and_si256(ok2, ok3));
-        acc = _mm256_and_si256(acc, block_ok);
+        let n01 = _mm256_min_epu8(_mm256_sub_epi8(v0, c_11), _mm256_sub_epi8(v1, c_11));
+        let n23 = _mm256_min_epu8(_mm256_sub_epi8(v2, c_11), _mm256_sub_epi8(v3, c_11));
+        acc_min = _mm256_min_epu8(acc_min, _mm256_min_epu8(n01, n23));
+
         i += 128;
     }
     while i + 32 <= len {
         let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
-        acc = _mm256_and_si256(acc, check32(v, ones, thirty_two, c_nl, c_tab));
+        acc_max = _mm256_max_epu8(acc_max, _mm256_sub_epi8(v, c_9));
+        acc_min = _mm256_min_epu8(acc_min, _mm256_sub_epi8(v, c_11));
         i += 32;
-    }
-    if _mm256_movemask_epi8(acc) != -1i32 {
-        return false;
     }
     // Overlapping final 32-byte vector load if len >= 32 and tail remains.
     if i < len && len >= 32 {
         let v = _mm256_loadu_si256(ptr.add(len - 32) as *const __m256i);
-        return _mm256_movemask_epi8(check32(v, ones, thirty_two, c_nl, c_tab)) == -1i32;
+        acc_max = _mm256_max_epu8(acc_max, _mm256_sub_epi8(v, c_9));
+        acc_min = _mm256_min_epu8(acc_min, _mm256_sub_epi8(v, c_11));
+        i = len;
+    }
+    let max_ok = _mm256_cmpeq_epi8(_mm256_max_epu8(acc_max, c_117), c_117);
+    let min_ok = _mm256_cmpeq_epi8(_mm256_min_epu8(acc_min, c_21), c_21);
+    if _mm256_movemask_epi8(_mm256_and_si256(max_ok, min_ok)) != -1i32 {
+        return false;
     }
     while i < len {
         if !is_clean_ascii_byte(*ptr.add(i)) {
@@ -132,39 +131,46 @@ unsafe fn is_clean_ascii_sse2(bytes: &[u8]) -> bool {
 
     let len = bytes.len();
     let ptr = bytes.as_ptr();
-    let ones = _mm_set1_epi8(1);
-    let thirty_two = _mm_set1_epi8(32);
-    let c_nl = _mm_set1_epi8(b'\n' as i8);
-    let c_tab = _mm_set1_epi8(b'\t' as i8);
-
-    #[inline(always)]
-    unsafe fn check16(
-        v: __m128i,
-        ones: __m128i,
-        thirty_two: __m128i,
-        c_nl: __m128i,
-        c_tab: __m128i,
-    ) -> __m128i {
-        let printable = _mm_cmpgt_epi8(_mm_add_epi8(v, ones), thirty_two);
-        let ws = _mm_or_si128(_mm_cmpeq_epi8(v, c_nl), _mm_cmpeq_epi8(v, c_tab));
-        _mm_or_si128(printable, ws)
-    }
+    let c_9 = _mm_set1_epi8(9);
+    let c_11 = _mm_set1_epi8(11);
+    let c_117 = _mm_set1_epi8(117);
+    let c_21 = _mm_set1_epi8(21);
 
     let mut i = 0usize;
-    let mut acc = _mm_set1_epi8(-1);
+    let mut acc_max = _mm_setzero_si128();
+    let mut acc_min = _mm_set1_epi8(-1);
+
     while i + 64 <= len {
-        let ok0 = check16(_mm_loadu_si128(ptr.add(i) as *const __m128i), ones, thirty_two, c_nl, c_tab);
-        let ok1 = check16(_mm_loadu_si128(ptr.add(i + 16) as *const __m128i), ones, thirty_two, c_nl, c_tab);
-        let ok2 = check16(_mm_loadu_si128(ptr.add(i + 32) as *const __m128i), ones, thirty_two, c_nl, c_tab);
-        let ok3 = check16(_mm_loadu_si128(ptr.add(i + 48) as *const __m128i), ones, thirty_two, c_nl, c_tab);
-        acc = _mm_and_si128(acc, _mm_and_si128(_mm_and_si128(ok0, ok1), _mm_and_si128(ok2, ok3)));
+        let v0 = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+        let v1 = _mm_loadu_si128(ptr.add(i + 16) as *const __m128i);
+        let v2 = _mm_loadu_si128(ptr.add(i + 32) as *const __m128i);
+        let v3 = _mm_loadu_si128(ptr.add(i + 48) as *const __m128i);
+
+        let m01 = _mm_max_epu8(_mm_sub_epi8(v0, c_9), _mm_sub_epi8(v1, c_9));
+        let m23 = _mm_max_epu8(_mm_sub_epi8(v2, c_9), _mm_sub_epi8(v3, c_9));
+        acc_max = _mm_max_epu8(acc_max, _mm_max_epu8(m01, m23));
+
+        let n01 = _mm_min_epu8(_mm_sub_epi8(v0, c_11), _mm_sub_epi8(v1, c_11));
+        let n23 = _mm_min_epu8(_mm_sub_epi8(v2, c_11), _mm_sub_epi8(v3, c_11));
+        acc_min = _mm_min_epu8(acc_min, _mm_min_epu8(n01, n23));
+
         i += 64;
     }
     while i + 16 <= len {
-        acc = _mm_and_si128(acc, check16(_mm_loadu_si128(ptr.add(i) as *const __m128i), ones, thirty_two, c_nl, c_tab));
+        let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+        acc_max = _mm_max_epu8(acc_max, _mm_sub_epi8(v, c_9));
+        acc_min = _mm_min_epu8(acc_min, _mm_sub_epi8(v, c_11));
         i += 16;
     }
-    if _mm_movemask_epi8(acc) != 0xffff {
+    if i < len && len >= 16 {
+        let v = _mm_loadu_si128(ptr.add(len - 16) as *const __m128i);
+        acc_max = _mm_max_epu8(acc_max, _mm_sub_epi8(v, c_9));
+        acc_min = _mm_min_epu8(acc_min, _mm_sub_epi8(v, c_11));
+        i = len;
+    }
+    let max_ok = _mm_cmpeq_epi8(_mm_max_epu8(acc_max, c_117), c_117);
+    let min_ok = _mm_cmpeq_epi8(_mm_min_epu8(acc_min, c_21), c_21);
+    if _mm_movemask_epi8(_mm_and_si128(max_ok, min_ok)) != 0xffff {
         return false;
     }
     while i < len {
