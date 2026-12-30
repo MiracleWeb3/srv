@@ -1809,7 +1809,7 @@ pub async fn handle_request(
                 || route == "sessions/fleet"
                 || route == "sessions/ask-batch"
                 || route == "sessions/wait"
-                || route.starts_with("files/")
+                || (route.starts_with("files/") && route != "files/upload")
                 || (parts.len() == 3
                     && parts[0] == "sessions"
                     && matches!(parts[2], "input" | "ask")));

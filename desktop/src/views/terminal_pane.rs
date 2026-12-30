@@ -2369,12 +2369,12 @@ impl Render for TerminalPane {
                             .top(theme::s(10.0))
                             .left(theme::s(12.0))
                             .right(theme::s(12.0))
-                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .items_end()
                             .gap(theme::s(6.0))
-                            // 1. Floating Apple toast (rounded rect so multi-line text wraps cleanly)
+                            // 1. Floating Apple toast (explicitly sized & occluded so text wraps cleanly
+                            //    without Taffy AnimationElement width collapse or clipped shadows)
                             .when_some(toast_state, |stack, (msg, is_err, seq, exiting)| {
                                 let accent_col = if is_err {
                                     theme::danger()
@@ -2386,11 +2386,30 @@ impl Render for TerminalPane {
                                 } else {
                                     theme::ready_tint()
                                 };
+                                let mut err_border = theme::danger();
+                                err_border.a = 0.55;
+                                let (title_str, detail_opt) = if is_err {
+                                    if let Some((h, d)) = msg.split_once(": ") {
+                                        let ht = h.trim();
+                                        let dt = d.trim();
+                                        if !ht.is_empty() && !dt.is_empty() {
+                                            (ht.to_string(), Some(dt.to_string()))
+                                        } else {
+                                            (msg, None)
+                                        }
+                                    } else {
+                                        (msg, None)
+                                    }
+                                } else {
+                                    (msg, None)
+                                };
                                 let card = div()
                                     .id(SharedString::from(format!("term-toast-{seq}")))
-                                    .max_w_full()
-                                    .rounded(theme::s(12.0))
+                                    .when(is_err, |c| c.w(theme::s(360.0)).max_w_full())
+                                    .when(!is_err, |c| c.max_w(theme::s(360.0)))
+                                    .rounded(theme::s(14.0))
                                     .overflow_hidden()
+                                    .occlude()
                                     .bg(if is_err {
                                         theme::danger_surface()
                                     } else {
@@ -2398,7 +2417,7 @@ impl Render for TerminalPane {
                                     })
                                     .border_1()
                                     .border_color(if is_err {
-                                        theme::danger()
+                                        err_border
                                     } else {
                                         theme::glass_rim()
                                     })
@@ -2411,15 +2430,16 @@ impl Render for TerminalPane {
                                             this.dismiss_toast(cx);
                                         }),
                                     )
-                                    .px(theme::s(11.0))
-                                    .py(theme::s(7.0))
+                                    .px(theme::s(12.0))
+                                    .py(theme::s(if is_err { 9.0 } else { 7.0 }))
                                     .flex()
-                                    .items_center()
-                                    .gap(theme::s(8.0))
+                                    .items_start()
+                                    .gap(theme::s(9.0))
                                     .child(
                                         div()
-                                            .w(theme::s(20.0))
-                                            .h(theme::s(20.0))
+                                            .w(theme::s(22.0))
+                                            .h(theme::s(22.0))
+                                            .mt(theme::s(1.0))
                                             .rounded_full()
                                             .flex_shrink_0()
                                             .bg(badge_bg)
@@ -2438,17 +2458,56 @@ impl Render for TerminalPane {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
                                             .min_w_0()
-                                            .overflow_hidden()
-                                            .text_size(theme::st(12.5))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(if is_err {
-                                                theme::danger_ink()
-                                            } else {
-                                                theme::ink_bright()
-                                            })
-                                            .child(SharedString::from(msg)),
-                                    );
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(2.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_size(theme::st(12.5))
+                                                    .line_height(theme::st(16.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(if is_err {
+                                                        theme::danger_ink()
+                                                    } else {
+                                                        theme::ink_bright()
+                                                    })
+                                                    .child(SharedString::from(title_str)),
+                                            )
+                                            .when_some(detail_opt, |col, d| {
+                                                col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .text_size(theme::st(11.5))
+                                                        .line_height(theme::st(15.5))
+                                                        .text_color(theme::ink_secondary())
+                                                        .child(SharedString::from(d)),
+                                                )
+                                            }),
+                                    )
+                                    .when(is_err, |c| {
+                                        c.child(
+                                            div()
+                                                .w(theme::s(18.0))
+                                                .h(theme::s(18.0))
+                                                .mt(theme::s(1.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(|s| s.bg(theme::danger_tint()))
+                                                .child(icons::icon(
+                                                    icons::CLOSE,
+                                                    10.0,
+                                                    theme::ink_muted(),
+                                                )),
+                                        )
+                                    });
 
                                 let toast_el = if theme::reduced_motion() {
                                     if exiting {
@@ -2475,8 +2534,8 @@ impl Render for TerminalPane {
                                 };
                                 stack.child(
                                     div()
-                                        .w_full()
-                                        .max_w(theme::s(360.0))
+                                        .when(is_err, |w| w.w(theme::s(360.0)).max_w_full())
+                                        .when(!is_err, |w| w.max_w(theme::s(360.0)))
                                         .flex()
                                         .justify_end()
                                         .child(toast_el),

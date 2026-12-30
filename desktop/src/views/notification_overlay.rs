@@ -573,12 +573,17 @@ pub fn render_toast_card_styled(
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .map(|q| format!("“{}”", truncate_chars(q, 58)));
+    let detail_limit = if matches!(t.tone, ToastTone::Error) {
+        180
+    } else {
+        110
+    };
     let detail_text = t
         .detail
         .as_deref()
         .map(str::trim)
         .filter(|d| !d.is_empty())
-        .map(|d| truncate_chars(d, 110));
+        .map(|d| truncate_chars(d, detail_limit));
     let elapsed_badge = t.elapsed_secs.filter(|&s| s >= 10);
     let show_streak = is_trophy && t.streak >= 2 && matches!(t.tone, ToastTone::Success);
     let meta_color = match t.tone {
@@ -758,6 +763,8 @@ pub fn render_toast_card_styled(
                 .when_some(detail_text, |col, d| {
                     col.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(theme::st(12.0))
                             .line_height(theme::st(16.0))
                             .text_color(theme::ink_secondary())

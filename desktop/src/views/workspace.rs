@@ -8652,8 +8652,23 @@ impl Workspace {
             ToastTone::Success
         };
         let eyebrow = if is_err { "Error" } else { "now" };
-        let ttl = if is_err { 4400 } else { 2900 };
-        self.push_toast(tone, eyebrow.into(), msg, None, None, ttl, cx);
+        let ttl = if is_err { 5200 } else { 2900 };
+        let (title, detail) = if is_err {
+            if let Some((head, rest)) = msg.split_once(": ") {
+                let h = head.trim();
+                let r = rest.trim();
+                if !h.is_empty() && !r.is_empty() && h.chars().count() <= 42 {
+                    (h.to_string(), Some(r.to_string()))
+                } else {
+                    (msg, None)
+                }
+            } else {
+                (msg, None)
+            }
+        } else {
+            (msg, None)
+        };
+        self.push_toast(tone, eyebrow.into(), title, detail, None, ttl, cx);
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -611,12 +611,24 @@ impl NodeClient {
             return Ok(resp);
         }
         let body = resp.text().await.unwrap_or_default();
-        let msg = body.trim();
-        if msg.is_empty() {
-            Err(anyhow!("HTTP {}", status.as_u16()))
-        } else {
-            Err(anyhow!("HTTP {}: {}", status.as_u16(), msg))
+        let trimmed = body.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || lower.starts_with("<!doctype")
+            || lower.starts_with("<html")
+            || lower.contains("<body")
+        {
+            let reason = status.canonical_reason().unwrap_or("Request failed");
+            return Err(anyhow!("HTTP {} {}", status.as_u16(), reason));
         }
+        let single_line = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" — ");
+        let clean: String = single_line.chars().take(180).collect();
+        Err(anyhow!("HTTP {}: {}", status.as_u16(), clean))
     }
 
     pub async fn catalog(&self) -> Result<CatalogResponse> {

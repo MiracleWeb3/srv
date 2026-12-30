@@ -21,12 +21,11 @@ use crate::exec_engine::{run_exec_request, ExecAPIRequest};
 use crate::files::{build_merkle_manifest, surgical_replace, ShardedHashCache};
 use crate::grants::{now_unix, random_hex, resolve_allowed_path, valid_worker_id};
 use crate::proc_stats::read_system_stats_cached;
-use crate::screen::{build_wire_frame, StreamClientState};
+use crate::real_vt::{build_real_wire_frame, RealStreamClientState, RealVt};
 use crate::sound_packs::{list_sound_packs, serve_pack_clip};
 use crate::transfer::{
     serve_file_download, UploadCommitReq, UploadInitReq, UploadManager,
 };
-use crate::vt_ring::VtScreen;
 use crate::ws_frame::{
     build_ws_upgrade_response, read_ws_frame, write_ws_pong, write_ws_text, WsMessage,
 };
@@ -109,7 +108,7 @@ pub struct CompactSession {
 
 struct PtyInner {
     info: SessionInfo,
-    vt: VtScreen,
+    vt: RealVt,
     exited: bool,
     seen_idempotency: HashSet<String>,
 }
@@ -323,27 +322,7 @@ impl PtySession {
 
     pub fn output_text(&self, max_lines: usize) -> String {
         let g = self.inner.lock().unwrap();
-        let mut out_lines: Vec<String> = Vec::new();
-        let mut plain = String::with_capacity(g.vt.cols() * g.vt.rows());
-        g.vt.render_plain_into(&mut plain);
-        let screen_lines: Vec<String> = plain
-            .lines()
-            .map(|l| l.trim_end().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
-        if screen_lines.len() < max_lines {
-            let need = max_lines - screen_lines.len();
-            let avail = g.vt.scrollback.len().min(need);
-            for off in (0..avail).rev() {
-                if let Some(bytes) = g.vt.scrollback.get_from_tail(off) {
-                    let s = String::from_utf8_lossy(bytes);
-                    out_lines.push(clean(&s).into_owned());
-                }
-            }
-        }
-        out_lines.extend(screen_lines);
-        let start = out_lines.len().saturating_sub(max_lines);
-        out_lines[start..].join("\n")
+        g.vt.render_output_text(max_lines)
     }
 
     pub fn terminate(&self) {
@@ -402,7 +381,16 @@ impl PtyHub {
     }
 
     /// Spawns a real Linux PTY session via `libc::openpty` + `fork/exec` with zero GC overhead.
-    pub fn spawn_session(self: &Arc<Self>, mut spec: LaunchSpec, owner: String) -> Result<Arc<PtySession>> {
+    pub fn spawn_session(self: &Arc<Self>, spec: LaunchSpec, owner: String) -> Result<Arc<PtySession>> {
+        self.spawn_session_with_id(spec, owner, None)
+    }
+
+    pub fn spawn_session_with_id(
+        self: &Arc<Self>,
+        mut spec: LaunchSpec,
+        owner: String,
+        fixed_id: Option<String>,
+    ) -> Result<Arc<PtySession>> {
         if spec.cols == 0 {
             spec.cols = 120;
         }
@@ -493,7 +481,15 @@ impl PtyHub {
         set_nonblocking(master)?;
         set_nonblocking(read_fd)?;
 
-        let id = random_hex(16);
+        let id = fixed_id.unwrap_or_else(|| random_hex(16));
+        let is_claude_launch = spec.agent.eq_ignore_ascii_case("claude")
+            || prog == "claude"
+            || prog.ends_with("/claude");
+        let need_root_sandbox = is_claude_launch
+            && unsafe { libc::geteuid() == 0 }
+            && std::env::var_os("IS_SANDBOX").is_none();
+        let c_sandbox_k = CString::new("IS_SANDBOX").unwrap();
+        let c_sandbox_v = CString::new("1").unwrap();
         let c_prog = CString::new(prog.as_str())?;
         let mut c_args: Vec<CString> = Vec::with_capacity(argv.len() + 1);
         c_args.push(c_prog.clone());
@@ -582,6 +578,9 @@ impl PtyHub {
                 } else {
                     libc::unsetenv(c_parent_k.as_ptr());
                 }
+                if need_root_sandbox {
+                    libc::setenv(c_sandbox_k.as_ptr(), c_sandbox_v.as_ptr(), 1);
+                }
                 libc::execvp(c_prog.as_ptr(), c_ptrs.as_ptr());
                 libc::_exit(127);
             }
@@ -615,7 +614,7 @@ impl PtyHub {
             master_fd: unsafe { OwnedFd::from_raw_fd(master) },
             inner: Mutex::new(PtyInner {
                 info,
-                vt: VtScreen::new(spec.cols, spec.rows, 6000),
+                vt: RealVt::new(spec.cols, spec.rows, 6000),
                 exited: false,
                 seen_idempotency: HashSet::new(),
             }),
@@ -678,10 +677,14 @@ impl PtyHub {
                 }) {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
-                        {
+                        let pty_replies = {
                             let mut g = sess_reader.inner.lock().unwrap();
-                            g.vt.feed(&buf[..n]);
+                            let replies = g.vt.feed(&buf[..n]);
                             g.info.updated = now_millis();
+                            replies
+                        };
+                        for reply in pty_replies {
+                            let _ = sess_reader.write_bytes(reply.as_bytes());
                         }
                         sess_reader.changed.notify_waiters();
                     }
@@ -728,6 +731,27 @@ impl PtyHub {
     pub fn list_compact(&self) -> Vec<CompactSession> {
         let sessions: Vec<Arc<PtySession>> = self.sessions.read().unwrap().values().cloned().collect();
         sessions.into_iter().map(|s| s.compact_info()).collect()
+    }
+
+    pub fn restart_session(
+        self: &Arc<Self>,
+        id: &str,
+        to_shell: bool,
+    ) -> Result<Arc<PtySession>> {
+        let Some(old) = self.get(id) else {
+            return Err(anyhow!("not found"));
+        };
+        let (mut spec, owner) = {
+            let g = old.inner.lock().unwrap();
+            (g.info.launch.clone(), old.owner.clone())
+        };
+        if to_shell {
+            spec.agent = "shell".into();
+            spec.args.clear();
+            spec.prompt.clear();
+        }
+        old.terminate();
+        self.spawn_session_with_id(spec, owner, Some(id.to_string()))
     }
 
     pub fn close(&self, id: &str) -> bool {
@@ -1099,6 +1123,7 @@ pub async fn handle_worker_request_with_peer(
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "websocket upgrade required"));
             };
             let is_desktop = query_param(&query, "client").as_deref() == Some("desktop");
+            let no_clipboard = query_param(&query, "noclip").as_deref() == Some("1");
             let upgrade_fut = hyper::upgrade::on(&mut req);
             tokio::spawn(async move {
                 let Ok(upgraded) = upgrade_fut.await else {
@@ -1106,7 +1131,11 @@ pub async fn handle_worker_request_with_peer(
                 };
                 let io = TokioIo::new(upgraded);
                 let (mut r_half, mut w_half) = tokio::io::split(io);
-                let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<String>(8);
+                enum CtrlOut {
+                    JsonPong(String),
+                    WsPong(Vec<u8>),
+                }
+                let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<CtrlOut>(16);
                 let sess_in = sess.clone();
                 let reader_task = tokio::spawn(async move {
                     while let Ok(msg) = read_ws_frame(&mut r_half, 4 * 1024 * 1024).await {
@@ -1116,7 +1145,7 @@ pub async fn handle_worker_request_with_peer(
                                     let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("raw");
                                     let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
                                     if kind == "ping" {
-                                        let _ = pong_tx.try_send(text.to_string());
+                                        let _ = pong_tx.try_send(CtrlOut::JsonPong(text.to_string()));
                                     } else if kind != "pong" && kind != "ack" {
                                         let _ = sess_in.write_input(kind, text, "");
                                     }
@@ -1125,6 +1154,9 @@ pub async fn handle_worker_request_with_peer(
                             WsMessage::Binary(raw) => {
                                 let _ = sess_in.write_bytes(&raw);
                             }
+                            WsMessage::Ping(payload) => {
+                                let _ = pong_tx.try_send(CtrlOut::WsPong(payload));
+                            }
                             WsMessage::Close => break,
                             _ => {}
                         }
@@ -1132,40 +1164,59 @@ pub async fn handle_worker_request_with_peer(
                 });
 
                 let mut seq = 0u64;
-                let mut client_st = StreamClientState {
+                let mut client_st = RealStreamClientState {
                     desktop: is_desktop,
+                    no_clipboard,
                     ..Default::default()
                 };
                 // Initial 100% srv-desktop/xterm.js wire-compatible snapshot frame
                 let first_json = {
-                    let mut g = sess.inner.lock().unwrap();
+                    let g = sess.inner.lock().unwrap();
                     let exited = g.exited;
                     seq += 1;
-                    let f = build_wire_frame(&mut g.vt, exited, seq, &mut client_st);
+                    let f = build_real_wire_frame(&g.vt, exited, seq, true, &mut client_st)
+                        .expect("initial snapshot frame");
                     serde_json::to_vec(&f).unwrap_or_default()
                 };
                 if write_ws_text(&mut w_half, &first_json).await.is_err() {
                     reader_task.abort();
                     return;
                 }
+                let frame_interval = Duration::from_millis(16);
+                let mut last_send = tokio::time::Instant::now();
                 loop {
                     tokio::select! {
-                        Some(nonce) = pong_rx.recv() => {
-                            let pong = serde_json::to_vec(&serde_json::json!({"type":"pong","text":nonce})).unwrap();
-                            if write_ws_text(&mut w_half, &pong).await.is_err() {
+                        Some(ctrl) = pong_rx.recv() => {
+                            let res = match ctrl {
+                                CtrlOut::JsonPong(nonce) => {
+                                    let pong = serde_json::to_vec(&serde_json::json!({"type":"pong","text":nonce})).unwrap();
+                                    write_ws_text(&mut w_half, &pong).await
+                                }
+                                CtrlOut::WsPong(payload) => write_ws_pong(&mut w_half, &payload).await,
+                            };
+                            if res.is_err() {
                                 break;
                             }
                         }
                         _ = sess.changed.notified() => {
-                            let (frame_json, exited) = {
-                                let mut g = sess.inner.lock().unwrap();
+                            // 60 FPS frame coalescing: first frame after idle fires immediately (0ms),
+                            // while bursty PTY writes batch cleanly into one synchronized frame.
+                            let elapsed = last_send.elapsed();
+                            if elapsed < frame_interval {
+                                tokio::time::sleep(frame_interval - elapsed).await;
+                            }
+                            let next_frame = {
+                                let g = sess.inner.lock().unwrap();
                                 let exited = g.exited;
                                 seq += 1;
-                                let f = build_wire_frame(&mut g.vt, exited, seq, &mut client_st);
-                                (serde_json::to_vec(&f).unwrap_or_default(), exited)
+                                build_real_wire_frame(&g.vt, exited, seq, false, &mut client_st)
+                                    .map(|f| (serde_json::to_vec(&f).unwrap_or_default(), exited))
                             };
-                            if write_ws_text(&mut w_half, &frame_json).await.is_err() || exited {
-                                break;
+                            if let Some((frame_json, exited)) = next_frame {
+                                last_send = tokio::time::Instant::now();
+                                if write_ws_text(&mut w_half, &frame_json).await.is_err() || exited {
+                                    break;
+                                }
                             }
                         }
                         _ = tokio::time::sleep(Duration::from_secs(15)) => {
@@ -1229,15 +1280,73 @@ pub async fn handle_worker_request_with_peer(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(100)
                 .clamp(1, 6000);
+            let snap = sess.snapshot_info(true);
             let text = sess.output_text(lines);
+            let busy = !snap.exited && !snap.waiting && !snap.shell && (now_millis() - snap.updated) < 4000;
             return Ok(json_resp(
                 StatusCode::OK,
                 &serde_json::json!({
                     "id": sid,
+                    "name": snap.launch.name,
+                    "agent": snap.launch.agent,
+                    "dir": snap.launch.dir,
                     "source": "vt",
                     "text": text,
+                    "exited": snap.exited,
+                    "waiting": snap.waiting,
+                    "busy": busy,
                 }),
             ));
+        }
+        (Method::POST, ["sessions", sid, "png"]) => {
+            let Some(_sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let data = body.to_bytes();
+            if data.len() > 12 * 1024 * 1024 {
+                return Ok(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "PNG, JPEG, or WebP up to 16 megapixels and 12 MiB required",
+                ));
+            }
+            let ext = match validate_clipboard_image(&data) {
+                Ok(e) => e,
+                Err(msg) => return Ok(err_resp(StatusCode::BAD_REQUEST, &msg)),
+            };
+            let path = format!("/tmp/clip_{}_{}{}", now_unix(), random_hex(4), ext);
+            match write_private_temp_file(&path, &data) {
+                Ok(()) => return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "path": path }))),
+                Err(e) => return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
+            }
+        }
+        (Method::POST, ["sessions", sid, "shell"]) => {
+            match hub.restart_session(sid, true) {
+                Ok(next) => return Ok(json_resp(StatusCode::OK, &next.snapshot_info(false))),
+                Err(e) => {
+                    let st = if e.to_string() == "not found" {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::CONFLICT
+                    };
+                    return Ok(err_resp(st, &e.to_string()));
+                }
+            }
+        }
+        (Method::POST, ["sessions", sid, "restart"]) => {
+            match hub.restart_session(sid, false) {
+                Ok(next) => return Ok(json_resp(StatusCode::OK, &next.snapshot_info(false))),
+                Err(e) => {
+                    let st = if e.to_string() == "not found" {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::CONFLICT
+                    };
+                    return Ok(err_resp(st, &e.to_string()));
+                }
+            }
         }
         (Method::POST, ["sessions", sid, "input"]) => {
             let Some(sess) = hub.get(sid) else {
@@ -1429,14 +1538,22 @@ pub async fn handle_worker_request_with_peer(
             };
             #[derive(Deserialize)]
             struct WriteReq {
+                #[serde(default)]
                 path: String,
+                #[serde(default)]
                 content: String,
                 #[serde(default)]
                 expected_mod_time: Option<i64>,
             }
-            let Ok(wreq) = serde_json::from_slice::<WriteReq>(&body.to_bytes()) else {
+            let Ok(mut wreq) = serde_json::from_slice::<WriteReq>(&body.to_bytes()) else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
             };
+            if wreq.path.trim().is_empty() {
+                wreq.path = query_param(&query, "path").unwrap_or_default();
+            }
+            if wreq.path.trim().is_empty() {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "path is required"));
+            }
             match write_file_atomic(
                 &hub.home,
                 &wreq.path,
@@ -1461,6 +1578,125 @@ pub async fn handle_worker_request_with_peer(
                     ))
                 }
             }
+        }
+        (Method::POST, ["files", "upload"]) => {
+            let raw_dir = query_param(&query, "dir").unwrap_or_default();
+            let raw_name = query_param(&query, "name").unwrap_or_default();
+            let name = raw_name.trim().to_string();
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.len() > 255
+                || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid file name"));
+            }
+            let dir_abs = match resolve_target_path(&hub.home, &raw_dir, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            };
+            let dst = dir_abs.join(&name);
+            if let Some(ref allowed) = policy_allowed_dirs {
+                if resolve_allowed_path(&hub.home, &dst.to_string_lossy(), allowed).is_none() {
+                    return Ok(err_resp(StatusCode::FORBIDDEN, "path forbidden by access policy"));
+                }
+            }
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let bytes = body.to_bytes();
+            if bytes.len() > 100 * 1024 * 1024 {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "upload exceeds 100 MiB limit"));
+            }
+            let perm = parse_optional_mode(query_param(&query, "mode").as_deref(), &dst, 0o644);
+            let tmp = dir_abs.join(format!(".srv-upload-{}-{}", std::process::id(), random_hex(4)));
+            if let Err(e) = std::fs::write(&tmp, &bytes) {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("failed to create file: {e}")));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(perm));
+            }
+            if let Err(e) = std::fs::rename(&tmp, &dst) {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
+            }
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "path": dst.to_string_lossy(),
+                    "name": name,
+                    "size": bytes.len(),
+                }),
+            ));
+        }
+        (Method::GET, ["files", "watch"]) => {
+            let raw_path = query_param(&query, "path").unwrap_or_default();
+            let abs = match resolve_target_path(&hub.home, &raw_path, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            };
+            if abs.is_dir() {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "path is a directory"));
+            }
+            let Some(resp) = build_ws_upgrade_response(&req) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "websocket upgrade required"));
+            };
+            let upgrade_fut = hyper::upgrade::on(&mut req);
+            tokio::spawn(async move {
+                let Ok(upgraded) = upgrade_fut.await else {
+                    return;
+                };
+                run_file_watch_ws(TokioIo::new(upgraded), abs).await;
+            });
+            return Ok(resp);
+        }
+        (Method::GET, ["files", "activity"]) => {
+            let raw_dir = query_param(&query, "dir")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| query_param(&query, "path"))
+                .unwrap_or_default();
+            let mut abs = match resolve_target_path(&hub.home, &raw_dir, policy_allowed_dirs.as_deref()) {
+                Ok(p) => p,
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST),
+                        &m,
+                    ))
+                }
+            };
+            if !abs.exists() {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "directory not found"));
+            }
+            if !abs.is_dir() {
+                if let Some(p) = abs.parent() {
+                    abs = p.to_path_buf();
+                }
+            }
+            let Some(resp) = build_ws_upgrade_response(&req) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "websocket upgrade required"));
+            };
+            let upgrade_fut = hyper::upgrade::on(&mut req);
+            tokio::spawn(async move {
+                let Ok(upgraded) = upgrade_fut.await else {
+                    return;
+                };
+                run_dir_activity_ws(TokioIo::new(upgraded), abs).await;
+            });
+            return Ok(resp);
         }
         (Method::POST, ["files", "mkdir"]) => {
             let body_bytes = req
@@ -1845,6 +2081,429 @@ pub async fn spawn_worker_unix(
     Ok(handle)
 }
 
+const MAX_IMAGE_PIXELS: u64 = 16_000_000;
+
+/// Validates PNG, JPEG, or WebP magic headers and dimensions (<= 16 MP), matching Go `upload.go`.
+pub fn validate_clipboard_image(data: &[u8]) -> Result<&'static str, String> {
+    const ERR_INVALID: &str = "PNG, JPEG, or WebP up to 16 megapixels and 12 MiB required";
+    if data.len() >= 24 && data.starts_with(b"\x89PNG\r\n\x1a\n") && &data[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as u64;
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]) as u64;
+        if w == 0 || h == 0 || w.saturating_mul(h) > MAX_IMAGE_PIXELS {
+            return Err(ERR_INVALID.into());
+        }
+        return Ok(".png");
+    }
+    if data.len() >= 4 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+        let mut i = 2usize;
+        while i + 4 <= data.len() {
+            if data[i] != 0xff {
+                return Err(ERR_INVALID.into());
+            }
+            while i < data.len() && data[i] == 0xff {
+                i += 1;
+            }
+            if i >= data.len() {
+                break;
+            }
+            let marker = data[i];
+            i += 1;
+            if marker == 0xd9 || marker == 0xda {
+                break;
+            }
+            if matches!(marker, 0x01 | 0xd0..=0xd8) {
+                continue;
+            }
+            if i + 2 > data.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > data.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u64;
+                let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u64;
+                if w == 0 || h == 0 || w.saturating_mul(h) > MAX_IMAGE_PIXELS {
+                    return Err(ERR_INVALID.into());
+                }
+                return Ok(".jpg");
+            }
+            i += seg_len;
+        }
+        return Err(ERR_INVALID.into());
+    }
+    if data.len() >= 20 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let riff_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as u64;
+        if riff_size < 12 || riff_size + 8 > data.len() as u64 {
+            return Err(ERR_INVALID.into());
+        }
+        let chunk_size = u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as u64;
+        if 20 + chunk_size > data.len() as u64 {
+            return Err(ERR_INVALID.into());
+        }
+        let dims = match &data[12..16] {
+            b"VP8 " if data.len() >= 30 && chunk_size >= 10 => {
+                if (data[20] & 1) == 0 && data[23] == 0x9d && data[24] == 0x01 && data[25] == 0x2a {
+                    let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3fff) as u64;
+                    let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3fff) as u64;
+                    Some((w, h))
+                } else {
+                    None
+                }
+            }
+            b"VP8L" if data.len() >= 25 && chunk_size >= 5 && data[20] == 0x2f => {
+                let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+                let w = ((bits & 0x3fff) + 1) as u64;
+                let h = (((bits >> 14) & 0x3fff) + 1) as u64;
+                Some((w, h))
+            }
+            b"VP8X" if data.len() >= 30 && chunk_size >= 10 => {
+                let w = (data[24] as u64 | ((data[25] as u64) << 8) | ((data[26] as u64) << 16)) + 1;
+                let h = (data[27] as u64 | ((data[28] as u64) << 8) | ((data[29] as u64) << 16)) + 1;
+                Some((w, h))
+            }
+            _ => None,
+        };
+        if let Some((w, h)) = dims {
+            if w > 0 && h > 0 && w.saturating_mul(h) <= MAX_IMAGE_PIXELS {
+                return Ok(".webp");
+            }
+        }
+        return Err(ERR_INVALID.into());
+    }
+    Err(ERR_INVALID.into())
+}
+
+fn write_private_temp_file(path: &str, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    f.flush()?;
+    Ok(())
+}
+
+fn parse_optional_mode(raw: Option<&str>, existing_dst: &Path, fallback: u32) -> u32 {
+    if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let s = s
+            .strip_prefix("0o")
+            .or_else(|| s.strip_prefix("0O"))
+            .unwrap_or(s);
+        if let Ok(v) = u32::from_str_radix(s, 8) {
+            let perm = v & 0o777;
+            if perm != 0 {
+                return perm;
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(existing_dst) {
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_dir() {
+            let perm = meta.mode() & 0o777;
+            if perm != 0 {
+                return perm;
+            }
+        }
+    }
+    fallback
+}
+
+async fn run_file_watch_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    io: S,
+    abs: PathBuf,
+) {
+    use sha2::{Digest, Sha256};
+    let (mut r_half, mut w_half) = tokio::io::split(io);
+    let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(msg) = read_ws_frame(&mut r_half, 64 * 1024).await {
+            match msg {
+                WsMessage::Ping(p) => {
+                    let _ = pong_tx.try_send(p);
+                }
+                WsMessage::Close => break,
+                _ => {}
+            }
+        }
+    });
+
+    fn snapshot_file_event(abs: &Path) -> (serde_json::Value, [u8; 32], bool, i64, u64) {
+        use std::io::Read;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(abs) else {
+            return (
+                serde_json::json!({ "type": "deleted", "path": abs.to_string_lossy() }),
+                [0u8; 32],
+                false,
+                0,
+                0,
+            );
+        };
+        let size = meta.len();
+        #[cfg(unix)]
+        let mtime_ns = meta.mtime().saturating_mul(1_000_000_000) + meta.mtime_nsec();
+        #[cfg(not(unix))]
+        let mtime_ns = 0i64;
+        let mod_time = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let max_bytes = 512 * 1024usize;
+        let mut buf = Vec::with_capacity((size as usize).min(max_bytes + 1));
+        if let Ok(f) = std::fs::File::open(abs) {
+            let _ = f.take((max_bytes + 1) as u64).read_to_end(&mut buf);
+        }
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        }
+        let binary = buf.iter().take(4096).any(|&b| b == 0) || std::str::from_utf8(&buf).is_err();
+        let content = if binary {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let digest: [u8; 32] = Sha256::digest(&buf).into();
+        let ev = serde_json::json!({
+            "type": "change",
+            "path": abs.to_string_lossy(),
+            "size": size,
+            "mod_time": mod_time,
+            "truncated": truncated,
+            "binary": binary,
+            "content": content,
+        });
+        (ev, digest, true, mtime_ns, size)
+    }
+
+    let (ev, mut last_hash, mut last_exists, mut last_mtime_ns, mut last_size) =
+        snapshot_file_event(&abs);
+    if write_ws_text(&mut w_half, &serde_json::to_vec(&ev).unwrap_or_default())
+        .await
+        .is_err()
+    {
+        reader_task.abort();
+        return;
+    }
+
+    let mut poll = tokio::time::interval(Duration::from_millis(150));
+    let mut ping = tokio::time::interval(Duration::from_secs(20));
+    loop {
+        tokio::select! {
+            Some(p) = pong_rx.recv() => {
+                if write_ws_pong(&mut w_half, &p).await.is_err() {
+                    break;
+                }
+            }
+            _ = ping.tick() => {
+                if write_ws_pong(&mut w_half, b"").await.is_err() {
+                    break;
+                }
+            }
+            _ = poll.tick() => {
+                #[cfg(unix)]
+                use std::os::unix::fs::MetadataExt;
+                match std::fs::metadata(&abs) {
+                    Err(_) => {
+                        if last_exists {
+                            last_exists = false;
+                            last_mtime_ns = 0;
+                            last_size = 0;
+                            last_hash = [0u8; 32];
+                            let del = serde_json::json!({ "type": "deleted", "path": abs.to_string_lossy() });
+                            if write_ws_text(&mut w_half, &serde_json::to_vec(&del).unwrap_or_default()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(meta) if !meta.is_dir() => {
+                        let sz = meta.len();
+                        #[cfg(unix)]
+                        let mns = meta.mtime().saturating_mul(1_000_000_000) + meta.mtime_nsec();
+                        #[cfg(not(unix))]
+                        let mns = 0i64;
+                        if last_exists && mns == last_mtime_ns && sz == last_size {
+                            continue;
+                        }
+                        let (next_ev, next_hash, next_exists, next_mns, next_sz) = snapshot_file_event(&abs);
+                        let changed = next_exists != last_exists || next_hash != last_hash || next_sz != last_size;
+                        last_exists = next_exists;
+                        last_mtime_ns = next_mns;
+                        last_size = next_sz;
+                        last_hash = next_hash;
+                        if changed && write_ws_text(&mut w_half, &serde_json::to_vec(&next_ev).unwrap_or_default()).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if reader_task.is_finished() {
+            break;
+        }
+    }
+    reader_task.abort();
+}
+
+async fn run_dir_activity_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    io: S,
+    root: PathBuf,
+) {
+    let (mut r_half, mut w_half) = tokio::io::split(io);
+    let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(msg) = read_ws_frame(&mut r_half, 64 * 1024).await {
+            match msg {
+                WsMessage::Ping(p) => {
+                    let _ = pong_tx.try_send(p);
+                }
+                WsMessage::Close => break,
+                _ => {}
+            }
+        }
+    });
+
+    fn scan_snapshot(root: &Path) -> HashMap<String, (i64, i64, u64)> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let mut out = HashMap::with_capacity(64);
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((root.to_path_buf(), 0usize));
+        let mut seen = 0usize;
+        while let Some((dir, depth)) = queue.pop_front() {
+            if seen >= 2000 {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                if seen >= 2000 {
+                    break;
+                }
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if ft.is_dir() {
+                    if depth < 5
+                        && !name.starts_with('.')
+                        && !matches!(
+                            name.as_str(),
+                            "node_modules" | "target" | "dist" | "build" | "__pycache__" | "vendor"
+                        )
+                    {
+                        queue.push_back((ent.path(), depth + 1));
+                    }
+                    continue;
+                }
+                if !ft.is_file()
+                    || name.starts_with(".srv-")
+                    || name.starts_with('#')
+                    || name.ends_with(".swp")
+                    || name.ends_with(".tmp")
+                    || name.ends_with('~')
+                    || name == ".DS_Store"
+                {
+                    continue;
+                }
+                if let Ok(meta) = ent.metadata() {
+                    seen += 1;
+                    #[cfg(unix)]
+                    let mns = meta.mtime().saturating_mul(1_000_000_000) + meta.mtime_nsec();
+                    #[cfg(not(unix))]
+                    let mns = 0i64;
+                    let munix = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    out.insert(ent.path().to_string_lossy().into_owned(), (mns, munix, meta.len()));
+                }
+            }
+        }
+        out
+    }
+
+    let mut prev = scan_snapshot(&root);
+    let ready = serde_json::json!({ "type": "ready", "path": root.to_string_lossy() });
+    if write_ws_text(&mut w_half, &serde_json::to_vec(&ready).unwrap_or_default())
+        .await
+        .is_err()
+    {
+        reader_task.abort();
+        return;
+    }
+
+    let mut poll = tokio::time::interval(Duration::from_millis(300));
+    let mut ping = tokio::time::interval(Duration::from_secs(20));
+    loop {
+        tokio::select! {
+            Some(p) = pong_rx.recv() => {
+                if write_ws_pong(&mut w_half, &p).await.is_err() {
+                    break;
+                }
+            }
+            _ = ping.tick() => {
+                if write_ws_pong(&mut w_half, b"").await.is_err() {
+                    break;
+                }
+            }
+            _ = poll.tick() => {
+                let next = scan_snapshot(&root);
+                let mut changed: Vec<(String, i64, i64, u64)> = Vec::new();
+                for (p, &(mns, munix, sz)) in &next {
+                    match prev.get(p) {
+                        Some(&(omns, _, osz)) if omns == mns && osz == sz => {}
+                        _ => changed.push((p.clone(), mns, munix, sz)),
+                    }
+                }
+                prev = next;
+                if changed.is_empty() {
+                    continue;
+                }
+                changed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                let start = changed.len().saturating_sub(5);
+                for (p, _, munix, sz) in &changed[start..] {
+                    let ev = serde_json::json!({
+                        "type": "touch",
+                        "path": p,
+                        "mod_time": munix,
+                        "size": sz,
+                    });
+                    if write_ws_text(&mut w_half, &serde_json::to_vec(&ev).unwrap_or_default()).await.is_err() {
+                        reader_task.abort();
+                        return;
+                    }
+                }
+            }
+        }
+        if reader_task.is_finished() {
+            break;
+        }
+    }
+    reader_task.abort();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1930,5 +2589,147 @@ mod tests {
         }
         handle.abort();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn png_paste_file_upload_query_write_binary_preview_and_restart_work_end_to_end() {
+        use crate::unix_proxy::unix_raw_call;
+
+        let work = std::env::temp_dir().join(format!(
+            "srv-core-parity-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        let hub = PtyHub::new(work.clone());
+        let sock = work.join("pty.sock");
+        let handle = spawn_worker_unix(sock.clone(), hub.clone()).await.unwrap();
+
+        // 1. Spawn a live session
+        let (st, created): (StatusCode, Option<SessionInfo>) = unix_json_call(
+            &sock,
+            Method::POST,
+            "/api/sessions",
+            &[("Content-Type", "application/json")],
+            Some(Bytes::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "agent": "shell",
+                    "dir": work.to_string_lossy(),
+                    "name": "parity",
+                    "cols": 80,
+                    "rows": 24,
+                }))
+                .unwrap(),
+            )),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+        let sid = created.unwrap().id;
+
+        // 2. POST /api/sessions/{sid}/png with valid minimal PNG header (4x3)
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&4u32.to_be_bytes());
+        fake_png.extend_from_slice(&3u32.to_be_bytes());
+        fake_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let (st, _, body) = unix_raw_call(
+            &sock,
+            Method::POST,
+            &format!("/api/sessions/{sid}/png"),
+            &[("Content-Type", "image/png")],
+            Bytes::from(fake_png.clone()),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK, "png upload failed: {:?}", String::from_utf8_lossy(&body));
+        let png_resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let saved_png = png_resp["path"].as_str().unwrap().to_string();
+        assert!(saved_png.starts_with("/tmp/clip_") && saved_png.ends_with(".png"));
+        assert_eq!(std::fs::read(&saved_png).unwrap(), fake_png);
+        let _ = std::fs::remove_file(&saved_png);
+
+        // Reject invalid non-image payload
+        let (st_bad, _, _) = unix_raw_call(
+            &sock,
+            Method::POST,
+            &format!("/api/sessions/{sid}/png"),
+            &[("Content-Type", "image/png")],
+            Bytes::from_static(b"not an image"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+        // 3. POST /api/files/write?path=... (Desktop Editor & Web UI send path in query string!)
+        let note_path = work.join("hello.txt");
+        let (st_w, _, body_w) = unix_raw_call(
+            &sock,
+            Method::POST,
+            &format!("/api/files/write?path={}", note_path.to_string_lossy()),
+            &[("Content-Type", "application/json")],
+            Bytes::from_static(br#"{"content":"saved via query path\n"}"#),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_w, StatusCode::OK, "write failed: {:?}", String::from_utf8_lossy(&body_w));
+        assert_eq!(std::fs::read_to_string(&note_path).unwrap(), "saved via query path\n");
+
+        // 4. POST /api/files/upload?dir=...&name=... (Desktop drag-drop & Web File Manager!)
+        let (st_u, _, body_u) = unix_raw_call(
+            &sock,
+            Method::POST,
+            &format!("/api/files/upload?dir={}&name=bin.dat", work.to_string_lossy()),
+            &[("Content-Type", "application/octet-stream")],
+            Bytes::from_static(b"\x00\x01\x02BIN"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_u, StatusCode::OK, "upload failed: {:?}", String::from_utf8_lossy(&body_u));
+        let uresp: serde_json::Value = serde_json::from_slice(&body_u).unwrap();
+        assert_eq!(uresp["name"].as_str(), Some("bin.dat"));
+        assert_eq!(uresp["size"].as_u64(), Some(6));
+
+        // 5. GET /api/files/preview?path=... must serialize `"binary": true` (not `"is_binary"`)
+        let bin_path = work.join("bin.dat");
+        let (st_p, _, body_p) = unix_raw_call(
+            &sock,
+            Method::GET,
+            &format!("/api/files/preview?path={}", bin_path.to_string_lossy()),
+            &[],
+            Bytes::new(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_p, StatusCode::OK);
+        let prev: serde_json::Value = serde_json::from_slice(&body_p).unwrap();
+        assert_eq!(prev["binary"].as_bool(), Some(true), "expected `binary: true`, got {prev}");
+
+        // 6. POST /api/sessions/{sid}/restart preserves session ID
+        let (st_r, restarted): (StatusCode, Option<SessionInfo>) = unix_json_call(
+            &sock,
+            Method::POST,
+            &format!("/api/sessions/{sid}/restart"),
+            &[],
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_r, StatusCode::OK);
+        assert_eq!(restarted.unwrap().id, sid);
+
+        assert!(hub.close(&sid));
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

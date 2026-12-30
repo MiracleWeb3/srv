@@ -1,6 +1,6 @@
 [package]
 name = "srv-core"
-version = "0.9.42"
+version = "0.9.43"
 edition = "2021"
 description = "100% Pure-Rust zero-GC engine, gateway, PTY worker, panel, MCP & CLI for SRV"
 
@@ -32,6 +32,7 @@ getrandom = "0.2"
 memchr = "2"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 anyhow = "1"
+alacritty_terminal = "0.26"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

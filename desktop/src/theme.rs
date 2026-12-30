@@ -1661,6 +1661,7 @@ struct ResolvedChrome {
     accent_hover: u32,
     accent_fg: u32,
     accent_link: u32,
+    folder: u32,
 }
 
 impl ResolvedChrome {
@@ -1696,6 +1697,7 @@ impl ResolvedChrome {
             accent_hover: p.accent_hover,
             accent_fg: p.accent_fg,
             accent_link: p.accent_link,
+            folder: p.folder,
         }
     }
 }
@@ -2122,6 +2124,12 @@ fn resolve_ambient_chrome(
                 (p.editor_bg, t_cur, selection, false)
             };
 
+        let folder = if strength > 1e-4 {
+            lerp_hex_oklab(p.folder, accent_link, 0.85 * strength)
+        } else {
+            p.folder
+        };
+
         return ResolvedChrome {
             chrome_bg: p.chrome_bg,
             titlebar_bg: p.editor_bg,
@@ -2146,6 +2154,7 @@ fn resolve_ambient_chrome(
             accent_hover,
             accent_fg,
             accent_link,
+            folder,
         };
     }
 
@@ -2230,6 +2239,7 @@ fn resolve_ambient_chrome(
     };
     let (accent, accent_hover, accent_fg) = solve_accent_pair(blended_acc);
     let accent_link = solve_accent_link(blended_acc, list_active, surface, input_bg, is_light);
+    let folder = lerp_hex_oklab(p.folder, accent_link, 0.85 * strength);
 
     ResolvedChrome {
         chrome_bg,
@@ -2255,6 +2265,7 @@ fn resolve_ambient_chrome(
         accent_hover,
         accent_fg,
         accent_link,
+        folder,
     }
 }
 
@@ -2319,6 +2330,7 @@ fn lerp_chrome_oklab(a: &ResolvedChrome, b: &ResolvedChrome, t: f32) -> Resolved
         accent_hover: lerp_hex_oklab(a.accent_hover, b.accent_hover, t),
         accent_fg: if t < 0.5 { a.accent_fg } else { b.accent_fg },
         accent_link: lerp_hex_oklab(a.accent_link, b.accent_link, t),
+        folder: lerp_hex_oklab(a.folder, b.folder, t),
     }
 }
 
@@ -3062,7 +3074,7 @@ pub fn danger_ink() -> Rgba {
     blend_opaque(pal().ink_bright, pal().danger, 28, 100)
 }
 pub fn folder_tint() -> Rgba {
-    rgb(pal().folder)
+    rgb(resolved_chrome().folder)
 }
 pub fn terminal_cursor() -> Rgba {
     rgb(resolved_chrome().terminal_cursor)

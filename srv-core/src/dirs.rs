@@ -54,7 +54,7 @@ pub struct FilePreview {
     pub content: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(rename = "binary", alias = "is_binary", default, skip_serializing_if = "std::ops::Not::not")]
     pub is_binary: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub start_line: usize,

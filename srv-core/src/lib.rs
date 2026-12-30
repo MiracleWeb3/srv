@@ -25,6 +25,7 @@ pub mod onboard;
 pub mod panel;
 pub mod path_guard;
 pub mod proc_stats;
+pub mod real_vt;
 pub mod screen;
 pub mod setup;
 pub mod sound_packs;
