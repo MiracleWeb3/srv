@@ -15,7 +15,7 @@ use crate::client::{NodeClient, SessionInfo, TerminalOutbound, TerminalStreamEve
 use crate::icons;
 use crate::motion::{ActivityMeter, SmearCursorState};
 use crate::settings::DesktopSettings;
-use crate::terminal::clipboard::{self, ClipboardPayload};
+use crate::terminal::clipboard::{self, ClipboardPayload, GpuiClipboardSnapshot};
 use crate::terminal::element::{RowShapeCache, TerminalElement};
 use crate::terminal::emulator::{
     self, encode_mouse_button, normalize_hotkey, CursorShape, NetworkLinkStats, PredictionState,
@@ -262,6 +262,7 @@ pub struct TerminalPane {
     last_bg_activity_ping: Option<Instant>,
     motion_ticking: bool,
     last_motion_tick: Instant,
+    paste_in_flight: bool,
 }
 
 impl TerminalPane {
@@ -383,6 +384,7 @@ impl TerminalPane {
             last_bg_activity_ping: None,
             motion_ticking: false,
             last_motion_tick: Instant::now(),
+            paste_in_flight: false,
         };
 
         pane.connect_stream(cx);
@@ -1112,56 +1114,139 @@ impl TerminalPane {
         .detach();
     }
 
-    /// Reads system clipboard on a background tokio task:
-    /// - Image -> fast PNG encode -> POST `/api/sessions/{id}/png` -> sends path into terminal via binary WS!
-    /// - Text -> bracketed paste straight into terminal at 0ms latency!
+    /// Ultra-fast native clipboard paste:
+    /// - Text -> instant 0 ms bracketed paste directly onto the live WS.
+    /// - Image -> single native GPUI read (no double-read / subprocess stall) -> smart
+    ///   compression (<=220 KB 0 ms passthrough, >220 KB/4K shrunk 10x–35x to crisp JPEG)
+    ///   -> SHA-256 0 ms repeat cache -> single-RTT `POST /api/sessions/{id}/png?paste=1`.
     pub fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.paste_from_clipboard_impl(false, cx);
+    }
+
+    fn paste_from_clipboard_impl(&mut self, prefer_primary: bool, cx: &mut Context<Self>) {
         if self.session.read_only {
             self.set_toast("Session is read-only".into(), true, cx);
             return;
         }
         self.notify_user_input(false, cx);
+
+        // Single native GPUI clipboard snapshot (keeps BOTH image and text without discarding images).
+        let gpui_clip = if prefer_primary {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                clipboard::extract_gpui_clipboard(cx.read_from_primary())
+                    .or_else(|| clipboard::extract_gpui_clipboard(cx.read_from_clipboard()))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            {
+                clipboard::extract_gpui_clipboard(cx.read_from_clipboard())
+            }
+        } else {
+            clipboard::extract_gpui_clipboard(cx.read_from_clipboard())
+        };
+
+        // Fast 0 ms synchronous text paste when OS clipboard clearly holds text.
+        if let Some(GpuiClipboardSnapshot::Text(text)) = gpui_clip {
+            if let Some(ref tx) = self.out_tx {
+                let bytes = clipboard::format_paste_bytes(&text, self.emulator.bracketed_paste());
+                let _ = tx.send(TerminalOutbound::RawBytes(bytes));
+            }
+            return;
+        }
+
+        // Single-flight guard prevents key-repeat or impatient retries from spawning duplicate uploads.
+        if self.paste_in_flight {
+            self.set_toast("Still uploading previous screenshot…".into(), false, cx);
+            return;
+        }
+        self.paste_in_flight = true;
+
+        if matches!(gpui_clip, Some(GpuiClipboardSnapshot::Image { .. })) {
+            self.set_toast("Uploading screenshot…".into(), false, cx);
+        }
+
         let client = self.client.clone();
+        let server_base = client.base_url().to_string();
         let sid = self.session.id.clone();
         let bracketed = self.emulator.bracketed_paste();
         let out_tx = self.out_tx.clone();
         let rt = self.rt.clone();
-        let gpui_fallback_text = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .filter(|s| !s.is_empty());
         let (res_tx, res_rx) = tokio::sync::oneshot::channel::<Result<Option<String>, String>>();
 
         rt.spawn(async move {
             let started = Instant::now();
-            let payload = tokio::task::spawn_blocking(clipboard::read_clipboard_or_primary)
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-
-            let payload = match payload {
-                Ok(ClipboardPayload::Empty) | Err(_) if gpui_fallback_text.is_some() => {
-                    Ok(ClipboardPayload::Text(gpui_fallback_text.unwrap()))
+            let payload: Result<ClipboardPayload, String> = match gpui_clip {
+                Some(GpuiClipboardSnapshot::Image { bytes, format }) => {
+                    tokio::task::spawn_blocking(move || {
+                        clipboard::prepare_encoded_image(bytes, Some(format))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+                    .map(|prep| ClipboardPayload::Image {
+                        bytes: prep.bytes,
+                        mime: prep.mime,
+                        width: prep.width,
+                        height: prep.height,
+                        raw_bytes: prep.raw_bytes,
+                        sha256: prep.sha256,
+                    })
                 }
-                other => other,
+                _ => tokio::task::spawn_blocking(clipboard::read_clipboard_or_primary)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string())),
             };
 
             match payload {
                 Ok(ClipboardPayload::Image {
-                    png_bytes,
+                    bytes,
+                    mime,
                     width,
                     height,
+                    raw_bytes,
+                    sha256,
                 }) => {
-                    let kb = (png_bytes.len() + 1023) / 1024;
-                    match client.upload_image(&sid, png_bytes, "image/png").await {
-                        Ok(remote_path) => {
+                    let kb = (bytes.len() + 1023) / 1024;
+                    if let Some(cached_path) = clipboard::lookup_cached_upload(&server_base, &sha256) {
+                        if let Some(tx) = out_tx {
+                            let insert = format!("{cached_path} ");
+                            let _ = tx.send(TerminalOutbound::RawBytes(insert.into_bytes()));
+                        }
+                        let ms = started.elapsed().as_millis();
+                        let _ = res_tx.send(Ok(Some(format!(
+                            "Pasted {kb} KB ({width}x{height}, cached) in {ms} ms"
+                        ))));
+                        return;
+                    }
+
+                    match client
+                        .upload_image_with_paste(&sid, bytes.clone(), mime, true)
+                        .await
+                    {
+                        Ok(uploaded) => {
                             let ms = started.elapsed().as_millis();
-                            if let Some(tx) = out_tx {
-                                let insert = format!("{remote_path} ");
-                                let _ = tx.send(TerminalOutbound::RawBytes(insert.into_bytes()));
+                            clipboard::remember_cached_upload(
+                                &server_base,
+                                sha256,
+                                uploaded.path.clone(),
+                            );
+                            if !uploaded.pasted {
+                                if let Some(tx) = out_tx {
+                                    let insert = format!("{} ", uploaded.path);
+                                    let _ = tx.send(TerminalOutbound::RawBytes(insert.into_bytes()));
+                                }
                             }
+                            let saved_note = if raw_bytes > bytes.len() + 32 * 1024 {
+                                let pct = 100u64.saturating_sub(
+                                    ((bytes.len() as u64) * 100) / (raw_bytes.max(1) as u64),
+                                );
+                                format!(", -{pct}%")
+                            } else {
+                                String::new()
+                            };
                             let _ = res_tx.send(Ok(Some(format!(
-                                "Uploaded {kb} KB ({width}x{height}) in {ms} ms"
+                                "Pasted {kb} KB ({width}x{height}{saved_note}) in {ms} ms"
                             ))));
                         }
                         Err(e) => {
@@ -1186,13 +1271,17 @@ impl TerminalPane {
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = res_rx.await {
-                let _ = this.update(cx, |pane, cx| match result {
-                    Ok(Some(msg)) => pane.set_toast(msg, false, cx),
-                    Ok(None) => {}
-                    Err(err) => pane.set_toast(err, true, cx),
-                });
-            }
+            let result = res_rx.await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.paste_in_flight = false;
+                if let Ok(res) = result {
+                    match res {
+                        Ok(Some(msg)) => pane.set_toast(msg, false, cx),
+                        Ok(None) => {}
+                        Err(err) => pane.set_toast(err, true, cx),
+                    }
+                }
+            });
         })
         .detach();
     }
@@ -1226,7 +1315,20 @@ impl TerminalPane {
                 };
                 total_bytes += bytes.len();
                 let remote_path = if let Some(mime) = clipboard::detect_image_mime(&bytes) {
-                    match client.upload_image(&sid, bytes, mime).await {
+                    let (send_bytes, send_mime) =
+                        match tokio::task::spawn_blocking(move || {
+                            clipboard::prepare_encoded_image(bytes, None)
+                        })
+                        .await
+                        {
+                            Ok(Ok(prep)) => (prep.bytes, prep.mime),
+                            _ => {
+                                let _ = res_tx.send(Err("Failed to prepare image".into()));
+                                return;
+                            }
+                        };
+                    let _ = mime;
+                    match client.upload_image(&sid, send_bytes, send_mime).await {
                         Ok(p) => p,
                         Err(e) => {
                             let _ = res_tx.send(Err(format!("Image upload: {e}")));
@@ -1312,11 +1414,15 @@ impl TerminalPane {
         }
 
         // Ctrl+V / Ctrl+Shift+V / Cmd+V / Shift+Insert: native image/text clipboard paste.
-        if ((mods.control || mods.platform) && !mods.alt && norm == Some('v'))
-            || (mods.shift && !mods.control && !mods.alt && !mods.platform && key == "insert")
-        {
+        // Ignore key-repeat (`event.is_held`) so holding Ctrl+V never triggers duplicate uploads.
+        let is_ctrl_paste = (mods.control || mods.platform) && !mods.alt && norm == Some('v');
+        let is_shift_insert =
+            mods.shift && !mods.control && !mods.alt && !mods.platform && key == "insert";
+        if is_ctrl_paste || is_shift_insert {
             cx.stop_propagation();
-            self.paste_from_clipboard(cx);
+            if !event.is_held {
+                self.paste_from_clipboard_impl(is_shift_insert, cx);
+            }
             return;
         }
 

@@ -2714,6 +2714,12 @@ fn pcm_clip_cache() -> &'static Mutex<PcmClipCache> {
     CACHE.get_or_init(|| Mutex::new(PcmClipCache::default()))
 }
 
+pub fn clear_pcm_cache_for_dir(dir: &Path) {
+    if let Ok(mut cache) = pcm_clip_cache().lock() {
+        cache.entries.retain(|path, _| !path.starts_with(dir));
+    }
+}
+
 fn audio_file_sig(path: &Path) -> Option<(u128, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta

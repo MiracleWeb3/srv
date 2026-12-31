@@ -132,6 +132,8 @@ pub enum SettingsAction {
     SetUiFoley(String),
     SelectVoicePack(String),
     UpgradeGladosPack,
+    DeleteVoicePack(String),
+    CancelVoicePackInstall,
     RefreshVoiceCatalog,
     #[allow(dead_code)]
     TestNotificationSound(crate::notifications::NotificationKind),
@@ -180,6 +182,7 @@ pub struct VoicePackViewState {
     pub catalog: Vec<crate::sound_packs::RegistryPack>,
     pub installed: std::collections::HashSet<String>,
     pub installing: Option<String>,
+    pub install_progress: Option<String>,
     pub registry_loading: bool,
     pub status_note: Option<String>,
     #[allow(dead_code)]
@@ -597,6 +600,7 @@ impl Render for SettingsWindow {
                     catalog: ws_r.voice_pack_catalog.clone(),
                     installed: ws_r.voice_packs_installed.clone(),
                     installing: ws_r.voice_pack_installing.clone(),
+                    install_progress: ws_r.voice_pack_progress.clone(),
                     registry_loading: ws_r.voice_registry_loading,
                     status_note: ws_r.voice_pack_status.clone(),
                     search_query,
@@ -2019,7 +2023,12 @@ fn render_notifications_pane(
         crate::sound_packs::GLADOS_PACK_ID,
     );
     let glados_badge = if glados_installing {
-        "Installing…".to_string()
+        voice_state
+            .install_progress
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("Installing · {s}"))
+            .unwrap_or_else(|| "Installing…".to_string())
     } else if glados_needs_upgrade {
         "Upgrade Available".to_string()
     } else if glados_selected && glados_installed {
@@ -2046,6 +2055,8 @@ fn render_notifications_pane(
 
     let cb_glados_click = on_action.clone();
     let cb_glados_upgrade = on_action.clone();
+    let cb_glados_cancel = on_action.clone();
+    let cb_glados_delete = on_action.clone();
     let glados_hero_card = div()
         .id("voice-pack-glados-hero")
         .w_full()
@@ -2190,6 +2201,15 @@ fn render_notifications_pane(
                         .child(SharedString::from(glados_meta)),
                 ),
         )
+        .when(glados_installing, |row| {
+            row.child(ui::push_button(
+                "glados-cancel-btn",
+                "Cancel",
+                ButtonStyle::Secondary,
+                false,
+                move |w, cx| cb_glados_cancel(SettingsAction::CancelVoicePackInstall, w, cx),
+            ))
+        })
         .when(glados_needs_upgrade && !glados_installing, |row| {
             row.child(ui::push_button(
                 "glados-upgrade-btn",
@@ -2198,6 +2218,39 @@ fn render_notifications_pane(
                 sound_disabled,
                 move |w, cx| cb_glados_upgrade(SettingsAction::UpgradeGladosPack, w, cx),
             ))
+        })
+        .when(glados_installed && !glados_installing, |row| {
+            let cb_del = cb_glados_delete.clone();
+            row.child(
+                div()
+                    .id("voice-pack-delete-glados")
+                    .w(theme::s(26.0))
+                    .h(theme::s(26.0))
+                    .rounded(theme::s(6.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::danger_tint()))
+                    .active(|s| s.opacity(0.75))
+                    .tooltip(tooltip::tip("Delete GLaDOS pack from disk", None))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    })
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        cb_del(
+                            SettingsAction::DeleteVoicePack(
+                                crate::sound_packs::GLADOS_PACK_ID.to_string(),
+                            ),
+                            w,
+                            cx,
+                        );
+                    })
+                    .child(icons::icon(icons::TRASH, 13.0, theme::danger())),
+            )
         });
 
     let secondary_packs: Vec<&crate::sound_packs::RegistryPack> = voice_state
@@ -2211,19 +2264,30 @@ fn render_notifications_pane(
             let mut row = div().w_full().flex().gap(theme::s(6.0));
             for pack in pair {
                 let pack_id = pack.name.clone();
+                let pack_id_del = pack.name.clone();
+                let pack_title_del = pack.title().to_string();
                 let selected = active_voice_pack.as_deref() == Some(pack_id.as_str());
                 let installed = voice_state.installed.contains(&pack_id) || pack.is_custom;
                 let installing = voice_state.installing.as_deref() == Some(pack_id.as_str());
-                let status_label = if installing {
-                    "Installing…"
+                let status_label: SharedString = if installing {
+                    SharedString::from(
+                        voice_state
+                            .install_progress
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("{s}"))
+                            .unwrap_or_else(|| "Installing…".to_string()),
+                    )
                 } else if selected && installed {
-                    "Active"
+                    SharedString::from("Active")
                 } else if installed {
-                    "Ready"
+                    SharedString::from("Ready")
                 } else {
-                    "Install"
+                    SharedString::from("Install")
                 };
                 let cb = on_action.clone();
+                let cb_del = on_action.clone();
+                let cb_cancel = on_action.clone();
                 row = row.child(
                     div()
                         .id(SharedString::from(format!("voice-pack-{pack_id}")))
@@ -2335,31 +2399,116 @@ fn render_notifications_pane(
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px(theme::s(5.0))
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .bg(if installing {
-                                                    theme::waiting_tint()
-                                                } else if selected {
-                                                    theme::accent_tint()
-                                                } else if installed {
-                                                    theme::ready_tint()
-                                                } else {
-                                                    theme::bg_elevated()
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::s(4.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .px(theme::s(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(if installing {
+                                                            theme::waiting_tint()
+                                                        } else if selected {
+                                                            theme::accent_tint()
+                                                        } else if installed {
+                                                            theme::ready_tint()
+                                                        } else {
+                                                            theme::bg_elevated()
+                                                        })
+                                                        .text_size(theme::st(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if installing {
+                                                            theme::waiting()
+                                                        } else if selected {
+                                                            theme::accent_link()
+                                                        } else if installed {
+                                                            theme::ready()
+                                                        } else {
+                                                            theme::ink_secondary()
+                                                        })
+                                                        .child(status_label),
+                                                )
+                                                .when(installing, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "voice-pack-cancel-{pack_id_del}"
+                                                            )))
+                                                            .px(theme::s(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(theme::s(4.0))
+                                                            .bg(theme::bg_elevated())
+                                                            .text_size(theme::st(9.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::danger())
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme::danger_tint()))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    window.prevent_default();
+                                                                },
+                                                            )
+                                                            .on_click(move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb_cancel(
+                                                                    SettingsAction::CancelVoicePackInstall,
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            })
+                                                            .child("Cancel"),
+                                                    )
                                                 })
-                                                .text_size(theme::st(9.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if installing {
-                                                    theme::waiting()
-                                                } else if selected {
-                                                    theme::accent_link()
-                                                } else if installed {
-                                                    theme::ready()
-                                                } else {
-                                                    theme::ink_secondary()
-                                                })
-                                                .child(status_label),
+                                                .when(installed && !installing, |el| {
+                                                    let del_id = pack_id_del.clone();
+                                                    el.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "voice-pack-delete-{pack_id_del}"
+                                                            )))
+                                                            .w(theme::s(20.0))
+                                                            .h(theme::s(20.0))
+                                                            .rounded(theme::s(5.0))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme::danger_tint()))
+                                                            .active(|s| s.opacity(0.75))
+                                                            .tooltip(tooltip::tip(
+                                                                format!("Delete {pack_title_del}"),
+                                                                None,
+                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    window.prevent_default();
+                                                                },
+                                                            )
+                                                            .on_click(move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb_del(
+                                                                    SettingsAction::DeleteVoicePack(
+                                                                        del_id.clone(),
+                                                                    ),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            })
+                                                            .child(icons::icon(
+                                                                icons::TRASH,
+                                                                11.0,
+                                                                theme::danger(),
+                                                            )),
+                                                    )
+                                                }),
                                         ),
                                 )
                                 .child(

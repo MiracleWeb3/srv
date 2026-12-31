@@ -1340,6 +1340,11 @@ pub async fn handle_request(
                     return Ok(json_resp(StatusCode::OK, &manifest));
                 }
             }
+            ["sound-packs", "bundle", pack_id] => {
+                if let Ok(resp) = crate::sound_packs::serve_pack_bundle(&gw_home, pack_id) {
+                    return Ok(add_security_headers(resp));
+                }
+            }
             ["sound-packs", "audio", pack_id, rest @ ..] if !rest.is_empty() => {
                 let rel = rest.join("/");
                 if let Ok(resp) = crate::sound_packs::serve_pack_clip(&gw_home, pack_id, &rel) {
@@ -1353,6 +1358,24 @@ pub async fn handle_request(
                 }
             }
             _ => {}
+        }
+    }
+    if method == Method::DELETE && route.starts_with("sound-packs/pack/") {
+        if !viewer.is_root_admin() {
+            return Ok(text_resp(StatusCode::FORBIDDEN, "owner access required"));
+        }
+        let pack_id = route.trim_start_matches("sound-packs/pack/").trim_matches('/');
+        let gw_home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        if crate::sound_packs::delete_sound_pack(&gw_home, pack_id).is_ok() {
+            return Ok(add_security_headers(
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            ));
         }
     }
 
@@ -1523,6 +1546,15 @@ pub async fn handle_request(
             return Ok(json_resp(StatusCode::OK, &state.path_guard.list_for_grant(gid)));
         }
         return Ok(json_resp(StatusCode::OK, &Vec::<serde_json::Value>::new()));
+    }
+
+    // 7a. Protect destructive sound-pack endpoints (RootOwner only)
+    if (route == "sound-packs" || route.starts_with("sound-packs/"))
+        && method != Method::GET
+        && method != Method::HEAD
+        && !viewer.is_root_admin()
+    {
+        return Ok(text_resp(StatusCode::FORBIDDEN, "owner access required"));
     }
 
     // 7b. Super Root path guard enforcement for non-superroot grants (query-level & session-create)
@@ -2574,6 +2606,11 @@ pub async fn spawn_gateway(
             hyper_util::rt::TokioExecutor::new(),
         );
         builder.http1().half_close(true);
+        builder
+            .http2()
+            .adaptive_window(true)
+            .initial_stream_window_size(4 * 1024 * 1024)
+            .initial_connection_window_size(8 * 1024 * 1024);
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;

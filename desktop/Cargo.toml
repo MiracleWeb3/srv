@@ -1,6 +1,6 @@
 [package]
 name = "srv-desktop"
-version = "0.9.44"
+version = "0.9.45"
 edition = "2021"
 description = "Native GPUI desktop workspace for SRV"
 
@@ -14,6 +14,7 @@ futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "stream"] }
 arboard = "3"
 png = "0.17"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

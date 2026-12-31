@@ -6,6 +6,9 @@ const uploading = new Set();
 const wsEncoder = new TextEncoder();
 const fastImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const attachmentThumbUrls = new Map();
+const imageUploadCache = new Map();
+const FAST_IMG_PASSTHROUGH_BYTES = 220 * 1024;
+const MAX_IMG_UPLOAD_EDGE = 2048;
 
 let live = false;
 let modelMenu = false;
@@ -210,36 +213,87 @@ function editSnippets() {
   pane('Quick Prompts', [field, saveBtn], 'snippets');
 }
 
-async function readPicture(file) {
-  if (fastImageTypes.has(file.type) && file.size <= 8 * 1024 * 1024) {
-    return { png: file, thumb: URL.createObjectURL(file), isBlobUrl: true };
+async function fingerprintBlob(blob) {
+  try {
+    if (crypto?.subtle && blob.size <= 16 * 1024 * 1024) {
+      const buf = await blob.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {}
+  return '';
+}
+
+async function readPicture(file, needThumb = true) {
+  if (fastImageTypes.has(file.type) && file.size <= FAST_IMG_PASSTHROUGH_BYTES) {
+    return {
+      png: file,
+      thumb: needThumb ? URL.createObjectURL(file) : '',
+      isBlobUrl: needThumb,
+      rawSize: file.size
+    };
   }
-  const img = new Image();
-  const reader = new FileReader();
-  const loaded = new Promise((ok, fail) => {
-    reader.onload = () => { img.src = reader.result; };
-    reader.onerror = fail;
-    img.onload = ok;
-    img.onerror = () => fail(Error('Unsupported image format'));
-  });
-  reader.readAsDataURL(file);
-  await loaded;
+
+  let src = null;
+  let w = 0;
+  let h = 0;
+  let cleanup = null;
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(file);
+      src = bmp;
+      w = bmp.width;
+      h = bmp.height;
+      cleanup = () => { try { bmp.close(); } catch {} };
+    } catch {}
+  }
+
+  if (!src) {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    try {
+      await new Promise((ok, fail) => {
+        img.onload = ok;
+        img.onerror = () => fail(Error('Unsupported image format'));
+        img.src = url;
+      });
+      src = img;
+      w = img.naturalWidth;
+      h = img.naturalHeight;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
 
   function canvasAt(limit) {
-    const ratio = Math.min(1, limit / Math.max(img.naturalWidth, img.naturalHeight));
+    const ratio = Math.min(1, limit / Math.max(w, h, 1));
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(img.naturalWidth * ratio));
-    canvas.height = Math.max(1, Math.round(img.naturalHeight * ratio));
-    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    canvas.width = Math.max(1, Math.round(w * ratio));
+    canvas.height = Math.max(1, Math.round(h * ratio));
+    canvas.getContext('2d').drawImage(src, 0, 0, canvas.width, canvas.height);
     return canvas;
   }
 
-  let png = file;
-  if (file.type !== 'image/png' || file.size > 12 * 1024 * 1024 || img.naturalWidth * img.naturalHeight > 16000000) {
-    png = await new Promise(resolve => canvasAt(2600).toBlob(resolve, 'image/png'));
+  try {
+    const needsResize = Math.max(w, h) > MAX_IMG_UPLOAD_EDGE || w * h > 16000000;
+    const canvas = canvasAt(MAX_IMG_UPLOAD_EDGE);
+    let optimized = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.86));
+    if (!optimized || optimized.type !== 'image/webp') {
+      optimized = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.88));
+    }
+
+    let out = optimized || file;
+    const canKeepOrig = !needsResize && fastImageTypes.has(file.type) && file.size <= 10 * 1024 * 1024;
+    if (canKeepOrig && (!optimized || file.size <= optimized.size * 1.15)) {
+      out = file;
+    }
+    if (!out) throw Error('Failed to prepare image');
+    const thumb = needThumb ? canvasAt(96).toDataURL('image/jpeg', 0.75) : '';
+    return { png: out, thumb, isBlobUrl: false, rawSize: file.size };
+  } finally {
+    if (cleanup) cleanup();
   }
-  if (!png) throw Error('Failed to prepare image');
-  return { png, thumb: canvasAt(96).toDataURL('image/jpeg', 0.75), isBlobUrl: false };
 }
 
 async function attachFile(file, id) {
@@ -247,7 +301,7 @@ async function attachFile(file, id) {
   uploading.add(id);
   composeState();
   try {
-    const { png, thumb, isBlobUrl } = await readPicture(file);
+    const { png, thumb, isBlobUrl } = await readPicture(file, true);
     const { path } = await api(target('png', id), png, true);
     revokeThumbUrl(id);
     if (isBlobUrl) attachmentThumbUrls.set(id, thumb);
@@ -283,17 +337,40 @@ async function pasteImageToTerminal(file, id) {
   const t0 = performance.now();
   notice('Uploading image…');
   try {
-    const payload = (fastImageTypes.has(file.type) && file.size <= 8 * 1024 * 1024)
-      ? file
-      : (await readPicture(file)).png;
-    const { path } = await api(target('png', id), payload, true);
-    const entry = typeof termPool !== 'undefined' ? termPool.get(id) : null;
-    const ws = entry?.socket || (id === active ? socket : null);
-    if (!ws || ws.readyState !== WebSocket.OPEN) throw Error('Terminal not connected');
-    ws.send(wsEncoder.encode(' ' + path + ' '));
+    const hash = await fingerprintBlob(file);
+    const cached = hash ? imageUploadCache.get(hash) : null;
+    if (cached && Date.now() - cached.ts < 600000) {
+      const entry = typeof termPool !== 'undefined' ? termPool.get(id) : null;
+      const ws = entry?.socket || (id === active ? socket : null);
+      if (!ws || ws.readyState !== WebSocket.OPEN) throw Error('Terminal not connected');
+      ws.send(wsEncoder.encode(cached.path + ' '));
+      const ms = Math.max(1, Math.round(performance.now() - t0));
+      notice('Pasted ' + cached.path + ' (cached · ' + ms + ' ms)');
+      return;
+    }
+
+    const { png: payload, rawSize } = await readPicture(file, false);
+    const res = await api(target('png', id) + '?paste=1', payload, true);
+    const path = res.path;
+    if (hash) {
+      if (imageUploadCache.size >= 48) {
+        const oldest = imageUploadCache.keys().next().value;
+        if (oldest) imageUploadCache.delete(oldest);
+      }
+      imageUploadCache.set(hash, { path, ts: Date.now() });
+    }
+    if (!res.pasted) {
+      const entry = typeof termPool !== 'undefined' ? termPool.get(id) : null;
+      const ws = entry?.socket || (id === active ? socket : null);
+      if (!ws || ws.readyState !== WebSocket.OPEN) throw Error('Terminal not connected');
+      ws.send(wsEncoder.encode(' ' + path + ' '));
+    }
     const ms = Math.max(1, Math.round(performance.now() - t0));
     const kb = Math.max(1, Math.round((payload.size || 0) / 1024));
-    notice('Uploaded ' + path + ' (' + kb + ' KB · ' + ms + ' ms)');
+    const saved = rawSize > (payload.size || 0) + 32768
+      ? ' · -' + Math.round((1 - payload.size / rawSize) * 100) + '%'
+      : '';
+    notice('Pasted ' + path + ' (' + kb + ' KB' + saved + ' · ' + ms + ' ms)');
   } finally {
     uploading.delete(id);
     composeState();

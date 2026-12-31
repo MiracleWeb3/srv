@@ -548,6 +548,12 @@ pub enum NodeEvent {
     Disconnected(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct UploadedImage {
+    pub path: String,
+    pub pasted: bool,
+}
+
 #[derive(Clone)]
 pub struct NodeClient {
     http: reqwest::Client,
@@ -564,9 +570,16 @@ impl NodeClient {
             return Err(anyhow!("server {} is not an HTTPS node", server.host));
         }
         let http = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(300))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(20))
             .tcp_nodelay(true)
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(Some(4 * 1024 * 1024))
+            .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
+            .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+            .http2_keep_alive_timeout(Duration::from_secs(8))
+            .http2_keep_alive_while_idle(true)
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(30))
             .build()
@@ -716,21 +729,76 @@ impl NodeClient {
     }
 
     pub async fn upload_image(&self, id: &str, bytes: Vec<u8>, content_type: &str) -> Result<String> {
+        let out = self
+            .upload_image_with_paste(id, bytes, content_type, false)
+            .await?;
+        Ok(out.path)
+    }
+
+    pub async fn upload_image_with_paste(
+        &self,
+        id: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        auto_paste: bool,
+    ) -> Result<UploadedImage> {
         #[derive(Deserialize)]
         struct Resp {
             path: String,
+            #[serde(default)]
+            pasted: bool,
         }
+        let endpoint = if auto_paste {
+            self.url(&format!("/api/sessions/{id}/png?paste=1"))
+        } else {
+            self.url(&format!("/api/sessions/{id}/png"))
+        };
+        let auth = self.auth_header();
+        let mut last_err: Option<anyhow::Error> = None;
+
+        // 2 attempts: first uses the hot adaptive-window HTTP/2 pool; if a stale NAT/proxy
+        // socket resets mid-POST, immediately retry once on a fresh TCP/TLS connection.
+        for attempt in 0..2 {
+            let mut req = self
+                .http
+                .post(&endpoint)
+                .header(reqwest::header::AUTHORIZATION, &auth)
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .timeout(Duration::from_secs(15))
+                .body(bytes.clone());
+            if attempt > 0 {
+                req = req.header(reqwest::header::CONNECTION, "close");
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let resp = Self::check_error(resp).await?;
+                    let out: Resp = resp.json().await?;
+                    return Ok(UploadedImage {
+                        path: out.path,
+                        pasted: out.pasted,
+                    });
+                }
+                Err(e) => {
+                    let retryable = e.is_connect() || e.is_request() || e.is_body() || e.is_timeout();
+                    last_err = Some(e.into());
+                    if !retryable || attempt == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("image upload failed")))
+    }
+
+    pub async fn fetch_sound_pack_bundle(&self, pack_id: &str) -> Result<reqwest::Response> {
         let resp = self
             .http
-            .post(self.url(&format!("/api/sessions/{id}/png")))
+            .get(self.url(&format!("/api/sound-packs/bundle/{pack_id}")))
             .header(reqwest::header::AUTHORIZATION, self.auth_header())
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .body(bytes)
+            .timeout(Duration::from_secs(45))
             .send()
             .await?;
-        let resp = Self::check_error(resp).await?;
-        let out: Resp = resp.json().await?;
-        Ok(out.path)
+        Self::check_error(resp).await
     }
 
     pub async fn list_files(&self, path: &str, hidden: bool) -> Result<FileListing> {

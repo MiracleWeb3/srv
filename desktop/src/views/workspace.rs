@@ -1563,6 +1563,11 @@ pub struct Workspace {
     pub(crate) voice_pack_catalog: Vec<crate::sound_packs::RegistryPack>,
     pub(crate) voice_packs_installed: HashSet<String>,
     pub(crate) voice_pack_installing: Option<String>,
+    pub(crate) voice_pack_progress: Option<String>,
+    pub(crate) voice_pack_rev: u64,
+    voice_pack_cancel: Option<Arc<AtomicBool>>,
+    voice_pack_abort: Option<tokio::task::AbortHandle>,
+    voice_pack_install_gen: u64,
     pub(crate) voice_registry_loading: bool,
     pub(crate) voice_pack_status: Option<String>,
     settings_ui_state: SettingsUiState,
@@ -2045,6 +2050,11 @@ impl Workspace {
             voice_pack_catalog,
             voice_packs_installed,
             voice_pack_installing: None,
+            voice_pack_progress: None,
+            voice_pack_rev: 0,
+            voice_pack_cancel: None,
+            voice_pack_abort: None,
+            voice_pack_install_gen: 0,
             voice_registry_loading: false,
             voice_pack_status: None,
             settings_ui_state,
@@ -3302,6 +3312,7 @@ impl Workspace {
             let _ = this.update(cx, |ws, cx| {
                 ws.voice_registry_loading = false;
                 ws.voice_packs_installed = crate::sound_packs::list_installed_pack_ids();
+                ws.voice_pack_rev = ws.voice_pack_rev.wrapping_add(1);
                 match res {
                     Ok(Ok(catalog)) => {
                         let count = catalog.len();
@@ -3330,6 +3341,52 @@ impl Workspace {
         .detach();
     }
 
+    fn cancel_voice_pack_install(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.voice_pack_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(abort) = self.voice_pack_abort.take() {
+            abort.abort();
+        }
+        self.voice_pack_install_gen = self.voice_pack_install_gen.wrapping_add(1);
+        let had = self.voice_pack_installing.take();
+        self.voice_pack_progress = None;
+        if had.is_some() {
+            self.voice_pack_status = Some("Voice pack install cancelled".to_string());
+        }
+        self.voice_pack_rev = self.voice_pack_rev.wrapping_add(1);
+        cx.notify();
+        cx.refresh_windows();
+    }
+
+    fn delete_voice_pack(&mut self, pack_id: String, cx: &mut Context<Self>) {
+        if !crate::sound_packs::is_safe_pack_id(&pack_id) {
+            return;
+        }
+        if self.voice_pack_installing.as_deref() == Some(pack_id.as_str()) {
+            self.cancel_voice_pack_install(cx);
+        }
+        let title = crate::sound_packs::display_label_for_pack_id(&pack_id);
+        match crate::sound_packs::delete_pack(&pack_id) {
+            Ok(()) => {
+                self.voice_packs_installed.remove(&pack_id);
+                if self.settings.active_voice_pack_id() == Some(pack_id.as_str()) {
+                    self.settings.notify_sound_preset = "tahoe-trophy".to_string();
+                    self.save_and_apply_settings(cx);
+                }
+                self.voice_pack_catalog = crate::sound_packs::load_cached_registry();
+                self.voice_packs_installed = crate::sound_packs::list_installed_pack_ids();
+                self.voice_pack_status = Some(format!("Deleted {title}"));
+            }
+            Err(e) => {
+                self.voice_pack_status = Some(format!("Failed to delete {title}: {e}"));
+            }
+        }
+        self.voice_pack_rev = self.voice_pack_rev.wrapping_add(1);
+        cx.notify();
+        cx.refresh_windows();
+    }
+
     fn select_or_install_voice_pack(&mut self, pack_id: String, force_reinstall: bool, cx: &mut Context<Self>) {
         if !crate::sound_packs::is_safe_pack_id(&pack_id) {
             return;
@@ -3351,6 +3408,7 @@ impl Workspace {
                 Some(q) => format!("{title}: “{q}”"),
                 None => format!("{title} active"),
             });
+            self.voice_pack_rev = self.voice_pack_rev.wrapping_add(1);
             cx.notify();
             cx.refresh_windows();
             return;
@@ -3365,30 +3423,92 @@ impl Workspace {
             .cloned()
         else {
             self.voice_pack_status = Some(format!("Pack {pack_id} not found in roster"));
+            self.voice_pack_rev = self.voice_pack_rev.wrapping_add(1);
             cx.notify();
             cx.refresh_windows();
             return;
         };
         let label = pack.title().to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.voice_pack_install_gen = self.voice_pack_install_gen.wrapping_add(1);
+        let gen = self.voice_pack_install_gen;
+        self.voice_pack_cancel = Some(cancel.clone());
         self.voice_pack_installing = Some(pack_id.clone());
+        self.voice_pack_progress = Some("Starting…".to_string());
         self.voice_pack_status = Some(if pack_id == crate::sound_packs::GLADOS_PACK_ID {
-            format!("Installing {label} (166+ Portal 1/2/Co-op studio clips)…")
+            format!("Syncing {label} (196 studio-mastered MP3 lines)…")
         } else {
             format!("Downloading {label}…")
         });
+        self.voice_pack_rev = self.voice_pack_rev.wrapping_add(1);
         cx.notify();
         cx.refresh_windows();
 
+        let server_client = self.clients.get(&self.active_server).cloned().or_else(|| {
+            self.clients.values().next().cloned()
+        });
+        let mut mirror_bases = Vec::new();
+        let custom = self.settings.custom_release_url.trim().trim_end_matches('/');
+        if !custom.is_empty() {
+            mirror_bases.push(custom.to_string());
+        }
+        mirror_bases.push(crate::updater::DEFAULT_MIRROR_BASE.to_string());
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<String>();
+        let on_progress: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg: String| {
+            let _ = prog_tx.send(msg);
+        });
+
         let rt = self.rt.clone();
+        let cancel_task = cancel.clone();
+        let handle = rt.spawn(async move {
+            crate::sound_packs::install_pack_with_options(
+                &pack,
+                server_client,
+                mirror_bases,
+                cancel_task,
+                on_progress,
+            )
+            .await
+        });
+        self.voice_pack_abort = Some(handle.abort_handle());
+
+        // Forward live download progress to UI so installs never look frozen.
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move { crate::sound_packs::install_pack(&pack).await })
-                .await;
+            while let Some(msg) = prog_rx.recv().await {
+                let keep = this
+                    .update(cx, |ws, cx| {
+                        if ws.voice_pack_install_gen != gen {
+                            return false;
+                        }
+                        ws.voice_pack_progress = Some(msg);
+                        ws.voice_pack_rev = ws.voice_pack_rev.wrapping_add(1);
+                        cx.notify();
+                        cx.refresh_windows();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let res = handle.await;
             let _ = this.update(cx, |ws, cx| {
+                if ws.voice_pack_install_gen != gen {
+                    return;
+                }
                 ws.voice_pack_installing = None;
+                ws.voice_pack_progress = None;
+                ws.voice_pack_cancel = None;
+                ws.voice_pack_abort = None;
+                ws.voice_pack_rev = ws.voice_pack_rev.wrapping_add(1);
                 match res {
                     Ok(Ok(_manifest)) => {
-                        ws.voice_packs_installed.insert(pack_id.clone());
+                        ws.voice_packs_installed = crate::sound_packs::list_installed_pack_ids();
                         ws.voice_pack_catalog = crate::sound_packs::load_cached_registry();
                         ws.settings.notify_sound_preset = crate::sound_packs::pack_key(&pack_id);
                         ws.save_and_apply_settings(cx);
@@ -3422,11 +3542,15 @@ impl Workspace {
                         );
                     }
                     Ok(Err(e)) => {
-                        ws.voice_pack_status = Some(format!("Install failed for {label}: {e}"));
+                        let msg = e.to_string();
+                        if !msg.eq_ignore_ascii_case("cancelled") {
+                            ws.voice_pack_status = Some(format!("Install failed for {label}: {msg}"));
+                        }
                     }
-                    Err(e) => {
+                    Err(e) if !e.is_cancelled() => {
                         ws.voice_pack_status = Some(format!("Install task error: {e}"));
                     }
+                    Err(_) => {}
                 }
                 cx.notify();
                 cx.refresh_windows();
@@ -6691,6 +6815,14 @@ impl Workspace {
                     true,
                     cx,
                 );
+                return;
+            }
+            SettingsAction::DeleteVoicePack(pack_id) => {
+                self.delete_voice_pack(pack_id, cx);
+                return;
+            }
+            SettingsAction::CancelVoicePackInstall => {
+                self.cancel_voice_pack_install(cx);
                 return;
             }
             SettingsAction::RefreshVoiceCatalog => {
@@ -22666,6 +22798,7 @@ impl Render for Workspace {
                 catalog: self.voice_pack_catalog.clone(),
                 installed: self.voice_packs_installed.clone(),
                 installing: self.voice_pack_installing.clone(),
+                install_progress: self.voice_pack_progress.clone(),
                 registry_loading: self.voice_registry_loading,
                 status_note: self.voice_pack_status.clone(),
                 search_query: self.settings_voice_search_input.read(cx).value.clone(),
@@ -25022,6 +25155,8 @@ impl Workspace {
         self.voice_pack_catalog.len().hash(&mut h);
         self.voice_packs_installed.len().hash(&mut h);
         self.voice_pack_installing.hash(&mut h);
+        self.voice_pack_progress.hash(&mut h);
+        self.voice_pack_rev.hash(&mut h);
         self.voice_registry_loading.hash(&mut h);
         self.voice_pack_status.hash(&mut h);
         self.settings_voice_search_input.read(cx).value.hash(&mut h);

@@ -5465,11 +5465,11 @@ dependencies = [
 
 [[package]]
 name = "srv-arcade"
-version = "0.9.44"
+version = "0.9.45"
 
 [[package]]
 name = "srv-desktop"
-version = "0.9.44"
+version = "0.9.45"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5478,6 +5478,7 @@ dependencies = [
  "futures-util",
  "gpui",
  "hex",
+ "image",
  "libc",
  "notify-rust",
  "png 0.17.16",

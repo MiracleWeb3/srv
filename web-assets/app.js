@@ -3413,9 +3413,9 @@ function settings(opts = {}) {
   const openSoundPackPicker = () => {
     const groups = [];
     const curPack = prefs('soundPreset', 'tahoe-trophy');
-    const catalog = Array.isArray(voiceCatalogCache) && voiceCatalogCache.length ? voiceCatalogCache : FEATURED_VOICE_PACKS;
+    const voiceCatalog = Array.isArray(voiceCatalogCache) && voiceCatalogCache.length ? voiceCatalogCache : FEATURED_VOICE_PACKS;
 
-    const voiceRows = catalog.map(p => {
+    const voiceRows = voiceCatalog.map(p => {
       const key = 'pack:' + p.name;
       const selected = curPack === key;
       const statusTag = selected ? 'Active' : (p.installed ? (p.sound_count ? `${p.sound_count} lines` : 'Ready') : 'Install');
@@ -3442,6 +3442,33 @@ function settings(opts = {}) {
           );
           lbl.replaceWith(stack);
         }
+      }
+      if (p.installed && catalog?.isAdmin) {
+        const delBtn = el('button', {
+          type: 'button',
+          className: 'sheet-row-del',
+          title: 'Delete pack from server',
+          style: 'margin-left:8px;padding:3px 8px;border-radius:6px;border:1px solid rgba(255,69,58,0.35);background:rgba(255,69,58,0.12);color:#ff453a;font-size:11px;cursor:pointer;flex-shrink:0;'
+        }, 'Delete');
+        delBtn.onclick = async ev => {
+          ev.stopPropagation();
+          try {
+            await apiReq('DELETE', 'sound-packs/pack/' + encodeURIComponent(p.name));
+            if (prefs('soundPreset', 'tahoe-trophy') === key) {
+              save('soundPreset', 'tahoe-trophy');
+              const hintEl = soundPackRow?.querySelector('.sheet-row-hint');
+              if (hintEl) hintEl.textContent = webSoundLabel('tahoe-trophy');
+            }
+            voiceManifestCache.delete(p.name);
+            voiceCatalogCache = null;
+            notice('Deleted ' + (p.display_name || p.name));
+            await fetchVoiceCatalog(true);
+            if (dialog.open && dialog.dataset.pane === 'sound-packs') openSoundPackPicker();
+          } catch (err) {
+            notice(err?.message || 'Failed to delete pack');
+          }
+        };
+        rowEl.appendChild(delBtn);
       }
       return rowEl;
     });

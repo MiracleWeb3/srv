@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -315,6 +315,40 @@ pub fn invalidate_manifest_cache(pack_id: &str) {
     if let Ok(mut bags) = shuffle_bags().lock() {
         bags.retain(|(pid, _), _| pid != pack_id);
     }
+    crate::notifications::clear_pcm_cache_for_dir(&dir);
+}
+
+/// Safely removes an installed sound pack folder from disk, invalidating all caches.
+pub fn delete_pack(pack_id: &str) -> Result<()> {
+    delete_pack_in(&sound_packs_dir(), pack_id)
+}
+
+pub fn delete_pack_in(root: &Path, pack_id: &str) -> Result<()> {
+    if !is_safe_pack_id(pack_id) {
+        bail!("invalid pack id: {pack_id}");
+    }
+    let dir = root.join(pack_id);
+    if !dir.exists() {
+        invalidate_manifest_cache(pack_id);
+        return Ok(());
+    }
+    let canon_root = fs::canonicalize(root).context("sound packs folder missing")?;
+    let canon_dir = fs::canonicalize(&dir).context("sound pack folder missing")?;
+    if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) || !canon_dir.is_dir() {
+        bail!("unsafe sound pack path rejected: {pack_id}");
+    }
+    fs::remove_dir_all(&canon_dir)
+        .with_context(|| format!("failed to remove sound pack {pack_id}"))?;
+    if let Ok(mut w) = manifest_cache().write() {
+        w.remove(&dir);
+        w.remove(&canon_dir);
+    }
+    if let Ok(mut bags) = shuffle_bags().lock() {
+        bags.retain(|(pid, _), _| pid != pack_id);
+    }
+    crate::notifications::clear_pcm_cache_for_dir(&dir);
+    crate::notifications::clear_pcm_cache_for_dir(&canon_dir);
+    Ok(())
 }
 
 /// Loads a pack manifest via an in-memory mtime-validated cache (sub-microsecond on hot path).
@@ -667,23 +701,248 @@ fn looks_like_audio(bytes: &[u8]) -> bool {
     !(trimmed.starts_with(b"<") || trimmed.starts_with(b"{"))
 }
 
+const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+const CLIP_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(12);
+const EARLY_FAILURE_TRIP_THRESHOLD: usize = 10;
+
+fn parse_tar_octal(field: &[u8]) -> Option<usize> {
+    let s = std::str::from_utf8(field).ok()?;
+    let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    usize::from_str_radix(trimmed, 8).ok()
+}
+
+fn parse_tar_str(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+/// Extracts a POSIX ustar `.tar` sound-pack bundle into a temporary staging dir, validates
+/// `openpeon.json` + audio clips, and swaps it atomically into `root/pack_id`.
+pub fn extract_pack_tar_bundle_in(
+    root: &Path,
+    pack_id: &str,
+    tar_bytes: &[u8],
+) -> Result<CespManifest> {
+    if !is_safe_pack_id(pack_id) {
+        bail!("invalid pack id: {pack_id}");
+    }
+    if tar_bytes.len() < 1024 || tar_bytes.len() > MAX_BUNDLE_BYTES {
+        bail!("invalid pack bundle size ({} bytes)", tar_bytes.len());
+    }
+    fs::create_dir_all(root)?;
+    let staging = root.join(format!(
+        ".{pack_id}.staging-{}-{}",
+        std::process::id(),
+        next_pseudo_rand() & 0xFFFF_FFFF
+    ));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+
+    let extract_res = (|| -> Result<CespManifest> {
+        let mut off = 0usize;
+        let mut manifest_raw: Option<Vec<u8>> = None;
+        let mut extracted_clips = 0usize;
+
+        while off + 512 <= tar_bytes.len() {
+            let hdr = &tar_bytes[off..off + 512];
+            if hdr.iter().all(|&b| b == 0) {
+                break;
+            }
+            off += 512;
+            let size = parse_tar_octal(&hdr[124..136])
+                .ok_or_else(|| anyhow!("corrupt tar entry size"))?;
+            let padded = (size + 511) & !511;
+            if off + size > tar_bytes.len() || off + padded > tar_bytes.len() {
+                bail!("truncated tar bundle");
+            }
+            let typeflag = hdr[156];
+            let name = parse_tar_str(&hdr[0..100]);
+            let prefix = parse_tar_str(&hdr[345..500]);
+            let full_rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let rel = full_rel.trim().trim_start_matches("./");
+            let data = &tar_bytes[off..off + size];
+            off += padded;
+
+            if typeflag != 0 && typeflag != b'0' {
+                continue;
+            }
+            if rel == "openpeon.json" || rel == "manifest.json" {
+                manifest_raw = Some(data.to_vec());
+            } else if extracted_clips < MAX_CLIPS_PER_PACK
+                && !data.is_empty()
+                && data.len() <= MAX_CLIP_BYTES
+                && looks_like_audio(data)
+            {
+                if let Ok(dest) = resolve_safe_rel_path(&staging, rel) {
+                    if let Some(parent) = dest.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    fs::write(&dest, data)?;
+                    extracted_clips += 1;
+                }
+            }
+        }
+
+        let raw = manifest_raw.ok_or_else(|| anyhow!("pack bundle missing openpeon.json"))?;
+        let manifest: CespManifest =
+            serde_json::from_slice(&raw).context("failed to parse bundle openpeon.json")?;
+        if extracted_clips == 0 {
+            bail!("pack bundle contained no playable audio clips");
+        }
+        if pack_id == GLADOS_PACK_ID && extracted_clips < 60 {
+            bail!("incomplete GLaDOS bundle ({extracted_clips} clips)");
+        }
+        fs::write(staging.join("openpeon.json"), &raw)?;
+        Ok(manifest)
+    })();
+
+    let manifest = match extract_res {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+
+    let target_dir = root.join(pack_id);
+    let backup_dir = root.join(format!(".{pack_id}.old-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&backup_dir);
+    let had_old = target_dir.exists();
+    if had_old {
+        if let Err(e) = fs::rename(&target_dir, &backup_dir) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e).context("failed to swap existing sound pack");
+        }
+    }
+    if let Err(e) = fs::rename(&staging, &target_dir) {
+        if had_old {
+            let _ = fs::rename(&backup_dir, &target_dir);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e).context("failed to activate staged sound pack");
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+
+    if let Ok(mut w) = manifest_cache().write() {
+        w.remove(&target_dir);
+    }
+    if let Ok(mut bags) = shuffle_bags().lock() {
+        bags.retain(|(pid, _), _| pid != pack_id);
+    }
+    crate::notifications::clear_pcm_cache_for_dir(&target_dir);
+    Ok(manifest)
+}
+
+async fn download_and_extract_tar_response(
+    pack_id: &str,
+    resp: reqwest::Response,
+    source_label: &str,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<CespManifest> {
+    use futures_util::StreamExt;
+
+    let total = resp.content_length();
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(total.unwrap_or(512 * 1024).min(16 * 1024 * 1024) as usize);
+    let mut last_report = Instant::now() - Duration::from_secs(1);
+
+    while let Some(chunk_res) =
+        tokio::time::timeout(CHUNK_STALL_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| anyhow!("{source_label} download stalled"))?
+    {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Cancelled");
+        }
+        let chunk = chunk_res.with_context(|| format!("{source_label} stream error"))?;
+        if buf.len().saturating_add(chunk.len()) > MAX_BUNDLE_BYTES {
+            bail!("{source_label} bundle exceeds size limit");
+        }
+        buf.extend_from_slice(&chunk);
+        if last_report.elapsed() >= Duration::from_millis(120) {
+            last_report = Instant::now();
+            let mb = buf.len() as f64 / (1024.0 * 1024.0);
+            if let Some(tot) = total.filter(|&t| t > 0) {
+                let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                let pct = ((buf.len() as u64).saturating_mul(100) / tot).min(100);
+                on_progress(format!("{pct}% ({mb:.1}/{tot_mb:.1} MB)"));
+            } else {
+                on_progress(format!("{mb:.1} MB…"));
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Cancelled");
+    }
+    on_progress("Extracting…".to_string());
+    let pid = pack_id.to_string();
+    tokio::task::spawn_blocking(move || extract_pack_tar_bundle_in(&sound_packs_dir(), &pid, &buf))
+        .await
+        .map_err(|e| anyhow!("extract join error: {e}"))?
+}
+
 /// Installs the full 166+ studio-clip Aperture Science GLaDOS pack across all 20 SRV situations
-/// with 12-way parallel HTTP/2 downloads and strict audio verification.
-async fn install_aperture_glados_pack() -> Result<CespManifest> {
+/// with fast server/mirror bundle support, per-clip timeouts, early circuit breaker & cancellation.
+async fn install_aperture_glados_pack_upstream(
+    cancel: Arc<AtomicBool>,
+    on_progress: Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<CespManifest> {
     use futures_util::stream::{self, StreamExt};
 
     let target_dir = sound_packs_dir().join(GLADOS_PACK_ID);
     fs::create_dir_all(target_dir.join("sounds"))?;
 
     let client = crate::music::stream::shared_http_client();
+    let total_clips = APERTURE_GLADOS_CLIPS.len();
+    let done_count = Arc::new(AtomicUsize::new(0));
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let fail_count = Arc::new(AtomicUsize::new(0));
+    let circuit_tripped = Arc::new(AtomicBool::new(false));
+
     let results: Vec<Option<(&'static str, CespSound)>> =
-        stream::iter((0..APERTURE_GLADOS_CLIPS.len()).map(|idx| {
+        stream::iter((0..total_clips).map(|idx| {
             let spec = &APERTURE_GLADOS_CLIPS[idx];
             let client = client.clone();
             let target_dir = target_dir.clone();
+            let cancel = cancel.clone();
+            let on_progress = on_progress.clone();
+            let done_count = done_count.clone();
+            let ok_count = ok_count.clone();
+            let fail_count = fail_count.clone();
+            let circuit_tripped = circuit_tripped.clone();
             async move {
-                // If a studio-mastered MP3 counterpart already exists on disk (e.g. built via
-                // scripts/build-glados-pack.py), reuse it directly without re-downloading.
+                if cancel.load(Ordering::Relaxed) || circuit_tripped.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let bump_progress = |succeeded: bool| {
+                    let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if succeeded {
+                        ok_count.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let fails = fail_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        if fails >= EARLY_FAILURE_TRIP_THRESHOLD
+                            && ok_count.load(Ordering::Relaxed) == 0
+                        {
+                            circuit_tripped.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    if done == total_clips || done % 3 == 0 {
+                        on_progress(format!("{done}/{total_clips}"));
+                    }
+                };
+
+                // Reuse any studio-mastered MP3 counterpart already on disk.
                 let stem = Path::new(spec.file)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -693,6 +952,7 @@ async fn install_aperture_glados_pack() -> Result<CespManifest> {
                     if mp3_dest.is_file() {
                         if let Ok(existing) = fs::read(&mp3_dest) {
                             if looks_like_audio(&existing) {
+                                bump_progress(true);
                                 return Some((
                                     spec.category,
                                     CespSound {
@@ -707,11 +967,13 @@ async fn install_aperture_glados_pack() -> Result<CespManifest> {
                 }
 
                 let Ok(dest) = resolve_safe_rel_path(&target_dir, spec.file) else {
+                    bump_progress(false);
                     return None;
                 };
                 if dest.is_file() {
                     if let Ok(existing) = fs::read(&dest) {
                         if looks_like_audio(&existing) {
+                            bump_progress(true);
                             return Some((
                                 spec.category,
                                 CespSound {
@@ -726,19 +988,25 @@ async fn install_aperture_glados_pack() -> Result<CespManifest> {
                 let Ok(resp) = client
                     .get(spec.url)
                     .header("User-Agent", "SRV-Aperture-Announcer/2.0")
-                    .timeout(Duration::from_secs(20))
+                    .timeout(CLIP_REQUEST_TIMEOUT)
                     .send()
                     .await
                 else {
+                    bump_progress(false);
                     return None;
                 };
                 if !resp.status().is_success() {
+                    bump_progress(false);
                     return None;
                 }
-                let Ok(bytes) = resp.bytes().await else {
+                let Ok(Ok(bytes)) =
+                    tokio::time::timeout(CLIP_REQUEST_TIMEOUT, resp.bytes()).await
+                else {
+                    bump_progress(false);
                     return None;
                 };
                 if bytes.is_empty() || bytes.len() > MAX_CLIP_BYTES || !looks_like_audio(&bytes) {
+                    bump_progress(false);
                     return None;
                 }
                 if let Some(parent) = dest.parent() {
@@ -748,6 +1016,7 @@ async fn install_aperture_glados_pack() -> Result<CespManifest> {
                 tmp_os.push(".part");
                 let tmp = PathBuf::from(tmp_os);
                 if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &dest).is_ok() {
+                    bump_progress(true);
                     Some((
                         spec.category,
                         CespSound {
@@ -758,6 +1027,7 @@ async fn install_aperture_glados_pack() -> Result<CespManifest> {
                     ))
                 } else {
                     let _ = fs::remove_file(&tmp);
+                    bump_progress(false);
                     None
                 }
             }
@@ -766,11 +1036,18 @@ async fn install_aperture_glados_pack() -> Result<CespManifest> {
         .collect()
         .await;
 
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Cancelled");
+    }
+
     let mut cats: HashMap<String, Vec<CespSound>> = HashMap::new();
     let mut total = 0usize;
     for item in results.into_iter().flatten() {
         cats.entry(item.0.to_string()).or_default().push(item.1);
         total += 1;
+    }
+    if circuit_tripped.load(Ordering::Relaxed) && total == 0 {
+        bail!("upstream audio host unreachable or rate-limited (try connecting to an SRV server)");
     }
     if total == 0 {
         bail!("no GLaDOS studio clips could be downloaded");
@@ -789,6 +1066,10 @@ async fn install_aperture_glados_pack() -> Result<CespManifest> {
                 }
             }
         }
+    }
+    // Integrity guard: never overwrite an existing pack with a degraded partial download.
+    if total < 60 && target_dir.join("openpeon.json").is_file() {
+        bail!("only {total} of {total_clips} clips downloaded (upstream blocked/throttled); kept existing pack intact");
     }
     if let Some(boot) = cats.get("srv.boot").cloned() {
         cats.entry("session.start".to_string()).or_insert(boot);
@@ -819,14 +1100,83 @@ async fn install_aperture_glados_pack() -> Result<CespManifest> {
     Ok(manifest)
 }
 
+#[allow(dead_code)]
 pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
+    install_pack_with_options(
+        pack,
+        None,
+        vec![crate::updater::DEFAULT_MIRROR_BASE.to_string()],
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(|_| {}),
+    )
+    .await
+}
+
+pub async fn install_pack_with_options(
+    pack: &RegistryPack,
+    server_client: Option<crate::client::NodeClient>,
+    mirror_bases: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    on_progress: Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<CespManifest> {
     use futures_util::stream::{self, StreamExt};
 
     if !is_safe_pack_id(&pack.name) {
         bail!("invalid pack id: {}", pack.name);
     }
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Cancelled");
+    }
+
+    // Tier 1: Single-stream tar bundle directly from the connected SRV server
+    // (for GLaDOS: all 196 studio-mastered MP3s in 8.1 MB = ~1-2s, zero Cloudflare!).
+    if let Some(cli) = server_client {
+        on_progress("Syncing from SRV…".to_string());
+        if let Ok(resp) = cli.fetch_sound_pack_bundle(&pack.name).await {
+            match download_and_extract_tar_response(&pack.name, resp, "SRV server", &cancel, &on_progress)
+                .await
+            {
+                Ok(manifest) => return Ok(manifest),
+                Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Tier 2: Pre-built studio tar bundle from SRV release mirror (works without a server).
     if pack.name == GLADOS_PACK_ID {
-        return install_aperture_glados_pack().await;
+        let client = crate::music::stream::shared_http_client();
+        for base in &mirror_bases {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Cancelled");
+            }
+            let url = format!("{}/sound-packs/{}.tar", base.trim_end_matches('/'), pack.name);
+            on_progress("Fetching mirror…".to_string());
+            if let Ok(resp) = client
+                .get(&url)
+                .timeout(Duration::from_secs(45))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    match download_and_extract_tar_response(
+                        &pack.name,
+                        resp,
+                        "SRV mirror",
+                        &cancel,
+                        &on_progress,
+                    )
+                    .await
+                    {
+                        Ok(manifest) => return Ok(manifest),
+                        Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        on_progress("Downloading clips…".to_string());
+        return install_aperture_glados_pack_upstream(cancel, on_progress).await;
     }
 
     let base_url = pack
@@ -849,18 +1199,30 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
 
     let mut fetched: Option<(String, Vec<u8>)> = None;
     let mut last_err = String::new();
+    on_progress("Fetching manifest…".to_string());
     'outer: for base in &candidate_bases {
         for fname in ["openpeon.json", "manifest.json"] {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Cancelled");
+            }
             let manifest_url = format!("{base}/{fname}");
-            match client.get(&manifest_url).send().await {
-                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(bytes) if !bytes.is_empty() => {
-                        fetched = Some((base.clone(), bytes.to_vec()));
-                        break 'outer;
+            match client
+                .get(&manifest_url)
+                .timeout(CLIP_REQUEST_TIMEOUT)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    match tokio::time::timeout(CLIP_REQUEST_TIMEOUT, resp.bytes()).await {
+                        Ok(Ok(bytes)) if !bytes.is_empty() => {
+                            fetched = Some((base.clone(), bytes.to_vec()));
+                            break 'outer;
+                        }
+                        Ok(Ok(_)) => last_err = format!("empty manifest at {manifest_url}"),
+                        Ok(Err(e)) => last_err = e.to_string(),
+                        Err(_) => last_err = format!("timeout reading {manifest_url}"),
                     }
-                    Ok(_) => last_err = format!("empty manifest at {manifest_url}"),
-                    Err(e) => last_err = e.to_string(),
-                },
+                }
                 Ok(resp) => {
                     last_err = format!("HTTP {} at {manifest_url}", resp.status());
                 }
@@ -896,12 +1258,42 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
         bail!("pack {} manifest has no clips", pack.name);
     }
 
+    let total_clips = unique_clips.len();
+    let done_count = Arc::new(AtomicUsize::new(0));
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let fail_count = Arc::new(AtomicUsize::new(0));
+    let circuit_tripped = Arc::new(AtomicBool::new(false));
+
     let results: Vec<bool> = stream::iter(unique_clips.into_iter().map(|(rel, expected_sha)| {
         let client = client.clone();
         let target_dir = target_dir.clone();
         let resolved_base = resolved_base.clone();
+        let cancel = cancel.clone();
+        let on_progress = on_progress.clone();
+        let done_count = done_count.clone();
+        let ok_count = ok_count.clone();
+        let fail_count = fail_count.clone();
+        let circuit_tripped = circuit_tripped.clone();
         async move {
+            if cancel.load(Ordering::Relaxed) || circuit_tripped.load(Ordering::Relaxed) {
+                return false;
+            }
+            let bump = |succeeded: bool| {
+                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if succeeded {
+                    ok_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let fails = fail_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if fails >= EARLY_FAILURE_TRIP_THRESHOLD
+                        && ok_count.load(Ordering::Relaxed) == 0
+                    {
+                        circuit_tripped.store(true, Ordering::Relaxed);
+                    }
+                }
+                on_progress(format!("{done}/{total_clips}"));
+            };
             let Ok(dest) = resolve_safe_rel_path(&target_dir, &rel) else {
+                bump(false);
                 return false;
             };
             if dest.is_file() {
@@ -909,9 +1301,11 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
                     if looks_like_audio(&existing) {
                         if let Some(exp) = expected_sha.as_deref().filter(|s| !s.is_empty()) {
                             if sha256_hex(&existing).eq_ignore_ascii_case(exp) {
+                                bump(true);
                                 return true;
                             }
                         } else {
+                            bump(true);
                             return true;
                         }
                     }
@@ -919,16 +1313,27 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
             }
             let encoded_rel = encode_url_path(&rel);
             let clip_url = format!("{resolved_base}/{encoded_rel}");
-            let Ok(resp) = client.get(&clip_url).send().await else {
+            let Ok(resp) = client
+                .get(&clip_url)
+                .timeout(CLIP_REQUEST_TIMEOUT)
+                .send()
+                .await
+            else {
+                bump(false);
                 return false;
             };
             if !resp.status().is_success() {
+                bump(false);
                 return false;
             }
-            let Ok(bytes) = resp.bytes().await else {
+            let Ok(Ok(bytes)) =
+                tokio::time::timeout(CLIP_REQUEST_TIMEOUT, resp.bytes()).await
+            else {
+                bump(false);
                 return false;
             };
             if bytes.is_empty() || bytes.len() > MAX_CLIP_BYTES || !looks_like_audio(&bytes) {
+                bump(false);
                 return false;
             }
             if let Some(parent) = dest.parent() {
@@ -938,9 +1343,11 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
             tmp_os.push(".part");
             let tmp = PathBuf::from(tmp_os);
             if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &dest).is_ok() {
+                bump(true);
                 true
             } else {
                 let _ = fs::remove_file(&tmp);
+                bump(false);
                 false
             }
         }
@@ -948,6 +1355,10 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
     .buffer_unordered(8)
     .collect()
     .await;
+
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Cancelled");
+    }
 
     let downloaded = results.into_iter().filter(|ok| *ok).count();
     if downloaded == 0 {
@@ -1308,6 +1719,52 @@ mod tests {
         assert!(err.path.ends_with("you_died.ogg"));
         let done = pick_voice_clip_in(&tmp, "my_lab", NotificationKind::Completed).unwrap();
         assert!(done.path.ends_with("job_done.mp3"));
+
+        // Verify delete_pack_in safely removes the pack and blocks traversal.
+        assert!(delete_pack_in(&tmp, "../escape").is_err());
+        delete_pack_in(&tmp, "my_lab").unwrap();
+        assert!(!pack_dir.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tar_bundle_extracts_atomically_and_rejects_traversal() {
+        fn make_tar_entry(name: &str, data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            let sz = format!("{:011o}\0", data.len());
+            hdr[124..136].copy_from_slice(sz.as_bytes());
+            hdr[148..156].fill(b' ');
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+            hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                out.resize(out.len() + (512 - rem), 0);
+            }
+            out
+        }
+
+        let tmp = std::env::temp_dir().join(format!("srv-tar-extract-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let manifest_json = br#"{"cesp_version":"1.0","name":"demo_tar","display_name":"Demo Tar","version":"2.0.0","categories":{"task.complete":{"sounds":[{"file":"sounds/ok.wav","label":"OK"}]}}}"#;
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&make_tar_entry("openpeon.json", manifest_json));
+        tar.extend_from_slice(&make_tar_entry("sounds/ok.wav", b"RIFF0000WAVEfmt "));
+        tar.extend_from_slice(&make_tar_entry("../evil.wav", b"RIFF0000WAVEfmt "));
+        tar.resize(tar.len() + 1024, 0);
+
+        let manifest = extract_pack_tar_bundle_in(&tmp, "demo_tar", &tar).unwrap();
+        assert_eq!(manifest.display_name, "Demo Tar");
+        assert!(tmp.join("demo_tar/sounds/ok.wav").is_file());
+        assert!(!tmp.join("evil.wav").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

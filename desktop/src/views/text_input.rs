@@ -317,20 +317,24 @@ impl TextInput {
     }
 
     fn perform_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // When an image paste handler is wired (e.g. composer), inspect system
-        // clipboard first so screenshots are routed as image uploads even if
-        // a browser also placed fallback text on the clipboard.
+        // When an image paste handler is wired (e.g. composer), check native GPUI clipboard
+        // first (0 ms, zero subprocesses) so screenshots route straight to upload without
+        // blocking the UI thread or double-reading the OS clipboard.
         let text_opt = if let Some(img_cb) = self.on_paste_image.clone() {
-            match clipboard::read_clipboard_or_primary() {
-                Ok(clipboard::ClipboardPayload::Image { .. }) => {
+            match clipboard::extract_gpui_clipboard(cx.read_from_clipboard()) {
+                Some(clipboard::GpuiClipboardSnapshot::Image { .. }) => {
                     window.defer(cx, move |w, cx| img_cb(w, cx));
                     return;
                 }
-                Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
-                _ => cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .filter(|s| !s.is_empty()),
+                Some(clipboard::GpuiClipboardSnapshot::Text(txt)) => Some(txt),
+                None => match clipboard::read_clipboard_or_primary() {
+                    Ok(clipboard::ClipboardPayload::Image { .. }) => {
+                        window.defer(cx, move |w, cx| img_cb(w, cx));
+                        return;
+                    }
+                    Ok(clipboard::ClipboardPayload::Text(txt)) if !txt.is_empty() => Some(txt),
+                    _ => None,
+                },
             }
         } else {
             cx.read_from_clipboard()

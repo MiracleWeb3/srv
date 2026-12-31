@@ -22,7 +22,10 @@ use crate::files::{build_merkle_manifest, surgical_replace, ShardedHashCache};
 use crate::grants::{now_unix, random_hex, resolve_allowed_path, valid_worker_id};
 use crate::proc_stats::read_system_stats_cached;
 use crate::real_vt::{build_real_wire_frame, RealStreamClientState, RealVt};
-use crate::sound_packs::{catalog_response, list_sound_packs, load_pack_manifest, serve_pack_clip};
+use crate::sound_packs::{
+    catalog_response, delete_sound_pack, list_sound_packs, load_pack_manifest, serve_pack_bundle,
+    serve_pack_clip,
+};
 use crate::transfer::{
     serve_file_download, UploadCommitReq, UploadInitReq, UploadManager,
 };
@@ -1034,6 +1037,28 @@ pub async fn handle_worker_request_with_peer(
                 }
             }
         }
+        (Method::DELETE, ["sound-packs", "pack", pack_id]) => {
+            match delete_sound_pack(&hub.home, pack_id) {
+                Ok(()) => return Ok(err_resp(StatusCode::NO_CONTENT, "")),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::NOT_FOUND),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::GET, ["sound-packs", "bundle", pack_id]) => {
+            match serve_pack_bundle(&hub.home, pack_id) {
+                Ok(resp) => return Ok(resp),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::NOT_FOUND),
+                        &m,
+                    ))
+                }
+            }
+        }
         (Method::GET, ["sound-packs", "audio", pack_id, rest @ ..]) if !rest.is_empty() => {
             let rel = rest.join("/");
             match serve_pack_clip(&hub.home, pack_id, &rel) {
@@ -1326,7 +1351,7 @@ pub async fn handle_worker_request_with_peer(
             ));
         }
         (Method::POST, ["sessions", sid, "png"]) => {
-            let Some(_sess) = hub.get(sid) else {
+            let Some(sess) = hub.get(sid) else {
                 return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
             };
             let Ok(body) = req.into_body().collect().await else {
@@ -1345,7 +1370,18 @@ pub async fn handle_worker_request_with_peer(
             };
             let path = format!("/tmp/clip_{}_{}{}", now_unix(), random_hex(4), ext);
             match write_private_temp_file(&path, &data) {
-                Ok(()) => return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "path": path }))),
+                Ok(()) => {
+                    let pasted = if query_param(&query, "paste").as_deref() == Some("1") {
+                        let insert = format!("{path} ");
+                        sess.write_bytes(insert.as_bytes()).is_ok()
+                    } else {
+                        false
+                    };
+                    return Ok(json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({ "path": path, "pasted": pasted }),
+                    ));
+                }
                 Err(e) => return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
             }
         }
@@ -2656,7 +2692,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let sid = created.unwrap().id;
 
-        // 2. POST /api/sessions/{sid}/png with valid minimal PNG header (4x3)
+        // 2. POST /api/sessions/{sid}/png?paste=1 with valid minimal PNG header (4x3)
         let mut fake_png = Vec::new();
         fake_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         fake_png.extend_from_slice(&13u32.to_be_bytes());
@@ -2667,7 +2703,7 @@ mod tests {
         let (st, _, body) = unix_raw_call(
             &sock,
             Method::POST,
-            &format!("/api/sessions/{sid}/png"),
+            &format!("/api/sessions/{sid}/png?paste=1"),
             &[("Content-Type", "image/png")],
             Bytes::from(fake_png.clone()),
             Duration::from_secs(3),
@@ -2677,6 +2713,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "png upload failed: {:?}", String::from_utf8_lossy(&body));
         let png_resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let saved_png = png_resp["path"].as_str().unwrap().to_string();
+        assert_eq!(png_resp["pasted"].as_bool(), Some(true));
         assert!(saved_png.starts_with("/tmp/clip_") && saved_png.ends_with(".png"));
         assert_eq!(std::fs::read(&saved_png).unwrap(), fake_png);
         let _ = std::fs::remove_file(&saved_png);
