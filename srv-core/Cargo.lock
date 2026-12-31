@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "srv-core"
-version = "0.9.46"
+version = "0.9.47"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

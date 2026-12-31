@@ -1,8 +1,8 @@
 use gpui::{
-    div, prelude::*, px, rgb, Animation, AnyElement, Entity, ExternalPaths, MouseButton, Pixels,
-    Point, SharedString, Stateful, Window,
+    div, prelude::*, px, rgb, rgba, Animation, AnyElement, Entity, ExternalPaths, MouseButton,
+    Pixels, Point, SharedString, Stateful, Window,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -49,8 +49,21 @@ pub enum SidebarAction {
     SelectServer(String),
     OpenOnboard,
     OpenSession(String),
+    SelectSession {
+        id: String,
+        toggle: bool,
+        range: bool,
+    },
+    ClearSelectedSessions,
+    KillSelectedSessions,
+    CloseSelectedTabs,
     RenameSession(String, String),
     CloseSession(String),
+    CloseSessionImmediate(String),
+    ToggleGroupByPrefix,
+    TogglePrefixFolder(String),
+    KillPrefixGroup(Vec<String>),
+    ClosePrefixGroupTabs(Vec<String>),
     NewSession,
     ToggleSection(SidebarSection),
     ReorderSection {
@@ -116,6 +129,143 @@ pub struct SidebarProps<'a> {
     pub file_hover: &'a theme::HoverCrossfade<String>,
     pub server_accents: &'a HashMap<String, String>,
     pub session_activity: &'a HashMap<String, ([f32; 3], f32)>,
+    pub pending_kill_ids: &'a HashSet<String>,
+    pub armed_kill_id: Option<&'a str>,
+    pub selected_sessions: &'a BTreeSet<String>,
+    pub group_by_prefix: bool,
+    pub collapsed_prefix_groups: &'a HashSet<String>,
+}
+
+/// Extract a shared grouping prefix from a session display title (e.g. `rr_mem` -> `"rr_"`,
+/// `api-auth` -> `"api-"`, `feat/login` -> `"feat/"`). Requires a 2..=16 ASCII alphanumeric
+/// prefix before the first `_`, `-`, `/`, `:`, or `.` separator and a non-empty suffix.
+pub fn session_prefix_key(title: &str) -> Option<String> {
+    let t = title.trim();
+    let (sep_idx, sep_ch) = t
+        .char_indices()
+        .find(|&(_, ch)| matches!(ch, '_' | '-' | '/' | ':' | '.'))?;
+    let prefix = &t[..sep_idx];
+    let suffix = &t[sep_idx + sep_ch.len_utf8()..];
+    if !(2..=16).contains(&prefix.len())
+        || suffix.trim().is_empty()
+        || !prefix.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(format!("{}{}", prefix.to_ascii_lowercase(), sep_ch))
+}
+
+#[derive(Debug)]
+pub enum SessionListEntry<'a> {
+    Single(&'a SessionInfo),
+    PrefixGroup {
+        key: String,
+        label: String,
+        sessions: Vec<&'a SessionInfo>,
+    },
+}
+
+/// Group personal sessions sharing a prefix (e.g. `rr_mem`, `rr_view` -> `rr_* (2)`) whenever
+/// `enable_groups` is true and at least 2 sessions share the exact same prefix key.
+pub fn group_personal_sessions<'a>(
+    sessions: &'a [SessionInfo],
+    enable_groups: bool,
+) -> Vec<SessionListEntry<'a>> {
+    if !enable_groups || sessions.len() < 2 {
+        return sessions.iter().map(SessionListEntry::Single).collect();
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let keys: Vec<Option<String>> = sessions
+        .iter()
+        .map(|s| {
+            let k = session_prefix_key(&s.display_title());
+            if let Some(ref key) = k {
+                *counts.entry(key.clone()).or_insert(0) += 1;
+            }
+            k
+        })
+        .collect();
+
+    let mut emitted: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(sessions.len());
+    for (idx, s) in sessions.iter().enumerate() {
+        if let Some(ref key) = keys[idx] {
+            if counts.get(key).copied().unwrap_or(0) >= 2 {
+                if emitted.insert(key.clone()) {
+                    let members: Vec<&SessionInfo> = sessions
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, m)| {
+                            (keys[j].as_deref() == Some(key.as_str())).then_some(m)
+                        })
+                        .collect();
+                    out.push(SessionListEntry::PrefixGroup {
+                        label: format!("{key}*"),
+                        key: key.clone(),
+                        sessions: members,
+                    });
+                }
+                continue;
+            }
+        }
+        out.push(SessionListEntry::Single(s));
+    }
+    out
+}
+
+/// Visible top-to-bottom order of personal session IDs (respecting prefix grouping & collapsed
+/// folders) so `Shift+Click` range selection always matches what the user sees on screen.
+pub fn visible_personal_session_ids(
+    sessions: &[SessionInfo],
+    enable_groups: bool,
+    collapsed_groups: &HashSet<String>,
+) -> Vec<String> {
+    let mut ids = Vec::with_capacity(sessions.len());
+    for entry in group_personal_sessions(sessions, enable_groups) {
+        match entry {
+            SessionListEntry::Single(s) => ids.push(s.id.clone()),
+            SessionListEntry::PrefixGroup { key, sessions, .. } => {
+                if !collapsed_groups.contains(&key) {
+                    for s in sessions {
+                        ids.push(s.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// If `session_id` belongs to a prefix group of >= 2 sessions, return `(label, session_ids)`.
+pub fn sessions_in_prefix_group(
+    sessions: &[SessionInfo],
+    session_id: &str,
+) -> Option<(String, Vec<String>)> {
+    let target = sessions.iter().find(|s| s.id == session_id)?;
+    let key = session_prefix_key(&target.display_title())?;
+    let ids: Vec<String> = sessions
+        .iter()
+        .filter(|s| session_prefix_key(&s.display_title()).as_deref() == Some(key.as_str()))
+        .map(|s| s.id.clone())
+        .collect();
+    if ids.len() >= 2 {
+        Some((format!("{key}*"), ids))
+    } else {
+        None
+    }
+}
+
+/// All prefix groups (`>= 2` sessions) in first-appearance order for Command Palette & sweeps.
+pub fn all_prefix_groups(sessions: &[SessionInfo]) -> Vec<(String, Vec<String>)> {
+    group_personal_sessions(sessions, true)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            SessionListEntry::PrefixGroup {
+                label, sessions, ..
+            } => Some((label, sessions.into_iter().map(|s| s.id.clone()).collect())),
+            SessionListEntry::Single(_) => None,
+        })
+        .collect()
 }
 
 pub fn sort_sessions_by_order(list: &mut [SessionInfo], order: &[String]) {
@@ -191,7 +341,7 @@ pub fn render_sidebar(
 
     let mut personal: Vec<SessionInfo> = active_sessions
         .iter()
-        .filter(|s| s.worker.is_empty())
+        .filter(|s| s.worker.is_empty() && !props.pending_kill_ids.contains(&s.id))
         .cloned()
         .collect();
     if let Some(order) = props.session_order {
@@ -199,7 +349,10 @@ pub fn render_sidebar(
     }
 
     let mut team_groups: BTreeMap<String, Vec<SessionInfo>> = BTreeMap::new();
-    for s in active_sessions.iter().filter(|s| !s.worker.is_empty()) {
+    for s in active_sessions
+        .iter()
+        .filter(|s| !s.worker.is_empty() && !props.pending_kill_ids.contains(&s.id))
+    {
         team_groups
             .entry(s.worker.clone())
             .or_default()
@@ -469,6 +622,52 @@ pub fn render_sidebar(
                 let act_reord = on_action.clone();
                 let act_team_tog = on_action.clone();
                 let act_team_reord = on_action.clone();
+                let has_prefix_groups = !all_prefix_groups(&personal).is_empty();
+                let personal_entries = group_personal_sessions(&personal, props.group_by_prefix);
+                let selected_visible_count = personal
+                    .iter()
+                    .filter(|s| props.selected_sessions.contains(&s.id))
+                    .count();
+                let mut sess_hdr_actions: Vec<AnyElement> = Vec::new();
+                if has_prefix_groups {
+                    let act_grp_tog = on_action.clone();
+                    sess_hdr_actions.push(
+                        sidebar_mini_btn(
+                            "sb-toggle-prefix-grp",
+                            if props.group_by_prefix {
+                                "Flat Session List"
+                            } else {
+                                "Group by Prefix (rr_*)"
+                            },
+                            None,
+                            if props.group_by_prefix {
+                                icons::FOLDER_OPENED
+                            } else {
+                                icons::FOLDER
+                            },
+                            props.group_by_prefix,
+                            move |w, cx| {
+                                act_grp_tog(SidebarAction::ToggleGroupByPrefix, w, cx);
+                            },
+                        )
+                        .into_any_element(),
+                    );
+                }
+                if !active_server_offline {
+                    sess_hdr_actions.push(
+                        sidebar_mini_btn(
+                            "sb-new-sess",
+                            "New Session",
+                            Some("Ctrl+Shift+N"),
+                            icons::ADD,
+                            false,
+                            move |w, cx| {
+                                act_add_s(SidebarAction::NewSession, w, cx);
+                            },
+                        )
+                        .into_any_element(),
+                    );
+                }
                 let block = div()
                     .w_full()
                     .min_w_0()
@@ -493,21 +692,7 @@ pub fn render_sidebar(
                                 cx,
                             )
                         },
-                        if active_server_offline {
-                            Vec::new()
-                        } else {
-                            vec![sidebar_mini_btn(
-                                "sb-new-sess",
-                                "New Session",
-                                Some("Ctrl+Shift+N"),
-                                icons::ADD,
-                                false,
-                                move |w, cx| {
-                                    act_add_s(SidebarAction::NewSession, w, cx);
-                                },
-                            )
-                            .into_any_element()]
-                        },
+                        sess_hdr_actions,
                     ))
                     .when(props.personal_expanded, |col| {
                         col.child(
@@ -532,21 +717,414 @@ pub fn render_sidebar(
                                             }),
                                     )
                                 })
-                                .children(personal.iter().map(|s| {
-                                    let is_act = props.active_session_id == Some(s.id.as_str());
-                                    let is_split =
-                                        !is_act && props.split_session_ids.iter().any(|id| id == &s.id);
-                                    render_session_row(
-                                        props.active_server,
-                                        s,
-                                        is_act,
-                                        is_split,
-                                        8.0,
-                                        props.session_hover,
-                                        props.session_activity.get(&s.id).copied(),
-                                        on_action.clone(),
-                                    )
+                                .children(personal_entries.into_iter().map(|entry| match entry {
+                                    SessionListEntry::Single(s) => {
+                                        let is_act =
+                                            props.active_session_id == Some(s.id.as_str());
+                                        let is_split = !is_act
+                                            && props.split_session_ids.iter().any(|id| id == &s.id);
+                                        let is_sel = props.selected_sessions.contains(&s.id);
+                                        let is_armed =
+                                            props.armed_kill_id == Some(s.id.as_str());
+                                        render_session_row(
+                                            props.active_server,
+                                            s,
+                                            is_act,
+                                            is_split,
+                                            is_sel,
+                                            is_armed,
+                                            8.0,
+                                            props.session_hover,
+                                            props.session_activity.get(&s.id).copied(),
+                                            on_action.clone(),
+                                        )
+                                        .into_any_element()
+                                    }
+                                    SessionListEntry::PrefixGroup {
+                                        key,
+                                        label,
+                                        sessions,
+                                    } => {
+                                        let collapsed =
+                                            props.collapsed_prefix_groups.contains(&key);
+                                        let count = sessions.len();
+                                        let any_active = sessions.iter().any(|s| {
+                                            props.active_session_id == Some(s.id.as_str())
+                                                || props
+                                                    .split_session_ids
+                                                    .iter()
+                                                    .any(|id| id == &s.id)
+                                        });
+                                        let group_dot = if sessions
+                                            .iter()
+                                            .any(|s| !s.exited && s.waiting)
+                                        {
+                                            theme::waiting()
+                                        } else if sessions.iter().any(|s| !s.exited) {
+                                            theme::ready()
+                                        } else {
+                                            theme::ink_muted()
+                                        };
+                                        let group_ids: Vec<String> =
+                                            sessions.iter().map(|s| s.id.clone()).collect();
+                                        let ids_tabs = group_ids.clone();
+                                        let ids_kill = group_ids;
+                                        let key_tog = key.clone();
+                                        let lbl_tip_tabs = format!("Close Open Tabs in {label}");
+                                        let lbl_tip_kill =
+                                            format!("Terminate all {label} ({count}) · 5s Undo");
+                                        let act_fold = on_action.clone();
+                                        let act_gtabs = on_action.clone();
+                                        let act_gkill = on_action.clone();
+
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(1.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "spgrp-{key}"
+                                                    )))
+                                                    .mx(theme::s(6.0))
+                                                    .pl(theme::s(6.0))
+                                                    .pr(theme::s(4.0))
+                                                    .h(theme::s(26.0))
+                                                    .rounded(theme::s(6.0))
+                                                    .bg(if any_active && collapsed {
+                                                        theme::bg_elevated()
+                                                    } else {
+                                                        theme::bg_rail()
+                                                    })
+                                                    .hover(|el| el.bg(theme::bg_elevated()))
+                                                    .active(|el| el.opacity(0.8))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(theme::s(5.0))
+                                                    .on_click(move |_, w, cx| {
+                                                        cx.stop_propagation();
+                                                        act_fold(
+                                                            SidebarAction::TogglePrefixFolder(
+                                                                key_tog.clone(),
+                                                            ),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child(icons::icon(
+                                                        if collapsed {
+                                                            icons::CHEVRON_RIGHT
+                                                        } else {
+                                                            icons::CHEVRON_DOWN
+                                                        },
+                                                        11.0,
+                                                        theme::ink_muted(),
+                                                    ))
+                                                    .child(icons::icon(
+                                                        if collapsed {
+                                                            icons::FOLDER
+                                                        } else {
+                                                            icons::FOLDER_OPENED
+                                                        },
+                                                        12.5,
+                                                        if any_active {
+                                                            theme::accent_link()
+                                                        } else {
+                                                            theme::ink_secondary()
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(theme::mono_font_family())
+                                                            .text_size(theme::st(11.5))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(if any_active {
+                                                                theme::ink_bright()
+                                                            } else {
+                                                                theme::ink_primary()
+                                                            })
+                                                            .child(SharedString::from(
+                                                                label.clone(),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .w(theme::s(5.5))
+                                                            .h(theme::s(5.5))
+                                                            .rounded_full()
+                                                            .bg(group_dot),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(theme::s(4.5))
+                                                            .py(px(1.0))
+                                                            .rounded(theme::s(4.0))
+                                                            .bg(theme::bg_surface())
+                                                            .font_family(theme::mono_font_family())
+                                                            .text_size(theme::st(9.5))
+                                                            .text_color(theme::ink_secondary())
+                                                            .child(SharedString::from(
+                                                                count.to_string(),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(theme::s(1.0))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(
+                                                                        format!("spgrp-tabs-{key}"),
+                                                                    ))
+                                                                    .w(theme::s(20.0))
+                                                                    .h(theme::s(20.0))
+                                                                    .rounded(theme::s(4.0))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .hover(|el| {
+                                                                        el.bg(theme::bg_input())
+                                                                    })
+                                                                    .active(|el| el.opacity(0.75))
+                                                                    .tooltip(tooltip::tip(
+                                                                        lbl_tip_tabs,
+                                                                        None,
+                                                                    ))
+                                                                    .cursor_pointer()
+                                                                    .on_click(move |_, w, cx| {
+                                                                        cx.stop_propagation();
+                                                                        act_gtabs(
+                                                                            SidebarAction::ClosePrefixGroupTabs(
+                                                                                ids_tabs.clone(),
+                                                                            ),
+                                                                            w,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .child(icons::icon(
+                                                                        icons::CLOSE,
+                                                                        11.0,
+                                                                        theme::ink_secondary(),
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(
+                                                                        format!("spgrp-kill-{key}"),
+                                                                    ))
+                                                                    .w(theme::s(20.0))
+                                                                    .h(theme::s(20.0))
+                                                                    .rounded(theme::s(4.0))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .hover(|el| {
+                                                                        el.bg(theme::danger_tint())
+                                                                    })
+                                                                    .active(|el| el.opacity(0.75))
+                                                                    .tooltip(tooltip::tip(
+                                                                        lbl_tip_kill,
+                                                                        None,
+                                                                    ))
+                                                                    .cursor_pointer()
+                                                                    .on_click(move |_, w, cx| {
+                                                                        cx.stop_propagation();
+                                                                        act_gkill(
+                                                                            SidebarAction::KillPrefixGroup(
+                                                                                ids_kill.clone(),
+                                                                            ),
+                                                                            w,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .child(icons::icon(
+                                                                        icons::TRASH,
+                                                                        11.0,
+                                                                        theme::danger(),
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when(!collapsed, |grp| {
+                                                grp.children(sessions.into_iter().map(|s| {
+                                                    let is_act = props.active_session_id
+                                                        == Some(s.id.as_str());
+                                                    let is_split = !is_act
+                                                        && props
+                                                            .split_session_ids
+                                                            .iter()
+                                                            .any(|id| id == &s.id);
+                                                    let is_sel =
+                                                        props.selected_sessions.contains(&s.id);
+                                                    let is_armed = props.armed_kill_id
+                                                        == Some(s.id.as_str());
+                                                    render_session_row(
+                                                        props.active_server,
+                                                        s,
+                                                        is_act,
+                                                        is_split,
+                                                        is_sel,
+                                                        is_armed,
+                                                        18.0,
+                                                        props.session_hover,
+                                                        props.session_activity.get(&s.id).copied(),
+                                                        on_action.clone(),
+                                                    )
+                                                }))
+                                            })
+                                            .into_any_element()
+                                    }
                                 }))
+                                .when(selected_visible_count > 0, |el| {
+                                    let act_kill_sel = on_action.clone();
+                                    let act_tabs_sel = on_action.clone();
+                                    let act_clr_sel = on_action.clone();
+                                    el.child(
+                                        div()
+                                            .mx(theme::s(6.0))
+                                            .mt(theme::s(4.0))
+                                            .px(theme::s(8.0))
+                                            .py(theme::s(5.0))
+                                            .rounded(theme::s(7.0))
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_strong())
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(5.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(theme::mono_font_family())
+                                                    .text_size(theme::st(10.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::accent_link())
+                                                    .child(SharedString::from(format!(
+                                                        "{selected_visible_count} sel"
+                                                    ))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sb-sel-kill")
+                                                    .px(theme::s(7.0))
+                                                    .h(theme::s(22.0))
+                                                    .rounded(theme::s(5.0))
+                                                    .bg(theme::danger())
+                                                    .hover(|b| b.opacity(0.88))
+                                                    .active(|b| b.opacity(0.75))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(theme::s(4.0))
+                                                    .tooltip(tooltip::tip(
+                                                        "Terminate Selected Sessions (5s Undo)",
+                                                        Some("Del"),
+                                                    ))
+                                                    .on_click(move |_, w, cx| {
+                                                        cx.stop_propagation();
+                                                        act_kill_sel(
+                                                            SidebarAction::KillSelectedSessions,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child(icons::icon(
+                                                        icons::TRASH,
+                                                        11.0,
+                                                        rgb(0xffffff).into(),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::st(10.5))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xffffff))
+                                                            .child(SharedString::from(format!(
+                                                                "Kill {selected_visible_count}"
+                                                            ))),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sb-sel-tabs")
+                                                    .w(theme::s(22.0))
+                                                    .h(theme::s(22.0))
+                                                    .rounded(theme::s(5.0))
+                                                    .bg(theme::bg_surface())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .hover(|b| b.bg(theme::bg_input()))
+                                                    .active(|b| b.opacity(0.75))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .tooltip(tooltip::tip(
+                                                        "Close Tabs for Selected",
+                                                        None,
+                                                    ))
+                                                    .on_click(move |_, w, cx| {
+                                                        cx.stop_propagation();
+                                                        act_tabs_sel(
+                                                            SidebarAction::CloseSelectedTabs,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child(icons::icon(
+                                                        icons::CLOSE,
+                                                        11.5,
+                                                        theme::ink_primary(),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sb-sel-clear")
+                                                    .w(theme::s(20.0))
+                                                    .h(theme::s(22.0))
+                                                    .rounded(theme::s(5.0))
+                                                    .hover(|b| b.bg(theme::bg_input()))
+                                                    .active(|b| b.opacity(0.75))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .tooltip(tooltip::tip(
+                                                        "Clear Selection",
+                                                        Some("Esc"),
+                                                    ))
+                                                    .on_click(move |_, w, cx| {
+                                                        cx.stop_propagation();
+                                                        act_clr_sel(
+                                                            SidebarAction::ClearSelectedSessions,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(theme::st(11.0))
+                                                            .text_color(theme::ink_muted())
+                                                            .child("×"),
+                                                    ),
+                                            ),
+                                    )
+                                })
                                 .when(!personal.is_empty(), |el| {
                                     let act_end = on_action.clone();
                                     let host_end = props.active_server.to_string();
@@ -652,11 +1230,16 @@ pub fn render_sidebar(
                                                 let is_act = props.active_session_id == Some(s.id.as_str());
                                                 let is_split = !is_act
                                                     && props.split_session_ids.iter().any(|id| id == &s.id);
+                                                let is_sel = props.selected_sessions.contains(&s.id);
+                                                let is_armed =
+                                                    props.armed_kill_id == Some(s.id.as_str());
                                                 render_session_row(
                                                     props.active_server,
                                                     s,
                                                     is_act,
                                                     is_split,
+                                                    is_sel,
+                                                    is_armed,
                                                     16.0,
                                                     props.session_hover,
                                                     props.session_activity.get(&s.id).copied(),
@@ -1697,6 +2280,8 @@ fn render_session_row(
     s: &SessionInfo,
     is_active: bool,
     is_split_partner: bool,
+    is_selected: bool,
+    is_armed: bool,
     pad_left: f32,
     session_hover: &theme::HoverCrossfade<String>,
     activity: Option<([f32; 3], f32)>,
@@ -1740,8 +2325,9 @@ fn render_session_row(
     };
     let hover_entering = session_hover.entering(&s.id);
     let hover_leaving = session_hover.leaving(&s.id);
-    let highlighted = is_active || is_split_partner;
-    let row_hov_backdrop = if is_active {
+    let show_actions = hover_entering.is_some() || is_armed;
+    let highlighted = is_active || is_split_partner || is_selected;
+    let row_hov_backdrop = if is_active || is_selected {
         None
     } else {
         theme::hover_backdrop(
@@ -1771,8 +2357,16 @@ fn render_session_row(
         .pr(theme::s(8.0))
         .py(theme::s(4.0))
         .rounded(theme::s(6.0))
+        .border_1()
+        .border_color(if is_selected {
+            theme::accent_link()
+        } else {
+            rgba(0x0000_0000)
+        })
         .overflow_hidden()
-        .bg(if is_active {
+        .bg(if is_selected {
+            theme::accent_tint()
+        } else if is_active {
             theme::bg_list_active()
         } else if is_split_partner {
             theme::bg_elevated()
@@ -1788,7 +2382,10 @@ fn render_session_row(
         .items_center()
         .gap(theme::s(6.0))
         .when_some(row_hov_backdrop, |el, b| el.child(b))
-        .when(is_split_partner, |el| {
+        .when(is_selected, |el| {
+            el.child(ui::left_accent_pill(theme::accent_link(), theme::s(6.0)))
+        })
+        .when(!is_selected && is_split_partner, |el| {
             el.child(ui::left_accent_pill(theme::accent(), theme::s(6.0)))
         })
         .drag_over::<DragSession>(|s, _, _, _| {
@@ -1824,9 +2421,32 @@ fn render_session_row(
                 );
             }
         })
-        .on_click(move |_, w, cx| {
+        .on_click(move |ev, w, cx| {
             cx.stop_propagation();
-            act_open(SidebarAction::OpenSession(id_open.clone()), w, cx);
+            let mods = ev.modifiers();
+            if mods.shift {
+                act_open(
+                    SidebarAction::SelectSession {
+                        id: id_open.clone(),
+                        toggle: false,
+                        range: true,
+                    },
+                    w,
+                    cx,
+                );
+            } else if mods.platform || mods.control {
+                act_open(
+                    SidebarAction::SelectSession {
+                        id: id_open.clone(),
+                        toggle: true,
+                        range: false,
+                    },
+                    w,
+                    cx,
+                );
+            } else {
+                act_open(SidebarAction::OpenSession(id_open.clone()), w, cx);
+            }
         })
         .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
             cx.stop_propagation();
@@ -1911,7 +2531,7 @@ fn render_session_row(
                 ),
         )
         .when_some(
-            (!s.exited && !s.waiting && hover_entering.is_none() && !theme::reduced_motion())
+            (!s.exited && !s.waiting && !show_actions && !theme::reduced_motion())
                 .then(|| activity.filter(|&(_, energy)| energy > 0.04))
                 .flatten(),
             |row_el, (bars, energy)| {
@@ -1924,7 +2544,7 @@ fn render_session_row(
                 ))
             },
         )
-        .when(!s.exited && s.waiting && hover_entering.is_none(), |row_el| {
+        .when(!s.exited && s.waiting && !show_actions, |row_el| {
             row_el.child(ui::maybe_animate(
                 div()
                     .flex_shrink_0()
@@ -1945,7 +2565,13 @@ fn render_session_row(
                 |el, d| el.opacity(d),
             ))
         })
-        .when_some(hover_entering, |row_el, seq| {
+        .when(show_actions, |row_el| {
+            let seq = hover_entering.unwrap_or(0);
+            let cls_tip = if is_armed {
+                "Click again to terminate active session (5s Undo)"
+            } else {
+                "Terminate Session (5s Undo · Alt+Click skips confirm)"
+            };
             row_el.child(ui::maybe_animate(
                 div()
                     .flex_shrink_0()
@@ -1953,57 +2579,96 @@ fn render_session_row(
                     .items_center()
                     .gap(theme::s(2.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .id(sid_ren_btn)
-                            .w(theme::s(22.0))
-                            .h(theme::s(22.0))
-                            .rounded(theme::s(4.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|el| el.bg(theme::bg_input()))
-                            .active(|el| el.opacity(0.75))
-                            .tooltip(tooltip::tip("Rename Session", None))
-                            .cursor_pointer()
-                            .on_click(move |_, w, cx| {
-                                cx.stop_propagation();
-                                act_ren(
-                                    SidebarAction::RenameSession(id_ren.clone(), cur_name.clone()),
-                                    w,
-                                    cx,
-                                );
-                            })
-                            .child(icons::icon(
-                                icons::EDIT,
-                                12.5,
-                                if is_active {
-                                    theme::ink_bright()
-                                } else {
-                                    theme::ink_primary()
-                                },
-                            )),
-                    )
+                    .when(!is_armed, |btns| {
+                        btns.child(
+                            div()
+                                .id(sid_ren_btn)
+                                .w(theme::s(22.0))
+                                .h(theme::s(22.0))
+                                .rounded(theme::s(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|el| el.bg(theme::bg_input()))
+                                .active(|el| el.opacity(0.75))
+                                .tooltip(tooltip::tip("Rename Session", None))
+                                .cursor_pointer()
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    act_ren(
+                                        SidebarAction::RenameSession(
+                                            id_ren.clone(),
+                                            cur_name.clone(),
+                                        ),
+                                        w,
+                                        cx,
+                                    );
+                                })
+                                .child(icons::icon(
+                                    icons::EDIT,
+                                    12.5,
+                                    if is_active {
+                                        theme::ink_bright()
+                                    } else {
+                                        theme::ink_primary()
+                                    },
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .id(sid_cls_btn)
-                            .w(theme::s(22.0))
-                            .h(theme::s(22.0))
+                            .when(is_armed, |b| {
+                                b.px(theme::s(6.0))
+                                    .h(theme::s(22.0))
+                                    .bg(theme::danger())
+                                    .hover(|el| el.opacity(0.9))
+                                    .gap(theme::s(3.0))
+                            })
+                            .when(!is_armed, |b| {
+                                b.w(theme::s(22.0))
+                                    .h(theme::s(22.0))
+                                    .hover(|el| el.bg(theme::danger_tint()))
+                            })
                             .rounded(theme::s(4.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|el| el.bg(theme::danger_tint()))
                             .active(|el| el.opacity(0.75))
-                            .tooltip(tooltip::tip("Terminate Remote Session", None))
+                            .tooltip(tooltip::tip(cls_tip, None))
                             .cursor_pointer()
-                            .on_click(move |_, w, cx| {
+                            .on_click(move |ev, w, cx| {
                                 cx.stop_propagation();
-                                act_cls(SidebarAction::CloseSession(id_close.clone()), w, cx);
+                                if ev.modifiers().alt {
+                                    act_cls(
+                                        SidebarAction::CloseSessionImmediate(id_close.clone()),
+                                        w,
+                                        cx,
+                                    );
+                                } else {
+                                    act_cls(SidebarAction::CloseSession(id_close.clone()), w, cx);
+                                }
                             })
-                            .child(icons::icon(icons::TRASH, 12.5, theme::danger())),
+                            .child(icons::icon(
+                                if is_armed { icons::CHECK } else { icons::TRASH },
+                                12.0,
+                                if is_armed {
+                                    rgb(0xffffff).into()
+                                } else {
+                                    theme::danger()
+                                },
+                            ))
+                            .when(is_armed, |b| {
+                                b.child(
+                                    div()
+                                        .text_size(theme::st(10.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child("Kill?"),
+                                )
+                            }),
                     ),
-                SharedString::from(format!("srow-act-in-{sid_act_anim}-{seq}")),
+                SharedString::from(format!("srow-act-in-{sid_act_anim}-{seq}-{is_armed}")),
                 Animation::new(Duration::from_millis(120)).with_easing(theme::ease_out_cubic),
                 |el, d| el.opacity(d),
             ))
@@ -2110,5 +2775,70 @@ mod tests {
             row_src.matches(".w_full()\n                        .min_w_0()\n                        .truncate()").count() >= 2,
             "render_session_row title and subtitle must both declare .w_full().min_w_0().truncate()"
         );
+    }
+
+    #[test]
+    fn prefix_grouping_collapses_fleet_prefixes_and_preserves_singles() {
+        use super::*;
+        use crate::client::SessionInfo;
+        let mk = |id: &str, name: &str| SessionInfo {
+            id: id.into(),
+            name: name.into(),
+            agent: "codex".into(),
+            dir: "/root".into(),
+            ..Default::default()
+        };
+        let sessions = vec![
+            mk("1", "memes"),
+            mk("2", "socialengineer"),
+            mk("3", "rr_mem"),
+            mk("4", "rr_model"),
+            mk("5", "rr_assist"),
+            mk("6", "rr_view"),
+            mk("7", "solo_one"),
+            mk("8", "api-auth"),
+            mk("9", "api-jobs"),
+        ];
+
+        assert_eq!(session_prefix_key("rr_mem").as_deref(), Some("rr_"));
+        assert_eq!(session_prefix_key("memes"), None);
+        assert_eq!(session_prefix_key("a_b"), None); // prefix too short (< 2)
+        assert_eq!(session_prefix_key("rr_"), None); // empty suffix
+
+        let grouped = group_personal_sessions(&sessions, true);
+        assert_eq!(grouped.len(), 5);
+        assert!(matches!(grouped[0], SessionListEntry::Single(s) if s.id == "1"));
+        assert!(matches!(grouped[1], SessionListEntry::Single(s) if s.id == "2"));
+        match &grouped[2] {
+            SessionListEntry::PrefixGroup {
+                key,
+                label,
+                sessions: members,
+            } => {
+                assert_eq!(key, "rr_");
+                assert_eq!(label, "rr_*");
+                assert_eq!(
+                    members.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                    vec!["3", "4", "5", "6"]
+                );
+            }
+            _ => panic!("expected rr_* prefix group"),
+        }
+        assert!(matches!(grouped[3], SessionListEntry::Single(s) if s.id == "7"));
+        assert!(matches!(
+            &grouped[4],
+            SessionListEntry::PrefixGroup { label, sessions: m, .. }
+                if label == "api-*" && m.len() == 2
+        ));
+
+        let (lbl, ids) = sessions_in_prefix_group(&sessions, "4").expect("rr_* group");
+        assert_eq!(lbl, "rr_*");
+        assert_eq!(ids, vec!["3", "4", "5", "6"]);
+        assert!(sessions_in_prefix_group(&sessions, "7").is_none());
+
+        let mut collapsed = HashSet::new();
+        collapsed.insert("rr_".to_string());
+        let visible = visible_personal_session_ids(&sessions, true, &collapsed);
+        assert_eq!(visible, vec!["1", "2", "7", "8", "9"]);
     }
 }

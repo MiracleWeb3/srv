@@ -6,7 +6,7 @@ use gpui::{
     WindowHandle, WindowOptions,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -1471,6 +1471,7 @@ enum ConfirmAction {
     CloseOtherTabs { group_idx: usize, keep_idx: usize },
     CloseAllTabs { group_idx: usize },
     DeleteFile { server_host: String, path: String, is_dir: bool },
+    #[allow(dead_code)]
     KillSession { server_host: String, session_id: String },
     AccessKick { host: String, id: String },
     AccessRotate { host: String, id: String },
@@ -1695,9 +1696,81 @@ pub struct Workspace {
     music_thumb_cache: HashMap<String, Arc<gpui::RenderImage>>,
     music_thumb_order: std::collections::VecDeque<String>,
     music_thumb_inflight: HashSet<String>,
+    pending_kills: Vec<PendingKill>,
+    pending_kill_batch_gen: u64,
+    armed_kill: Option<(String, std::time::Instant)>,
+    selected_sessions: BTreeSet<String>,
+    last_selected_session: Option<String>,
+    group_sessions_by_prefix: bool,
+    collapsed_prefix_groups: HashSet<String>,
+    tab_sweep_closed_ids: HashSet<u64>,
+    tab_sweep_last_x: Option<f32>,
+    tab_sweep_last_at: Option<std::time::Instant>,
     _appearance_sub: Subscription,
     _activation_sub: Subscription,
     _focus_lost_sub: Subscription,
+}
+
+#[derive(Clone, Debug)]
+struct PendingKill {
+    server_host: String,
+    session_id: String,
+    title: String,
+    was_open: bool,
+}
+
+fn match_palette_kill_query<'a>(
+    query: &str,
+    sessions: &'a [SessionInfo],
+) -> Option<(String, Vec<&'a SessionInfo>)> {
+    let trimmed = query.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("kill ")
+        .or_else(|| lower.strip_prefix("terminate "))
+        .or_else(|| lower.strip_prefix("rm "))
+        .or_else(|| lower.strip_prefix("убить "))
+        .or_else(|| lower.strip_prefix("закрыть "))?
+        .trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let matched: Vec<&SessionInfo> = match rest {
+        "all" | "*" => sessions.iter().collect(),
+        "idle" | "ready" => sessions
+            .iter()
+            .filter(|s| !s.exited && !s.waiting)
+            .collect(),
+        "waiting" | "wait" => sessions
+            .iter()
+            .filter(|s| !s.exited && s.waiting)
+            .collect(),
+        "exited" | "dead" => sessions.iter().filter(|s| s.exited).collect(),
+        _ => {
+            let needle = rest.trim_end_matches('*');
+            if needle.is_empty() {
+                sessions.iter().collect()
+            } else {
+                sessions
+                    .iter()
+                    .filter(|s| {
+                        s.display_title().to_ascii_lowercase().contains(needle)
+                            || s.name.to_ascii_lowercase().contains(needle)
+                            || s.agent.to_ascii_lowercase().contains(needle)
+                            || s.dir.to_ascii_lowercase().contains(needle)
+                    })
+                    .collect()
+            }
+        }
+    };
+    let label = match rest {
+        "all" | "*" => "all sessions".to_string(),
+        "idle" | "ready" => "idle sessions".to_string(),
+        "waiting" | "wait" => "waiting sessions".to_string(),
+        "exited" | "dead" => "exited sessions".to_string(),
+        _ => format!("\"{rest}\""),
+    };
+    Some((label, matched))
 }
 
 impl Workspace {
@@ -2177,6 +2250,16 @@ impl Workspace {
             music_thumb_cache: HashMap::new(),
             music_thumb_order: std::collections::VecDeque::new(),
             music_thumb_inflight: HashSet::new(),
+            pending_kills: Vec::new(),
+            pending_kill_batch_gen: 0,
+            armed_kill: None,
+            selected_sessions: BTreeSet::new(),
+            last_selected_session: None,
+            group_sessions_by_prefix: true,
+            collapsed_prefix_groups: HashSet::new(),
+            tab_sweep_closed_ids: HashSet::new(),
+            tab_sweep_last_x: None,
+            tab_sweep_last_at: None,
             _appearance_sub,
             _activation_sub,
             _focus_lost_sub,
@@ -8638,6 +8721,174 @@ impl Workspace {
         cx.notify();
     }
 
+    fn close_tabs_to_right(
+        &mut self,
+        group_idx: usize,
+        keep_idx: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if group_idx >= 2 || keep_idx + 1 >= self.groups[group_idx].tabs.len() {
+            return;
+        }
+        let mut closed = 0usize;
+        let mut skipped_dirty = 0usize;
+        for idx in (keep_idx + 1..self.groups[group_idx].tabs.len()).rev() {
+            if self.groups[group_idx].tabs[idx]
+                .editor_pane()
+                .is_some_and(|e| e.read(cx).dirty)
+            {
+                skipped_dirty += 1;
+                continue;
+            }
+            let removed = self.groups[group_idx].tabs.remove(idx);
+            self.auto_opened_servers.insert(removed.server_host);
+            let new_len = self.groups[group_idx].tabs.len();
+            adjust_active_on_close(&mut self.groups[group_idx].active_idx, idx, new_len);
+            closed += 1;
+        }
+        if closed == 0 {
+            if skipped_dirty > 0 {
+                self.show_toast(
+                    format!("Skipped {skipped_dirty} unsaved tab(s) to the right"),
+                    false,
+                    cx,
+                );
+            }
+            return;
+        }
+        self.groups[group_idx].cleanup_orphan_splits();
+        self.clear_pending_split_if_invalid();
+        self.sync_explorer_to_active_session(cx);
+        self.sync_dir_activity_watch(cx);
+        if let Some(w) = window {
+            self.restore_focus(w, cx);
+        }
+        if skipped_dirty > 0 {
+            self.show_toast(
+                format!("Closed {closed} tabs (kept {skipped_dirty} unsaved)"),
+                false,
+                cx,
+            );
+        }
+        crate::trim_process_memory();
+        cx.notify();
+    }
+
+    fn close_tabs_for_sessions(
+        &mut self,
+        server_host: &str,
+        session_ids: &[String],
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ids.is_empty() {
+            return;
+        }
+        let id_set: HashSet<&str> = session_ids.iter().map(|s| s.as_str()).collect();
+        let mut closed = 0usize;
+        for g_idx in 0..2 {
+            for idx in (0..self.groups[g_idx].tabs.len()).rev() {
+                let matches = self.groups[g_idx].tabs[idx].server_host == server_host
+                    && self.groups[g_idx].tabs[idx]
+                        .session_id()
+                        .is_some_and(|sid| id_set.contains(sid));
+                if matches {
+                    let removed = self.groups[g_idx].tabs.remove(idx);
+                    self.auto_opened_servers.insert(removed.server_host);
+                    let new_len = self.groups[g_idx].tabs.len();
+                    adjust_active_on_close(&mut self.groups[g_idx].active_idx, idx, new_len);
+                    closed += 1;
+                }
+            }
+            self.groups[g_idx].cleanup_orphan_splits();
+        }
+        if closed == 0 {
+            return;
+        }
+        self.clear_pending_split_if_invalid();
+        for g_idx in 0..2 {
+            if self.groups[g_idx].is_empty() && !self.groups[1 - g_idx].is_empty() {
+                self.split_open = false;
+                self.active_group = 1 - g_idx;
+                break;
+            }
+        }
+        self.sync_explorer_to_active_session(cx);
+        self.sync_dir_activity_watch(cx);
+        if let Some(w) = window {
+            self.restore_focus(w, cx);
+        }
+        crate::trim_process_memory();
+        cx.notify();
+    }
+
+    fn handle_tab_sweep_move(
+        &mut self,
+        slot: usize,
+        tab_id: u64,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sweeping = ev.pressed_button == Some(MouseButton::Middle)
+            || (ev.pressed_button == Some(MouseButton::Left) && ev.modifiers.alt);
+        if !sweeping {
+            if !self.tab_sweep_closed_ids.is_empty() || self.tab_sweep_last_x.is_some() {
+                self.tab_sweep_closed_ids.clear();
+                self.tab_sweep_last_x = None;
+                self.tab_sweep_last_at = None;
+            }
+            return;
+        }
+        if self.tab_sweep_closed_ids.contains(&tab_id) {
+            return;
+        }
+        let cur_x = f32::from(ev.position.x);
+        // Require >=18px horizontal travel OR >=90ms cooldown so shifting tabs never cascade-close
+        // under a stationary cursor.
+        let can_close = match (self.tab_sweep_last_x, self.tab_sweep_last_at) {
+            (Some(lx), Some(la)) => {
+                (cur_x - lx).abs() >= 18.0 || la.elapsed() >= Duration::from_millis(90)
+            }
+            _ => true,
+        };
+        if !can_close {
+            return;
+        }
+        let Some(cur_idx) = self.groups.get(slot).and_then(|g| g.index_of_tab_id(tab_id)) else {
+            return;
+        };
+        if self.groups[slot].tabs[cur_idx]
+            .editor_pane()
+            .is_some_and(|e| e.read(cx).dirty)
+        {
+            return;
+        }
+        self.tab_sweep_closed_ids.insert(tab_id);
+        self.tab_sweep_last_x = Some(cur_x);
+        self.tab_sweep_last_at = Some(std::time::Instant::now());
+        cx.stop_propagation();
+        self.close_tab_force(slot, cur_idx, Some(window), cx);
+    }
+
+    fn begin_tab_sweep_on_down(
+        &mut self,
+        slot: usize,
+        tab_id: u64,
+        pos_x: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_sweep_closed_ids.clear();
+        self.tab_sweep_closed_ids.insert(tab_id);
+        self.tab_sweep_last_x = Some(f32::from(pos_x));
+        self.tab_sweep_last_at = Some(std::time::Instant::now());
+        if let Some(cur_idx) = self.groups.get(slot).and_then(|g| g.index_of_tab_id(tab_id)) {
+            self.close_tab(slot, cur_idx, Some(window), cx);
+        }
+    }
+
     fn close_all_tabs(
         &mut self,
         group_idx: usize,
@@ -10069,6 +10320,9 @@ impl Workspace {
         match action {
             SidebarAction::SelectServer(host) => {
                 self.active_server = host.clone();
+                self.selected_sessions.clear();
+                self.last_selected_session = None;
+                self.armed_kill = None;
                 self.set_view_mode(ViewMode::Terminal, Some(window), cx);
                 if self.settings.show_files_in_explorer {
                     self.file_tree.reset_for_server(&host);
@@ -10085,7 +10339,75 @@ impl Workspace {
             }
             SidebarAction::OpenSession(sid) => {
                 let host = self.active_server.clone();
+                self.selected_sessions.clear();
+                self.last_selected_session = Some(sid.clone());
                 self.open_session_by_id(&host, &sid, window, cx);
+            }
+            SidebarAction::SelectSession { id, toggle, range } => {
+                if range {
+                    let personal = self.personal_sessions_for(&self.active_server);
+                    let visible = sidebar::visible_personal_session_ids(
+                        &personal,
+                        self.group_sessions_by_prefix,
+                        &self.collapsed_prefix_groups,
+                    );
+                    let anchor = self
+                        .last_selected_session
+                        .clone()
+                        .or_else(|| self.active_session_info(cx).map(|(_, s, _)| s.id));
+                    if let (Some(a_id), Some(target_pos)) =
+                        (anchor, visible.iter().position(|x| x == &id))
+                    {
+                        if let Some(anchor_pos) = visible.iter().position(|x| x == &a_id) {
+                            let (lo, hi) = if anchor_pos <= target_pos {
+                                (anchor_pos, target_pos)
+                            } else {
+                                (target_pos, anchor_pos)
+                            };
+                            for sid in &visible[lo..=hi] {
+                                self.selected_sessions.insert(sid.clone());
+                            }
+                        } else {
+                            self.selected_sessions.insert(id.clone());
+                            self.last_selected_session = Some(id);
+                        }
+                    } else {
+                        self.selected_sessions.insert(id.clone());
+                        self.last_selected_session = Some(id);
+                    }
+                } else if toggle {
+                    if !self.selected_sessions.remove(&id) {
+                        self.selected_sessions.insert(id.clone());
+                        self.last_selected_session = Some(id);
+                    }
+                }
+                if !self.selected_sessions.is_empty() {
+                    self.root_focus.focus(window);
+                }
+                cx.notify();
+            }
+            SidebarAction::ClearSelectedSessions => {
+                self.selected_sessions.clear();
+                self.restore_focus(window, cx);
+                cx.notify();
+            }
+            SidebarAction::KillSelectedSessions => {
+                let host = self.active_server.clone();
+                let personal = self.personal_sessions_for(&host);
+                let ids: Vec<String> = personal
+                    .into_iter()
+                    .filter(|s| self.selected_sessions.contains(&s.id))
+                    .map(|s| s.id)
+                    .collect();
+                self.selected_sessions.clear();
+                self.queue_deferred_kills(host, ids, cx);
+                self.restore_focus(window, cx);
+            }
+            SidebarAction::CloseSelectedTabs => {
+                let host = self.active_server.clone();
+                let ids: Vec<String> = self.selected_sessions.iter().cloned().collect();
+                self.selected_sessions.clear();
+                self.close_tabs_for_sessions(&host, &ids, Some(window), cx);
             }
             SidebarAction::RenameSession(sid, cur) => {
                 let host = self.active_server.clone();
@@ -10093,7 +10415,29 @@ impl Workspace {
             }
             SidebarAction::CloseSession(sid) => {
                 let host = self.active_server.clone();
-                self.close_remote_session(host, sid, cx);
+                self.request_terminate_session(host, sid, false, cx);
+            }
+            SidebarAction::CloseSessionImmediate(sid) => {
+                let host = self.active_server.clone();
+                self.request_terminate_session(host, sid, true, cx);
+            }
+            SidebarAction::ToggleGroupByPrefix => {
+                self.group_sessions_by_prefix = !self.group_sessions_by_prefix;
+                cx.notify();
+            }
+            SidebarAction::TogglePrefixFolder(key) => {
+                if !self.collapsed_prefix_groups.remove(&key) {
+                    self.collapsed_prefix_groups.insert(key);
+                }
+                cx.notify();
+            }
+            SidebarAction::KillPrefixGroup(session_ids) => {
+                let host = self.active_server.clone();
+                self.queue_deferred_kills(host, session_ids, cx);
+            }
+            SidebarAction::ClosePrefixGroupTabs(session_ids) => {
+                let host = self.active_server.clone();
+                self.close_tabs_for_sessions(&host, &session_ids, Some(window), cx);
             }
             SidebarAction::NewSession => self.open_new_session_modal(window, cx),
             SidebarAction::ToggleSection(sec) => {
@@ -11097,16 +11441,107 @@ impl Workspace {
             }
         }
         items.push(ContextEntry::Divider);
-        items.push(ContextEntry::danger(
-            icons::TRASH,
-            "Terminate Session",
-            None,
-            move |_, cx| {
-                w6.update(cx, |ws, cx| {
-                    ws.close_remote_session(h6.clone(), s6.clone(), cx);
-                });
-            },
-        ));
+        {
+            let h_one = h6.clone();
+            let s_one = s6.clone();
+            let w_one = w6.clone();
+            items.push(ContextEntry::danger(
+                icons::TRASH,
+                "Terminate Session",
+                Some("5s Undo"),
+                move |_, cx| {
+                    w_one.update(cx, |ws, cx| {
+                        ws.request_terminate_session(h_one.clone(), s_one.clone(), false, cx);
+                    });
+                },
+            ));
+        }
+
+        // Smart batch sweeps in sidebar context menu (selected, prefix group, below, others).
+        let personal_visible = self.personal_sessions_for(&h6);
+        let visible_ids = sidebar::visible_personal_session_ids(
+            &personal_visible,
+            self.group_sessions_by_prefix,
+            &self.collapsed_prefix_groups,
+        );
+        if self.selected_sessions.len() >= 2 && self.selected_sessions.contains(&s6) {
+            let sel_ids: Vec<String> = personal_visible
+                .iter()
+                .filter(|s| self.selected_sessions.contains(&s.id))
+                .map(|s| s.id.clone())
+                .collect();
+            if sel_ids.len() >= 2 {
+                let h_sel = h6.clone();
+                let w_sel = w6.clone();
+                let n = sel_ids.len();
+                items.push(ContextEntry::danger(
+                    icons::TRASH,
+                    format!("Terminate Selected ({n})"),
+                    Some("5s Undo"),
+                    move |_, cx| {
+                        w_sel.update(cx, |ws, cx| {
+                            ws.selected_sessions.clear();
+                            ws.queue_deferred_kills(h_sel.clone(), sel_ids.clone(), cx);
+                        });
+                    },
+                ));
+            }
+        }
+        if let Some((grp_label, grp_ids)) =
+            sidebar::sessions_in_prefix_group(&personal_visible, &s6)
+        {
+            let n = grp_ids.len();
+            let h_grp = h6.clone();
+            let w_grp = w6.clone();
+            items.push(ContextEntry::danger(
+                icons::TRASH,
+                format!("Terminate all \"{grp_label}\" ({n})"),
+                Some("5s Undo"),
+                move |_, cx| {
+                    w_grp.update(cx, |ws, cx| {
+                        ws.queue_deferred_kills(h_grp.clone(), grp_ids.clone(), cx);
+                    });
+                },
+            ));
+        }
+        if let Some(pos_idx) = visible_ids.iter().position(|id| id == &s6) {
+            let below_ids: Vec<String> = visible_ids[pos_idx + 1..].to_vec();
+            if !below_ids.is_empty() {
+                let n = below_ids.len();
+                let h_bel = h6.clone();
+                let w_bel = w6.clone();
+                items.push(ContextEntry::danger(
+                    icons::TRASH,
+                    format!("Terminate Sessions Below ({n})"),
+                    Some("5s Undo"),
+                    move |_, cx| {
+                        w_bel.update(cx, |ws, cx| {
+                            ws.queue_deferred_kills(h_bel.clone(), below_ids.clone(), cx);
+                        });
+                    },
+                ));
+            }
+            let other_ids: Vec<String> = personal_visible
+                .iter()
+                .filter(|s| s.id != s6)
+                .map(|s| s.id.clone())
+                .collect();
+            if !other_ids.is_empty() {
+                let n = other_ids.len();
+                let h_oth = h6;
+                let w_oth = w6;
+                items.push(ContextEntry::danger(
+                    icons::TRASH,
+                    format!("Terminate Other Sessions ({n})"),
+                    Some("5s Undo"),
+                    move |_, cx| {
+                        w_oth.update(cx, |ws, cx| {
+                            ws.queue_deferred_kills(h_oth.clone(), other_ids.clone(), cx);
+                        });
+                    },
+                ));
+            }
+        }
         self.context_menu_window = Some(self.main_window);
         self.context_menu.show(pos, items);
         cx.notify();
@@ -11462,10 +11897,17 @@ impl Workspace {
         }
 
         items.push(ContextEntry::Divider);
+        let tabs_to_right = self.groups[slot].tabs.len().saturating_sub(idx + 1);
+        let term_host_sid = match &self.groups[slot].tabs[idx].kind {
+            TabKind::Terminal { session_id, .. } => {
+                Some((self.groups[slot].tabs[idx].server_host.clone(), session_id.clone()))
+            }
+            TabKind::Editor { .. } => None,
+        };
         {
             let w1 = ws.clone();
             let w2 = ws.clone();
-            let w3 = ws;
+            let w3 = ws.clone();
             items.push(ContextEntry::item(
                 icons::CLOSE,
                 "Close",
@@ -11474,6 +11916,22 @@ impl Workspace {
                     w1.update(cx, |ws, cx| ws.close_tab(slot, idx, Some(w), cx));
                 },
             ));
+            if tabs_to_right > 0 {
+                let w_r = ws.clone();
+                let r_lbl = if tabs_to_right == 1 {
+                    "Close Tab to the Right".to_string()
+                } else {
+                    format!("Close {tabs_to_right} Tabs to the Right")
+                };
+                items.push(ContextEntry::item(
+                    icons::ARROW_RIGHT,
+                    r_lbl,
+                    None,
+                    move |w, cx| {
+                        w_r.update(cx, |ws, cx| ws.close_tabs_to_right(slot, idx, Some(w), cx));
+                    },
+                ));
+            }
             items.push(ContextEntry::item(
                 icons::CLOSE,
                 "Close Others",
@@ -11490,6 +11948,38 @@ impl Workspace {
                     w3.update(cx, |ws, cx| ws.close_all_tabs(slot, Some(w), cx));
                 },
             ));
+        }
+        if let Some((t_host, t_sid)) = term_host_sid {
+            items.push(ContextEntry::Divider);
+            let w_kill = ws.clone();
+            let h_kill = t_host.clone();
+            let s_kill = t_sid.clone();
+            items.push(ContextEntry::danger(
+                icons::TRASH,
+                "Terminate Session",
+                Some("5s Undo"),
+                move |_, cx| {
+                    w_kill.update(cx, |ws, cx| {
+                        ws.request_terminate_session(h_kill.clone(), s_kill.clone(), false, cx);
+                    });
+                },
+            ));
+            let personal = self.personal_sessions_for(&t_host);
+            if let Some((grp_label, grp_ids)) = sidebar::sessions_in_prefix_group(&personal, &t_sid)
+            {
+                let n = grp_ids.len();
+                let w_grp = ws;
+                items.push(ContextEntry::danger(
+                    icons::TRASH,
+                    format!("Terminate all \"{grp_label}\" ({n})"),
+                    Some("5s Undo"),
+                    move |_, cx| {
+                        w_grp.update(cx, |ws, cx| {
+                            ws.queue_deferred_kills(t_host.clone(), grp_ids.clone(), cx);
+                        });
+                    },
+                ));
+            }
         }
 
         self.context_menu_window = Some(window.window_handle());
@@ -12281,12 +12771,236 @@ impl Workspace {
         .detach();
     }
 
-    fn close_remote_session(&mut self, server_host: String, session_id: String, cx: &mut Context<Self>) {
-        let sess_meta = self
+    fn pending_kill_ids_for(&self, server_host: &str) -> HashSet<String> {
+        self.pending_kills
+            .iter()
+            .filter(|pk| pk.server_host == server_host)
+            .map(|pk| pk.session_id.clone())
+            .collect()
+    }
+
+    fn personal_sessions_for(&self, server_host: &str) -> Vec<SessionInfo> {
+        let pending = self.pending_kill_ids_for(server_host);
+        let mut personal: Vec<SessionInfo> = self
+            .sessions_by_server
+            .get(server_host)
+            .into_iter()
+            .flat_map(|list| list.iter())
+            .filter(|s| s.worker.is_empty() && !pending.contains(&s.id))
+            .cloned()
+            .collect();
+        if let Some(order) = self.settings.session_order.get(server_host) {
+            sidebar::sort_sessions_by_order(&mut personal, order);
+        }
+        personal
+    }
+
+    fn armed_kill_id(&self) -> Option<&str> {
+        self.armed_kill
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
+            .map(|(id, _)| id.as_str())
+    }
+
+    fn is_session_streaming(
+        &self,
+        server_host: &str,
+        session_id: &str,
+        cx: &Context<Self>,
+    ) -> bool {
+        self.find_session_tab(server_host, session_id)
+            .and_then(|(g, idx)| self.groups[g].tabs[idx].terminal_pane())
+            .is_some_and(|p| {
+                let pr = p.read(cx);
+                !pr.exited && pr.activity_energy() > 0.08
+            })
+    }
+
+    fn arm_session_kill(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let armed_at = std::time::Instant::now();
+        self.armed_kill = Some((session_id.clone(), armed_at));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3100))
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws
+                    .armed_kill
+                    .as_ref()
+                    .is_some_and(|(id, at)| id == &session_id && *at == armed_at)
+                {
+                    ws.armed_kill = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn queue_deferred_kills(
+        &mut self,
+        server_host: String,
+        session_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ids.is_empty() {
+            return;
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut added_any = false;
+        let mut closed_any_tab = false;
+
+        for session_id in session_ids {
+            if !seen.insert(session_id.clone()) {
+                continue;
+            }
+            if self
+                .armed_kill
+                .as_ref()
+                .is_some_and(|(id, _)| id == &session_id)
+            {
+                self.armed_kill = None;
+            }
+            self.selected_sessions.remove(&session_id);
+            if self
+                .pending_kills
+                .iter()
+                .any(|pk| pk.server_host == server_host && pk.session_id == session_id)
+            {
+                continue;
+            }
+            let sess_meta = self
+                .sessions_by_server
+                .get(&server_host)
+                .and_then(|list| list.iter().find(|s| s.id == session_id))
+                .cloned();
+            let is_exited = sess_meta
+                .as_ref()
+                .map(|s| s.exited)
+                .or_else(|| {
+                    self.find_session_tab(&server_host, &session_id)
+                        .and_then(|(g, idx)| self.groups[g].tabs[idx].terminal_pane())
+                        .map(|p| p.read(cx).exited)
+                })
+                .unwrap_or(false);
+            if is_exited {
+                self.close_remote_session_force(server_host.clone(), session_id, cx);
+                continue;
+            }
+
+            let title = sess_meta
+                .as_ref()
+                .map(|s| s.display_title())
+                .unwrap_or_else(|| session_id.clone());
+
+            let mut was_open = false;
+            for g_idx in 0..2 {
+                while let Some(idx) = self.groups[g_idx].tabs.iter().position(|t| {
+                    t.server_host == server_host && t.session_id() == Some(session_id.as_str())
+                }) {
+                    let removed = self.groups[g_idx].tabs.remove(idx);
+                    self.auto_opened_servers.insert(removed.server_host);
+                    let new_len = self.groups[g_idx].tabs.len();
+                    adjust_active_on_close(&mut self.groups[g_idx].active_idx, idx, new_len);
+                    was_open = true;
+                    closed_any_tab = true;
+                }
+                self.groups[g_idx].cleanup_orphan_splits();
+            }
+
+            self.pending_kills.push(PendingKill {
+                server_host: server_host.clone(),
+                session_id,
+                title,
+                was_open,
+            });
+            added_any = true;
+        }
+
+        if closed_any_tab {
+            self.clear_pending_split_if_invalid();
+            for g_idx in 0..2 {
+                if self.groups[g_idx].is_empty() && !self.groups[1 - g_idx].is_empty() {
+                    self.split_open = false;
+                    self.active_group = 1 - g_idx;
+                    break;
+                }
+            }
+            self.sync_explorer_to_active_session(cx);
+            self.sync_dir_activity_watch(cx);
+        }
+
+        if added_any {
+            self.pending_kill_batch_gen = self.pending_kill_batch_gen.wrapping_add(1);
+            let gen = self.pending_kill_batch_gen;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.pending_kill_batch_gen == gen && !ws.pending_kills.is_empty() {
+                        ws.flush_pending_kills_now(cx);
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+        }
+    }
+
+    fn flush_pending_kills_now(&mut self, cx: &mut Context<Self>) {
+        self.pending_kill_batch_gen = self.pending_kill_batch_gen.wrapping_add(1);
+        let batch = std::mem::take(&mut self.pending_kills);
+        for pk in batch {
+            self.send_close_session(pk.server_host, pk.session_id, cx);
+        }
+        cx.notify();
+    }
+
+    fn undo_pending_kills(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.pending_kills.is_empty() {
+            return;
+        }
+        self.pending_kill_batch_gen = self.pending_kill_batch_gen.wrapping_add(1);
+        let restored = std::mem::take(&mut self.pending_kills);
+        let n = restored.len();
+        for pk in restored {
+            if pk.was_open {
+                let sess = self
+                    .sessions_by_server
+                    .get(&pk.server_host)
+                    .and_then(|list| list.iter().find(|s| s.id == pk.session_id))
+                    .cloned();
+                if let Some(s) = sess {
+                    self.open_session_tab(&pk.server_host, s, false, cx);
+                }
+            }
+        }
+        if let Some(w) = window {
+            self.restore_focus(w, cx);
+        }
+        self.show_toast(
+            if n == 1 {
+                "Restored 1 session".to_string()
+            } else {
+                format!("Restored {n} sessions")
+            },
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn request_terminate_session(
+        &mut self,
+        server_host: String,
+        session_id: String,
+        skip_arm: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let is_exited = self
             .sessions_by_server
             .get(&server_host)
-            .and_then(|list| list.iter().find(|s| s.id == session_id));
-        let is_exited = sess_meta
+            .and_then(|list| list.iter().find(|s| s.id == session_id))
             .map(|s| s.exited)
             .or_else(|| {
                 self.find_session_tab(&server_host, &session_id)
@@ -12298,26 +13012,135 @@ impl Workspace {
             self.close_remote_session_force(server_host, session_id, cx);
             return;
         }
-        let label = sess_meta
-            .map(|s| s.display_title())
-            .unwrap_or_else(|| session_id.clone());
-        self.show_confirm_modal(
-            ConfirmModal {
-                title: format!("Terminate session '{label}'?"),
-                detail: format!(
-                    "This terminates the remote process tree on {server_host} (closing a tab only detaches)."
+        if !skip_arm && self.is_session_streaming(&server_host, &session_id, cx) {
+            if self.armed_kill_id() == Some(session_id.as_str()) {
+                self.armed_kill = None;
+            } else {
+                self.arm_session_kill(session_id, cx);
+                return;
+            }
+        }
+        self.queue_deferred_kills(server_host, vec![session_id], cx);
+    }
+
+    fn render_pending_kill_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let n = self.pending_kills.len();
+        if n == 0 {
+            return None;
+        }
+        let label = if n == 1 {
+            format!("Terminating '{}' in 5s…", self.pending_kills[0].title)
+        } else {
+            format!("Terminating {n} sessions in 5s…")
+        };
+        let gen = self.pending_kill_batch_gen;
+        let bar = ui::maybe_animate(
+            div()
+                .max_w(theme::s(460.0))
+                .rounded(theme::s(11.0))
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow(ui::elevation_popover())
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(3.0))
+                        .h(theme::s(38.0))
+                        .flex_shrink_0()
+                        .bg(theme::danger()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(theme::s(11.0))
+                        .py(theme::s(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(9.0))
+                        .child(icons::icon(icons::TRASH, 13.0, theme::danger()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::st(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::ink_bright())
+                                .child(SharedString::from(label)),
+                        )
+                        .child(
+                            div()
+                                .id("pending-kill-undo")
+                                .flex_shrink_0()
+                                .px(theme::s(10.0))
+                                .h(theme::s(24.0))
+                                .rounded(theme::s(6.0))
+                                .bg(theme::accent())
+                                .hover(|b| b.opacity(0.9))
+                                .active(|b| b.opacity(0.75))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(theme::st(11.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(0xffffff))
+                                .on_click(cx.listener(|ws, _, w, cx| {
+                                    cx.stop_propagation();
+                                    ws.undo_pending_kills(Some(w), cx);
+                                }))
+                                .child("Undo"),
+                        )
+                        .child(
+                            div()
+                                .id("pending-kill-now")
+                                .flex_shrink_0()
+                                .px(theme::s(8.0))
+                                .h(theme::s(24.0))
+                                .rounded(theme::s(6.0))
+                                .bg(theme::danger_tint())
+                                .border_1()
+                                .border_color(theme::danger())
+                                .hover(|b| b.opacity(0.85))
+                                .active(|b| b.opacity(0.7))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(theme::st(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::danger())
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.flush_pending_kills_now(cx);
+                                }))
+                                .child("Kill Now"),
+                        ),
                 ),
-                confirm_label: "Terminate Session",
-                secondary_label: None,
-                danger: true,
-                action: ConfirmAction::KillSession {
-                    server_host,
-                    session_id,
-                },
-            },
-            None,
-            cx,
+            SharedString::from(format!("pending-kill-bar-{gen}")),
+            Animation::new(Duration::from_millis(180)).with_easing(theme::ease_out_cubic),
+            |el, d| el.opacity(d),
         );
+
+        Some(
+            div()
+                .absolute()
+                .bottom(theme::s(18.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(bar)
+                .into_any_element(),
+        )
+    }
+
+    fn close_remote_session(&mut self, server_host: String, session_id: String, cx: &mut Context<Self>) {
+        self.request_terminate_session(server_host, session_id, false, cx);
     }
 
     fn close_remote_session_force(
@@ -13352,6 +14175,36 @@ impl Workspace {
     fn build_palette_items(&self) -> Vec<PaletteItem> {
         let mut items = Vec::new();
 
+        if !self.pending_kills.is_empty() {
+            let n = self.pending_kills.len();
+            items.push(PaletteItem {
+                title: format!(
+                    "Undo Pending Termination ({n} session{})",
+                    if n == 1 { "" } else { "s" }
+                ),
+                subtitle: "Cancel deferred kill queue and restore closed session tabs".into(),
+                badge: "UNDO".into(),
+                action: PaletteAction::UndoPendingKills,
+            });
+        }
+
+        let active_personal = self.personal_sessions_for(&self.active_server);
+        for (grp_label, grp_ids) in sidebar::all_prefix_groups(&active_personal) {
+            let n = grp_ids.len();
+            items.push(PaletteItem {
+                title: format!("Terminate all \"{grp_label}\" ({n} sessions)"),
+                subtitle: format!(
+                    "Kill prefix group on {} · type `kill <pattern>` for custom batch",
+                    self.active_server
+                ),
+                badge: "5s UNDO".into(),
+                action: PaletteAction::KillSessions {
+                    server: self.active_server.clone(),
+                    session_ids: grp_ids,
+                },
+            });
+        }
+
         for srv in &self.config.servers {
             items.push(PaletteItem {
                 title: format!("Server: {}", srv.host),
@@ -13366,7 +14219,11 @@ impl Workspace {
         }
 
         for (host, list) in &self.sessions_by_server {
+            let pending = self.pending_kill_ids_for(host);
             for s in list {
+                if pending.contains(&s.id) {
+                    continue;
+                }
                 items.push(PaletteItem {
                     title: format!("{} · {}", host, s.display_title()),
                     subtitle: format!("{} · {}", s.agent, s.dir),
@@ -13386,6 +14243,12 @@ impl Workspace {
         }
 
         items.extend([
+            PaletteItem {
+                title: "Close Tabs to the Right".into(),
+                subtitle: "Close every clean tab to the right of the active tab".into(),
+                badge: "TABS".into(),
+                action: PaletteAction::CloseTabsToRight,
+            },
             PaletteItem {
                 title: "New Session".into(),
                 subtitle: "Launch an AI agent or shell".into(),
@@ -13569,12 +14432,51 @@ impl Workspace {
         items
     }
 
+    fn palette_filtered_items(&self, cx: &App) -> Vec<PaletteItem> {
+        let all = self.build_palette_items();
+        let mut filtered = self.palette.filtered_items(all, cx);
+        let raw_q = self.palette.input.read(cx).value.clone();
+        let personal = self.personal_sessions_for(&self.active_server);
+        if let Some((label, matched)) = match_palette_kill_query(&raw_q, &personal) {
+            if !matched.is_empty() {
+                let n = matched.len();
+                let preview = matched
+                    .iter()
+                    .take(4)
+                    .map(|s| s.display_title())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let suffix = if n > 4 {
+                    format!(" (+{} more)", n - 4)
+                } else {
+                    String::new()
+                };
+                let ids: Vec<String> = matched.iter().map(|s| s.id.clone()).collect();
+                filtered.insert(
+                    0,
+                    PaletteItem {
+                        title: format!(
+                            "Terminate {n} session{} matching {label}",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        subtitle: format!("{preview}{suffix} · 5s Undo"),
+                        badge: "5s UNDO".into(),
+                        action: PaletteAction::KillSessions {
+                            server: self.active_server.clone(),
+                            session_ids: ids,
+                        },
+                    },
+                );
+            }
+        }
+        filtered
+    }
+
     fn submit_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.palette.open {
             return;
         }
-        let all = self.build_palette_items();
-        let filtered = self.palette.filtered_items(all, cx);
+        let filtered = self.palette_filtered_items(cx);
         if filtered.is_empty() {
             return;
         }
@@ -13700,6 +14602,22 @@ impl Workspace {
             PaletteAction::CheckUpdates => {
                 self.check_for_updates(true, cx);
                 self.restore_focus(window, cx);
+            }
+            PaletteAction::KillSessions {
+                server,
+                session_ids,
+            } => {
+                self.queue_deferred_kills(server, session_ids, cx);
+                self.restore_focus(window, cx);
+            }
+            PaletteAction::CloseTabsToRight => {
+                let slot = self.active_group;
+                if let Some(idx) = self.groups[slot].active_idx {
+                    self.close_tabs_to_right(slot, idx, Some(window), cx);
+                }
+            }
+            PaletteAction::UndoPendingKills => {
+                self.undo_pending_kills(Some(window), cx);
             }
         }
         cx.notify();
@@ -14407,6 +15325,38 @@ impl Workspace {
             cx.stop_propagation();
             self.restore_focus(window, cx);
             cx.notify();
+            return;
+        }
+
+        if key == "escape" && !self.selected_sessions.is_empty() && !self.has_blocking_overlay(window)
+        {
+            cx.stop_propagation();
+            self.selected_sessions.clear();
+            self.restore_focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        if (key == "delete" || key == "backspace")
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && !mods.shift
+            && !self.selected_sessions.is_empty()
+            && self.root_focus.is_focused(window)
+            && !self.has_blocking_overlay(window)
+        {
+            cx.stop_propagation();
+            let host = self.active_server.clone();
+            let personal = self.personal_sessions_for(&host);
+            let ids: Vec<String> = personal
+                .into_iter()
+                .filter(|s| self.selected_sessions.contains(&s.id))
+                .map(|s| s.id)
+                .collect();
+            self.selected_sessions.clear();
+            self.queue_deferred_kills(host, ids, cx);
+            self.restore_focus(window, cx);
             return;
         }
 
@@ -15865,6 +16815,9 @@ impl Workspace {
                 (icons::FILE_CODE, None, dot, fname)
             }
         };
+        let tab_id_for_sweep = tab.id;
+        let tab_host_for_cls = tab.server_host.clone();
+        let tab_sid_for_cls = tab.session_id().map(|s| s.to_string());
         let drag_title = title.clone();
         let tab_key = (slot, idx);
         let tab_hov_in = self.tab_hover.entering(&tab_key);
@@ -15972,6 +16925,18 @@ impl Workspace {
                 cx.notify();
             }
         }))
+        .on_mouse_move(cx.listener(move |ws, ev: &MouseMoveEvent, window, cx| {
+            ws.handle_tab_sweep_move(slot, tab_id_for_sweep, ev, window, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |ws, ev: &gpui::MouseDownEvent, window, cx| {
+                if ev.modifiers.alt {
+                    cx.stop_propagation();
+                    ws.begin_tab_sweep_on_down(slot, tab_id_for_sweep, ev.position.x, window, cx);
+                }
+            }),
+        )
         .when_some(tab_hov_bg, |el, b| el.child(b))
         .when(!unified_pill && !is_active && !in_split_capsule, |el| {
             el.when_some(tab_hov_in, |el, hseq| {
@@ -16031,9 +16996,9 @@ impl Workspace {
         }))
         .on_mouse_down(
             MouseButton::Middle,
-            cx.listener(move |ws, _, window, cx| {
+            cx.listener(move |ws, ev: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                ws.close_tab(slot, idx, Some(window), cx);
+                ws.begin_tab_sweep_on_down(slot, tab_id_for_sweep, ev.position.x, window, cx);
             }),
         )
         .on_mouse_down(
@@ -16117,9 +17082,23 @@ impl Workspace {
                         .justify_center()
                         .hover(|s| s.bg(theme::bg_surface()))
                         .active(|s| s.opacity(0.75))
-                        .tooltip(tooltip::tip("Close Tab", Some("Ctrl+Shift+W")))
-                        .on_click(cx.listener(move |ws, _, window, cx| {
+                        .tooltip(tooltip::tip(
+                            "Close Tab (Alt+Click kills session · Middle/Alt+Drag sweeps)",
+                            Some("Ctrl+Shift+W"),
+                        ))
+                        .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, window, cx| {
                             cx.stop_propagation();
+                            if ev.modifiers().alt {
+                                if let Some(ref sid) = tab_sid_for_cls {
+                                    ws.request_terminate_session(
+                                        tab_host_for_cls.clone(),
+                                        sid.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                            }
                             ws.close_tab(slot, idx, Some(window), cx);
                         }))
                         .child(icons::icon(
@@ -22837,6 +23816,8 @@ impl Render for Workspace {
         }
 
         // Floating Inset macOS Tahoe Source-List Sidebar (smooth interruptible spring glide, zero reflow)
+        let pending_kill_ids = self.pending_kill_ids_for(&self.active_server);
+        let armed_kill_id = self.armed_kill_id().map(|s| s.to_string());
         let sb_ent = ws_entity.clone();
         let sb_spring_v = self.sidebar_spring.value.clamp(0.0, 1.0);
         let sidebar_el = if sb_spring_v > 0.02 {
@@ -22871,6 +23852,11 @@ impl Render for Workspace {
                     file_hover: &self.file_hover,
                     server_accents: &self.settings.server_accents,
                     session_activity: &session_activity,
+                    pending_kill_ids: &pending_kill_ids,
+                    armed_kill_id: armed_kill_id.as_deref(),
+                    selected_sessions: &self.selected_sessions,
+                    group_by_prefix: self.group_sessions_by_prefix,
+                    collapsed_prefix_groups: &self.collapsed_prefix_groups,
                 },
                 move |act, w, cx| {
                     sb_ent.update(cx, |ws, cx| ws.handle_sidebar_action(act, w, cx));
@@ -23620,6 +24606,7 @@ impl Render for Workspace {
                     .into_any_element()
             };
 
+            let pending_kill_bar_el = self.render_pending_kill_bar(cx);
             let comp_v = self.composer_spring.value.clamp(0.0, 1.0);
             div()
                 .flex_1()
@@ -23637,7 +24624,8 @@ impl Render for Workspace {
                         .flex_col()
                         .overflow_hidden()
                         .child(blocks_area)
-                        .when_some(dynamic_island_el, |el, isl| el.child(isl)),
+                        .when_some(dynamic_island_el, |el, isl| el.child(isl))
+                        .when_some(pending_kill_bar_el, |el, bar| el.child(bar)),
                 )
                 .when(comp_v > 0.02, |col| {
                     let inner = self.render_bottom_panel(cx);
@@ -23783,8 +24771,7 @@ impl Render for Workspace {
         };
 
         let palette_modal = if self.palette.open {
-            let all = self.build_palette_items();
-            let filtered = self.palette.filtered_items(all, cx);
+            let filtered = self.palette_filtered_items(cx);
             let e_sel = ws_entity.clone();
             let e_cls = ws_entity.clone();
             let e_nav = ws_entity.clone();
@@ -28715,5 +29702,58 @@ mod tests {
             ed_prod.contains("to_image_data_capped(") && ws_prod.contains("to_image_data_capped("),
             "EditorPane and Music covers must cap decoded image dimensions via to_image_data_capped"
         );
+    }
+
+    #[test]
+    fn palette_kill_query_matches_prefix_idle_waiting_and_all() {
+        let mk = |id: &str, name: &str, waiting: bool, exited: bool| SessionInfo {
+            id: id.into(),
+            name: name.into(),
+            agent: "codex".into(),
+            dir: "/root/srv".into(),
+            exited,
+            waiting,
+            ..Default::default()
+        };
+        let sessions = vec![
+            mk("1", "memes", false, false),
+            mk("2", "rr_mem", false, false),
+            mk("3", "rr_view", true, false),
+            mk("4", "rr_model", false, true),
+        ];
+
+        assert!(match_palette_kill_query("rr_", &sessions).is_none());
+        assert!(match_palette_kill_query("kill", &sessions).is_none());
+
+        let (lbl, m) = match_palette_kill_query("kill rr_", &sessions).expect("rr_ match");
+        assert_eq!(lbl, "\"rr_\"");
+        assert_eq!(
+            m.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["2", "3", "4"]
+        );
+
+        let (lbl_star, m_star) =
+            match_palette_kill_query("KILL rr_*", &sessions).expect("rr_* match");
+        assert_eq!(lbl_star, "\"rr_*\"");
+        assert_eq!(m_star.len(), 3);
+
+        let (lbl_idle, m_idle) = match_palette_kill_query("kill idle", &sessions).expect("idle");
+        assert_eq!(lbl_idle, "idle sessions");
+        assert_eq!(
+            m_idle.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["1", "2"]
+        );
+
+        let (lbl_wait, m_wait) =
+            match_palette_kill_query("kill waiting", &sessions).expect("waiting");
+        assert_eq!(lbl_wait, "waiting sessions");
+        assert_eq!(
+            m_wait.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["3"]
+        );
+
+        let (lbl_all, m_all) = match_palette_kill_query("убить all", &sessions).expect("all");
+        assert_eq!(lbl_all, "all sessions");
+        assert_eq!(m_all.len(), 4);
     }
 }

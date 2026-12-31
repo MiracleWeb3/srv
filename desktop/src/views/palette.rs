@@ -38,6 +38,12 @@ pub enum PaletteAction {
     OpenOnboard,
     OpenSettings,
     CheckUpdates,
+    KillSessions {
+        server: String,
+        session_ids: Vec<String>,
+    },
+    CloseTabsToRight,
+    UndoPendingKills,
 }
 
 impl PaletteAction {
@@ -70,6 +76,9 @@ impl PaletteAction {
             PaletteAction::OpenOnboard => icons::PLUG,
             PaletteAction::OpenSettings => icons::SETTINGS_GEAR,
             PaletteAction::CheckUpdates => icons::CLOUD_DOWNLOAD,
+            PaletteAction::KillSessions { .. } => icons::TRASH,
+            PaletteAction::CloseTabsToRight => icons::CLOSE,
+            PaletteAction::UndoPendingKills => icons::REFRESH,
         }
     }
 }
@@ -791,6 +800,12 @@ fn display_copy_ref(item: &PaletteItem) -> (&str, &str) {
             "Check for Updates",
             "Check and install app updates",
         ),
+        PaletteAction::KillSessions { .. } => (item.title.as_str(), item.subtitle.as_str()),
+        PaletteAction::CloseTabsToRight => (
+            "Close Tabs to the Right",
+            "Close all tabs to the right of the active tab",
+        ),
+        PaletteAction::UndoPendingKills => (item.title.as_str(), item.subtitle.as_str()),
     }
 }
 
