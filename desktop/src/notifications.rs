@@ -373,6 +373,35 @@ impl NotificationKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionLiveStatus {
+    /// Actively streaming PTY bytes or displaying an agent spinner / `▸ WORK` / `esc to interrupt`.
+    Working,
+    /// Waiting for user answer or approval (`WAIT`).
+    Waiting,
+    /// Stopped on an error / rate-limit / 429 (`ERR`).
+    Stalled,
+    /// Alive at prompt with no recent output (`idle` / `4m` / `2h`).
+    Idle { idle_mins: u32 },
+    /// Process exited.
+    Exited,
+}
+
+pub fn format_idle_age(idle_mins: u32) -> String {
+    if idle_mins == 0 {
+        "idle".to_string()
+    } else if idle_mins < 60 {
+        format!("{idle_mins}m")
+    } else {
+        let h = idle_mins / 60;
+        if h < 24 {
+            format!("{h}h")
+        } else {
+            format!("{}d", h / 24)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionNotification {
     pub session_id: String,
@@ -402,6 +431,7 @@ struct TrackedSession {
     last_preview_line: String,
     active_started_at: Option<Instant>,
     last_activity_at: Instant,
+    last_content_change_at: Option<Instant>,
     busy_changes: u32,
     was_busy: bool,
     notified_idle: bool,
@@ -633,6 +663,7 @@ impl SessionNotifier {
                             .map(|t| now.duration_since(t) < USER_TYPING_ECHO_WINDOW)
                             .unwrap_or(false);
                         if !from_user_typing {
+                            prev.last_content_change_at = Some(now);
                             if is_shell {
                                 // Shell sessions have no standardized spinner: detect sustained output runs.
                                 let started = match prev.active_started_at {
@@ -691,6 +722,7 @@ impl SessionNotifier {
                     last_preview_line: last_line.clone(),
                     active_started_at: if actively_working { Some(now) } else { None },
                     last_activity_at: now,
+                    last_content_change_at: None,
                     busy_changes: 0,
                     was_busy: actively_working,
                     notified_idle: !actively_working,
@@ -732,6 +764,58 @@ impl SessionNotifier {
             .retain(|k, _| !k.starts_with(&prefix) || seen_keys.contains(k));
         self.initialized_servers.insert(server_host.to_string());
         events
+    }
+
+    /// Returns the coarse live status of a session (open OR closed!) so the sidebar immediately
+    /// distinguishes `RUN` / `WAIT` / `ERR` / `idle 14m` / `exit` without opening the tab.
+    pub fn live_status(
+        &self,
+        server_host: &str,
+        session: &SessionInfo,
+        open_pane_energy: Option<f32>,
+        now: Instant,
+        now_epoch_ms: i64,
+    ) -> SessionLiveStatus {
+        if session.exited {
+            return SessionLiveStatus::Exited;
+        }
+        let key = format!("{server_host}:{}", session.id);
+        let tr = self.sessions.get(&key);
+        let is_waiting = session.waiting || tr.is_some_and(|t| t.waiting);
+        if is_waiting {
+            return SessionLiveStatus::Waiting;
+        }
+        let explicit_ready = is_explicitly_ready(&session.preview);
+        let preview_working = tr
+            .map(|t| t.working || t.was_busy)
+            .unwrap_or_else(|| is_actively_working(&session.preview));
+        let recent_output = !explicit_ready
+            && tr.is_some_and(|t| {
+                t.last_content_change_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(6))
+            });
+        if preview_working || open_pane_energy.is_some_and(|e| e > 0.04) || recent_output {
+            return SessionLiveStatus::Working;
+        }
+        let is_stalled = tr
+            .map(|t| t.error_sig != 0)
+            .unwrap_or_else(|| detect_stalled_error(&session.preview).is_some());
+        if is_stalled {
+            return SessionLiveStatus::Stalled;
+        }
+        let idle_mins = if session.updated > 0 {
+            let updated_ms = if session.updated > 1_000_000_000_000 {
+                session.updated
+            } else {
+                session.updated.saturating_mul(1000)
+            };
+            let delta_ms = now_epoch_ms.saturating_sub(updated_ms).max(0);
+            (delta_ms / 60_000).min(u32::MAX as i64) as u32
+        } else {
+            tr.map(|t| (now.saturating_duration_since(t.last_activity_at).as_secs() / 60) as u32)
+                .unwrap_or(0)
+        };
+        SessionLiveStatus::Idle { idle_mins }
     }
 
     pub fn poll_completed(&mut self, now: Instant) -> Vec<SessionNotification> {
@@ -1098,6 +1182,24 @@ pub fn is_status_chrome_line(line: &str) -> bool {
         || (low.starts_with("[!] claude ") && low.contains("update"))
 }
 
+/// Detects explicit idle/ready footer banners (e.g. Antigravity CLI `● READY │ ...`).
+pub fn is_explicitly_ready(preview: &[String]) -> bool {
+    let tail_start = preview.len().saturating_sub(6);
+    for raw in &preview[tail_start..] {
+        let low = raw.trim().to_lowercase();
+        if low.starts_with("● ready")
+            || low.starts_with("▸ ready")
+            || low.contains("● ready │")
+            || low.contains("● ready |")
+            || low.contains("▸ ready │")
+            || low.contains("▸ ready |")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects whether an agent CLI (`agy`, `claude`, `codex`, `gemini`, etc.) is still actively
 /// running a task / step / tool call, preventing premature "Done" alerts on mid-work pauses.
 pub fn is_actively_working(preview: &[String]) -> bool {
@@ -1116,6 +1218,10 @@ pub fn is_actively_working(preview: &[String]) -> bool {
             return true;
         }
         let low = t.to_lowercase();
+        // Skip Antigravity explicit READY status footer so `● READY` never looks like a pending step.
+        if low.starts_with("● ready") || low.starts_with("▸ ready") {
+            continue;
+        }
         // Claude Code / CLI starburst & quarter-circle active spinners (`✽ Simmering…`, `✻ Reading…`).
         // Finished summaries (`✻ Baked for 1m 2s`) have no ellipsis and must NOT match as active.
         if let Some(first) = t.chars().next() {
@@ -1125,6 +1231,7 @@ pub fn is_actively_working(preview: &[String]) -> bool {
             ) && (t.contains('…')
                 || t.contains("...")
                 || low.contains("esc to interrupt")
+                || low.contains("esc to cancel")
                 || low.contains("ctrl+b to run"))
             {
                 return true;
@@ -1132,7 +1239,9 @@ pub fn is_actively_working(preview: &[String]) -> bool {
         }
         if low.starts_with("▸ work")
             || low.contains("▸ work |")
+            || low.contains("▸ work │")
             || low.contains("esc to interrupt")
+            || low.contains("esc to cancel")
             || low.contains("ctrl+b to run in background")
             || low.contains("ctrl+c to stop")
             || low.contains("ctrl+c to interrupt")
@@ -1171,21 +1280,37 @@ pub fn is_actively_working(preview: &[String]) -> bool {
         }
         const ACTIVE_GERUNDS: &[&str] = &[
             "reading file...",
+            "reading file…",
             "writing file...",
+            "writing file…",
             "editing file...",
+            "editing file…",
             "searching...",
+            "searching…",
             "thinking...",
+            "thinking…",
             "reasoning...",
+            "reasoning…",
             "working...",
+            "working…",
             "generating...",
+            "generating…",
             "executing...",
+            "executing…",
             "running command",
+            "running…",
             "compiling...",
+            "compiling…",
             "building...",
+            "building…",
             "testing...",
+            "testing…",
             "analyzing...",
+            "analyzing…",
             "exploring...",
+            "exploring…",
             "installing...",
+            "installing…",
         ];
         if ACTIVE_GERUNDS.iter().any(|g| low.contains(g)) {
             return true;
@@ -3308,6 +3433,91 @@ mod tests {
             waiting,
             revision: "1".into(),
         }
+    }
+
+    #[test]
+    fn live_status_distinguishes_agy_work_ready_claude_stalled_waiting_and_exited() {
+        let mut notifier = SessionNotifier::new();
+        let t0 = Instant::now();
+        let now_ms = 1_800_000_000_000i64;
+        let idle_15m_ms = now_ms - 15 * 60 * 1000;
+
+        let s_work = make_session(
+            "w1",
+            "rr_menu",
+            "agy",
+            false,
+            false,
+            now_ms,
+            &["▸ WORK │ Gemini Neon (High) │ menu"],
+        );
+        let s_ready = make_session(
+            "r1",
+            "rr_mem",
+            "agy",
+            false,
+            false,
+            idle_15m_ms,
+            &["● READY │ Gemini Neon (High) │ mem"],
+        );
+        let s_claude = make_session(
+            "c1",
+            "niggerpenis",
+            "claude",
+            false,
+            false,
+            now_ms,
+            &["⏵⏵ bypass permissions on · esc to interrupt"],
+        );
+        let s_err = make_session(
+            "e1",
+            "rr_glue",
+            "agy",
+            false,
+            false,
+            idle_15m_ms,
+            &["Error: 429 Too Many Requests — rate limit exceeded"],
+        );
+        let s_wait = make_session("q1", "rr_view", "agy", true, false, now_ms, &["Proceed?"]);
+        let s_exit = make_session("x1", "old", "agy", false, true, idle_15m_ms, &[]);
+
+        let list = vec![
+            s_work.clone(),
+            s_ready.clone(),
+            s_claude.clone(),
+            s_err.clone(),
+            s_wait.clone(),
+            s_exit.clone(),
+        ];
+        notifier.update("srv1", &list, t0);
+
+        assert_eq!(
+            notifier.live_status("srv1", &s_work, None, t0, now_ms),
+            SessionLiveStatus::Working
+        );
+        assert_eq!(
+            notifier.live_status("srv1", &s_ready, None, t0, now_ms),
+            SessionLiveStatus::Idle { idle_mins: 15 }
+        );
+        assert_eq!(
+            notifier.live_status("srv1", &s_claude, None, t0, now_ms),
+            SessionLiveStatus::Working
+        );
+        assert_eq!(
+            notifier.live_status("srv1", &s_err, None, t0, now_ms),
+            SessionLiveStatus::Stalled
+        );
+        assert_eq!(
+            notifier.live_status("srv1", &s_wait, None, t0, now_ms),
+            SessionLiveStatus::Waiting
+        );
+        assert_eq!(
+            notifier.live_status("srv1", &s_exit, None, t0, now_ms),
+            SessionLiveStatus::Exited
+        );
+        assert_eq!(format_idle_age(0), "idle");
+        assert_eq!(format_idle_age(15), "15m");
+        assert_eq!(format_idle_age(125), "2h");
     }
 
     #[test]

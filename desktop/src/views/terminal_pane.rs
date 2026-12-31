@@ -776,6 +776,9 @@ impl TerminalPane {
                 if pane.prediction.is_active() {
                     pane.prediction
                         .reconcile(&pane.snapshot, &mut pane.link_stats);
+                    if pane.prediction.is_active() {
+                        pane.arm_prediction_sweep(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -2504,11 +2507,6 @@ impl Render for TerminalPane {
                                 } else {
                                     theme::ready()
                                 };
-                                let badge_bg = if is_err {
-                                    theme::danger_tint()
-                                } else {
-                                    theme::ready_tint()
-                                };
                                 let mut err_border = theme::danger();
                                 err_border.a = 0.55;
                                 let (title_str, detail_opt) = if is_err {
@@ -2528,21 +2526,17 @@ impl Render for TerminalPane {
                                 };
                                 let card = div()
                                     .id(SharedString::from(format!("term-toast-{seq}")))
-                                    .when(is_err, |c| c.w(theme::s(360.0)).max_w_full())
-                                    .when(!is_err, |c| c.max_w(theme::s(360.0)))
-                                    .rounded(theme::s(14.0))
+                                    .when(is_err, |c| c.w(theme::s(336.0)).max_w_full())
+                                    .when(!is_err, |c| c.max_w(theme::s(336.0)))
+                                    .rounded(theme::s(10.0))
                                     .overflow_hidden()
                                     .occlude()
-                                    .bg(if is_err {
-                                        theme::danger_surface()
-                                    } else {
-                                        pill_surface
-                                    })
+                                    .bg(pill_surface)
                                     .border_1()
                                     .border_color(if is_err {
                                         err_border
                                     } else {
-                                        theme::glass_rim()
+                                        theme::border_strong()
                                     })
                                     .shadow(ui::elevation_popover())
                                     .cursor_pointer()
@@ -2554,18 +2548,19 @@ impl Render for TerminalPane {
                                         }),
                                     )
                                     .px(theme::s(12.0))
-                                    .py(theme::s(if is_err { 9.0 } else { 7.0 }))
+                                    .py(theme::s(if is_err { 9.5 } else { 8.0 }))
                                     .flex()
                                     .items_start()
-                                    .gap(theme::s(9.0))
+                                    .gap(theme::s(9.5))
                                     .child(
                                         div()
-                                            .w(theme::s(22.0))
-                                            .h(theme::s(22.0))
-                                            .mt(theme::s(1.0))
-                                            .rounded_full()
+                                            .w(theme::s(24.0))
+                                            .h(theme::s(24.0))
+                                            .rounded(theme::s(6.5))
                                             .flex_shrink_0()
-                                            .bg(badge_bg)
+                                            .bg(theme::bg_surface())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -2575,7 +2570,7 @@ impl Render for TerminalPane {
                                                 } else {
                                                     icons::CHECK
                                                 },
-                                                11.0,
+                                                12.0,
                                                 accent_col,
                                             )),
                                     )

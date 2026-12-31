@@ -1706,6 +1706,13 @@ pub struct Workspace {
     tab_sweep_closed_ids: HashSet<u64>,
     tab_sweep_last_x: Option<f32>,
     tab_sweep_last_at: Option<std::time::Instant>,
+    tab_close_sweep_origin: Option<(usize, u64, f32)>,
+    tab_sweep_active: bool,
+    sidebar_sweep_origin: Option<(String, f32)>,
+    sidebar_sweep_active: bool,
+    sidebar_sweep_killed_ids: HashSet<String>,
+    sidebar_sweep_last_y: Option<f32>,
+    sidebar_sweep_last_at: Option<std::time::Instant>,
     _appearance_sub: Subscription,
     _activation_sub: Subscription,
     _focus_lost_sub: Subscription,
@@ -1719,10 +1726,19 @@ struct PendingKill {
     was_open: bool,
 }
 
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn match_palette_kill_query<'a>(
     query: &str,
     sessions: &'a [SessionInfo],
+    statuses: &HashMap<String, notifications::SessionLiveStatus>,
 ) -> Option<(String, Vec<&'a SessionInfo>)> {
+    use notifications::SessionLiveStatus;
     let trimmed = query.trim();
     let lower = trimmed.to_ascii_lowercase();
     let rest = lower
@@ -1735,17 +1751,39 @@ fn match_palette_kill_query<'a>(
     if rest.is_empty() {
         return None;
     }
+    let status_of = |s: &SessionInfo| -> SessionLiveStatus {
+        statuses.get(&s.id).copied().unwrap_or_else(|| {
+            if s.exited {
+                SessionLiveStatus::Exited
+            } else if s.waiting {
+                SessionLiveStatus::Waiting
+            } else {
+                SessionLiveStatus::Idle { idle_mins: 0 }
+            }
+        })
+    };
     let matched: Vec<&SessionInfo> = match rest {
         "all" | "*" => sessions.iter().collect(),
         "idle" | "ready" => sessions
             .iter()
-            .filter(|s| !s.exited && !s.waiting)
+            .filter(|s| matches!(status_of(s), SessionLiveStatus::Idle { .. }))
+            .collect(),
+        "working" | "run" | "running" => sessions
+            .iter()
+            .filter(|s| status_of(s) == SessionLiveStatus::Working)
+            .collect(),
+        "stalled" | "err" | "error" => sessions
+            .iter()
+            .filter(|s| status_of(s) == SessionLiveStatus::Stalled)
             .collect(),
         "waiting" | "wait" => sessions
             .iter()
-            .filter(|s| !s.exited && s.waiting)
+            .filter(|s| status_of(s) == SessionLiveStatus::Waiting)
             .collect(),
-        "exited" | "dead" => sessions.iter().filter(|s| s.exited).collect(),
+        "exited" | "dead" => sessions
+            .iter()
+            .filter(|s| status_of(s) == SessionLiveStatus::Exited)
+            .collect(),
         _ => {
             let needle = rest.trim_end_matches('*');
             if needle.is_empty() {
@@ -1766,6 +1804,8 @@ fn match_palette_kill_query<'a>(
     let label = match rest {
         "all" | "*" => "all sessions".to_string(),
         "idle" | "ready" => "idle sessions".to_string(),
+        "working" | "run" | "running" => "running sessions".to_string(),
+        "stalled" | "err" | "error" => "stalled sessions".to_string(),
         "waiting" | "wait" => "waiting sessions".to_string(),
         "exited" | "dead" => "exited sessions".to_string(),
         _ => format!("\"{rest}\""),
@@ -2260,6 +2300,13 @@ impl Workspace {
             tab_sweep_closed_ids: HashSet::new(),
             tab_sweep_last_x: None,
             tab_sweep_last_at: None,
+            tab_close_sweep_origin: None,
+            tab_sweep_active: false,
+            sidebar_sweep_origin: None,
+            sidebar_sweep_active: false,
+            sidebar_sweep_killed_ids: HashSet::new(),
+            sidebar_sweep_last_y: None,
+            sidebar_sweep_last_at: None,
             _appearance_sub,
             _activation_sub,
             _focus_lost_sub,
@@ -2968,10 +3015,15 @@ impl Workspace {
             }
         }
 
+        let prev_live_statuses = if ev_host == self.active_server {
+            Some(self.compute_session_statuses(ev_host, cx))
+        } else {
+            None
+        };
+
         // Detect question/approval, exit, and work activity across all sessions.
-        let notif_events =
-            self.session_notifier
-                .update(ev_host, &list, std::time::Instant::now());
+        let now_snap = std::time::Instant::now();
+        let notif_events = self.session_notifier.update(ev_host, &list, now_snap);
         for nev in notif_events {
             self.emit_session_notification(&nev, cx);
         }
@@ -3047,6 +3099,10 @@ impl Workspace {
             .or_else(|| list.first())
             .cloned();
         self.sessions_by_server.insert(ev_host.to_string(), list);
+        let status_changed = prev_live_statuses.is_some_and(|prev_map| {
+            let next_map = self.compute_session_statuses(ev_host, cx);
+            prev_map != next_map
+        });
         let mut did_auto_open = false;
         if can_auto_open {
             if let Some(sess) = first_live {
@@ -3055,7 +3111,7 @@ impl Workspace {
                 did_auto_open = true;
             }
         }
-        visible_changed || did_auto_open
+        visible_changed || status_changed || did_auto_open
     }
 
     /// Starts (or silently recycles) the `/api/events` WebSocket subscription for one server.
@@ -8831,20 +8887,54 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sweeping = ev.pressed_button == Some(MouseButton::Middle)
-            || (ev.pressed_button == Some(MouseButton::Left) && ev.modifiers.alt);
+        let cur_x = f32::from(ev.position.x);
+        // Support three zero-conflict sweep gestures:
+        // 1. Middle-Drag across tabs (works on every Linux/Windows/macOS WM)
+        // 2. Hold Left on any tab's `×` button and drag sideways (no Alt WM-drag conflict!)
+        // 3. Alt+Left-Drag across tabs (where WM doesn't intercept Alt)
+        let mut sweeping = ev.pressed_button == Some(MouseButton::Middle)
+            || (ev.pressed_button == Some(MouseButton::Left) && ev.modifiers.alt)
+            || (ev.pressed_button == Some(MouseButton::Left) && self.tab_sweep_active);
+
+        if !sweeping && ev.pressed_button == Some(MouseButton::Left) {
+            if let Some((orig_slot, orig_tid, orig_x)) = self.tab_close_sweep_origin {
+                if orig_slot == slot && (orig_tid != tab_id || (cur_x - orig_x).abs() >= 10.0) {
+                    self.tab_sweep_active = true;
+                    sweeping = true;
+                    if !self.tab_sweep_closed_ids.contains(&orig_tid) {
+                        if let Some(orig_idx) = self.groups[slot].index_of_tab_id(orig_tid) {
+                            if !self.groups[slot].tabs[orig_idx]
+                                .editor_pane()
+                                .is_some_and(|e| e.read(cx).dirty)
+                            {
+                                self.tab_sweep_closed_ids.insert(orig_tid);
+                                self.tab_sweep_last_x = Some(cur_x);
+                                self.tab_sweep_last_at = Some(std::time::Instant::now());
+                                self.close_tab_force(slot, orig_idx, Some(window), cx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if !sweeping {
-            if !self.tab_sweep_closed_ids.is_empty() || self.tab_sweep_last_x.is_some() {
+            if !self.tab_sweep_closed_ids.is_empty()
+                || self.tab_sweep_last_x.is_some()
+                || self.tab_sweep_active
+                || self.tab_close_sweep_origin.is_some()
+            {
                 self.tab_sweep_closed_ids.clear();
                 self.tab_sweep_last_x = None;
                 self.tab_sweep_last_at = None;
+                self.tab_close_sweep_origin = None;
+                self.tab_sweep_active = false;
             }
             return;
         }
         if self.tab_sweep_closed_ids.contains(&tab_id) {
             return;
         }
-        let cur_x = f32::from(ev.position.x);
         // Require >=18px horizontal travel OR >=90ms cooldown so shifting tabs never cascade-close
         // under a stationary cursor.
         let can_close = match (self.tab_sweep_last_x, self.tab_sweep_last_at) {
@@ -10414,12 +10504,95 @@ impl Workspace {
                 self.open_rename_modal(host, sid, cur, window, cx);
             }
             SidebarAction::CloseSession(sid) => {
+                let was_sweeping = self.sidebar_sweep_active;
+                self.sidebar_sweep_origin = None;
+                self.sidebar_sweep_active = false;
+                self.sidebar_sweep_killed_ids.clear();
+                self.sidebar_sweep_last_y = None;
+                self.sidebar_sweep_last_at = None;
+                if was_sweeping {
+                    return;
+                }
                 let host = self.active_server.clone();
                 self.request_terminate_session(host, sid, false, cx);
             }
             SidebarAction::CloseSessionImmediate(sid) => {
+                self.sidebar_sweep_origin = None;
+                self.sidebar_sweep_active = false;
+                self.sidebar_sweep_killed_ids.clear();
                 let host = self.active_server.clone();
                 self.request_terminate_session(host, sid, true, cx);
+            }
+            SidebarAction::ArmSidebarSweep { id, y } => {
+                self.sidebar_sweep_origin = Some((id, y));
+                self.sidebar_sweep_active = false;
+                self.sidebar_sweep_killed_ids.clear();
+                self.sidebar_sweep_last_y = Some(y);
+                self.sidebar_sweep_last_at = None;
+            }
+            SidebarAction::SweepKillSession { id, y, middle } => {
+                let host = self.active_server.clone();
+                let now = std::time::Instant::now();
+                if middle {
+                    if !self.sidebar_sweep_active {
+                        self.sidebar_sweep_active = true;
+                        self.sidebar_sweep_origin = None;
+                        self.sidebar_sweep_killed_ids.clear();
+                        self.sidebar_sweep_killed_ids.insert(id.clone());
+                        self.sidebar_sweep_last_y = Some(y);
+                        self.sidebar_sweep_last_at = Some(now);
+                        self.queue_deferred_kills(host, vec![id], cx);
+                        return;
+                    }
+                } else if !self.sidebar_sweep_active {
+                    let Some((orig_id, orig_y)) = self.sidebar_sweep_origin.clone() else {
+                        return;
+                    };
+                    if orig_id == id && (y - orig_y).abs() < 10.0 {
+                        return;
+                    }
+                    self.sidebar_sweep_active = true;
+                    self.sidebar_sweep_killed_ids.clear();
+                    let mut batch = Vec::new();
+                    if self.sidebar_sweep_killed_ids.insert(orig_id.clone()) {
+                        batch.push(orig_id);
+                    }
+                    if self.sidebar_sweep_killed_ids.insert(id.clone()) {
+                        batch.push(id);
+                    }
+                    self.sidebar_sweep_last_y = Some(y);
+                    self.sidebar_sweep_last_at = Some(now);
+                    self.queue_deferred_kills(host, batch, cx);
+                    return;
+                }
+                if self.sidebar_sweep_killed_ids.contains(&id) {
+                    return;
+                }
+                let can_kill = match (self.sidebar_sweep_last_y, self.sidebar_sweep_last_at) {
+                    (Some(ly), Some(la)) => {
+                        (y - ly).abs() >= 20.0 || la.elapsed() >= Duration::from_millis(140)
+                    }
+                    _ => true,
+                };
+                if !can_kill {
+                    return;
+                }
+                self.sidebar_sweep_killed_ids.insert(id.clone());
+                self.sidebar_sweep_last_y = Some(y);
+                self.sidebar_sweep_last_at = Some(now);
+                self.queue_deferred_kills(host, vec![id], cx);
+            }
+            SidebarAction::EndSidebarSweep => {
+                if self.sidebar_sweep_active
+                    || self.sidebar_sweep_origin.is_some()
+                    || !self.sidebar_sweep_killed_ids.is_empty()
+                {
+                    self.sidebar_sweep_origin = None;
+                    self.sidebar_sweep_active = false;
+                    self.sidebar_sweep_killed_ids.clear();
+                    self.sidebar_sweep_last_y = None;
+                    self.sidebar_sweep_last_at = None;
+                }
             }
             SidebarAction::ToggleGroupByPrefix => {
                 self.group_sessions_by_prefix = !self.group_sessions_by_prefix;
@@ -12855,6 +13028,46 @@ impl Workspace {
         cx.notify();
     }
 
+    fn compute_session_statuses(
+        &self,
+        host: &str,
+        cx: &App,
+    ) -> HashMap<String, notifications::SessionLiveStatus> {
+        let mut pane_energies: HashMap<String, f32> = HashMap::new();
+        for group in &self.groups {
+            for tab in &group.tabs {
+                if tab.server_host == host {
+                    if let TabKind::Terminal {
+                        session_id, pane, ..
+                    } = &tab.kind
+                    {
+                        let e = pane.read(cx).activity_energy();
+                        pane_energies
+                            .entry(session_id.clone())
+                            .and_modify(|v| *v = v.max(e))
+                            .or_insert(e);
+                    }
+                }
+            }
+        }
+        let now = std::time::Instant::now();
+        let epoch_ms = now_epoch_ms();
+        let mut out = HashMap::new();
+        if let Some(list) = self.sessions_by_server.get(host) {
+            for s in list {
+                let st = self.session_notifier.live_status(
+                    host,
+                    s,
+                    pane_energies.get(&s.id).copied(),
+                    now,
+                    epoch_ms,
+                );
+                out.insert(s.id.clone(), st);
+            }
+        }
+        out
+    }
+
     fn queue_deferred_kills(
         &mut self,
         server_host: String,
@@ -12864,6 +13077,30 @@ impl Workspace {
         if session_ids.is_empty() {
             return;
         }
+        // Rapid-delete hover transfer: when the user clicks Trash on a hovered sidebar row,
+        // the next row slides upward right underneath the stationary cursor. Pre-transfer
+        // `session_hover` to that incoming row so its Trash icon stays immediately visible!
+        let next_hover_id = if server_host == self.active_server && session_ids.len() == 1 {
+            let target_id = &session_ids[0];
+            if self.session_hover.is_hovered(target_id) {
+                let personal = self.personal_sessions_for(&server_host);
+                let visible = sidebar::visible_personal_session_ids(
+                    &personal,
+                    self.group_sessions_by_prefix,
+                    &self.collapsed_prefix_groups,
+                );
+                visible.iter().position(|x| x == target_id).and_then(|pos| {
+                    visible
+                        .get(pos + 1)
+                        .or_else(|| pos.checked_sub(1).and_then(|p| visible.get(p)))
+                        .cloned()
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut seen: HashSet<String> = HashSet::new();
         let mut added_any = false;
         let mut closed_any_tab = false;
@@ -12949,6 +13186,9 @@ impl Workspace {
         }
 
         if added_any {
+            if let Some(next_id) = next_hover_id {
+                self.session_hover.set(next_id, true);
+            }
             self.pending_kill_batch_gen = self.pending_kill_batch_gen.wrapping_add(1);
             let gen = self.pending_kill_batch_gen;
             cx.spawn(async move |this, cx| {
@@ -13051,92 +13291,96 @@ impl Workspace {
             format!("Terminating {n} sessions in 5s…")
         };
         let gen = self.pending_kill_batch_gen;
+        let surface_bg = if theme::is_light_theme() {
+            theme::bg_surface()
+        } else {
+            theme::bg_elevated()
+        };
         let bar = ui::maybe_animate(
             div()
-                .max_w(theme::s(460.0))
-                .rounded(theme::s(11.0))
-                .bg(theme::bg_elevated())
+                .max_w(theme::s(440.0))
+                .rounded(theme::s(10.0))
+                .bg(surface_bg)
                 .border_1()
                 .border_color(theme::border_strong())
                 .shadow(ui::elevation_popover())
                 .overflow_hidden()
+                .px(theme::s(12.0))
+                .py(theme::s(8.0))
                 .flex()
                 .items_center()
+                .gap(theme::s(9.5))
                 .child(
                     div()
-                        .w(px(3.0))
-                        .h(theme::s(38.0))
+                        .w(theme::s(24.0))
+                        .h(theme::s(24.0))
+                        .rounded(theme::s(6.5))
                         .flex_shrink_0()
-                        .bg(theme::danger()),
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon(icons::TRASH, 12.5, theme::danger())),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(theme::s(11.0))
-                        .py(theme::s(6.0))
+                        .truncate()
+                        .text_size(theme::st(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::ink_bright())
+                        .child(SharedString::from(label)),
+                )
+                .child(
+                    div()
+                        .id("pending-kill-undo")
+                        .flex_shrink_0()
+                        .px(theme::s(10.0))
+                        .h(theme::s(23.0))
+                        .rounded(theme::s(6.0))
+                        .bg(theme::accent())
+                        .hover(|b| b.opacity(0.9))
+                        .active(|b| b.opacity(0.75))
+                        .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(theme::s(9.0))
-                        .child(icons::icon(icons::TRASH, 13.0, theme::danger()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(theme::st(12.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::ink_bright())
-                                .child(SharedString::from(label)),
-                        )
-                        .child(
-                            div()
-                                .id("pending-kill-undo")
-                                .flex_shrink_0()
-                                .px(theme::s(10.0))
-                                .h(theme::s(24.0))
-                                .rounded(theme::s(6.0))
-                                .bg(theme::accent())
-                                .hover(|b| b.opacity(0.9))
-                                .active(|b| b.opacity(0.75))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(theme::st(11.5))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(gpui::rgb(0xffffff))
-                                .on_click(cx.listener(|ws, _, w, cx| {
-                                    cx.stop_propagation();
-                                    ws.undo_pending_kills(Some(w), cx);
-                                }))
-                                .child("Undo"),
-                        )
-                        .child(
-                            div()
-                                .id("pending-kill-now")
-                                .flex_shrink_0()
-                                .px(theme::s(8.0))
-                                .h(theme::s(24.0))
-                                .rounded(theme::s(6.0))
-                                .bg(theme::danger_tint())
-                                .border_1()
-                                .border_color(theme::danger())
-                                .hover(|b| b.opacity(0.85))
-                                .active(|b| b.opacity(0.7))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(theme::st(11.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::danger())
-                                .on_click(cx.listener(|ws, _, _, cx| {
-                                    cx.stop_propagation();
-                                    ws.flush_pending_kills_now(cx);
-                                }))
-                                .child("Kill Now"),
-                        ),
+                        .justify_center()
+                        .text_size(theme::st(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui::rgb(0xffffff))
+                        .on_click(cx.listener(|ws, _, w, cx| {
+                            cx.stop_propagation();
+                            ws.undo_pending_kills(Some(w), cx);
+                        }))
+                        .child("Undo"),
+                )
+                .child(
+                    div()
+                        .id("pending-kill-now")
+                        .flex_shrink_0()
+                        .px(theme::s(8.0))
+                        .h(theme::s(23.0))
+                        .rounded(theme::s(6.0))
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .hover(|b| b.bg(theme::danger_tint()).border_color(theme::danger()))
+                        .active(|b| b.opacity(0.75))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(theme::st(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::danger())
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.flush_pending_kills_now(cx);
+                        }))
+                        .child("Kill Now"),
                 ),
             SharedString::from(format!("pending-kill-bar-{gen}")),
             Animation::new(Duration::from_millis(180)).with_easing(theme::ease_out_cubic),
@@ -14454,7 +14698,8 @@ impl Workspace {
         let mut filtered = self.palette.filtered_items(all, cx);
         let raw_q = self.palette.input.read(cx).value.clone();
         let personal = self.personal_sessions_for(&self.active_server);
-        if let Some((label, matched)) = match_palette_kill_query(&raw_q, &personal) {
+        let statuses = self.compute_session_statuses(&self.active_server, cx);
+        if let Some((label, matched)) = match_palette_kill_query(&raw_q, &personal, &statuses) {
             if !matched.is_empty() {
                 let n = matched.len();
                 let preview = matched
@@ -17087,7 +17332,16 @@ impl Workspace {
             div()
                 .flex_shrink_0()
                 .ml(theme::s(1.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |ws, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        ws.tab_close_sweep_origin =
+                            Some((slot, tab_id_for_sweep, f32::from(ev.position.x)));
+                        ws.tab_sweep_active = false;
+                        ws.tab_sweep_closed_ids.clear();
+                    }),
+                )
                 .child(
                     div()
                         .id(SharedString::from(format!("tab-close-{slot}-{idx}")))
@@ -17100,11 +17354,18 @@ impl Workspace {
                         .hover(|s| s.bg(theme::bg_surface()))
                         .active(|s| s.opacity(0.75))
                         .tooltip(tooltip::tip(
-                            "Close Tab (Alt+Click kills session · Middle/Alt+Drag sweeps)",
+                            "Close Tab (Hold & drag × or Middle-Drag to sweep · Alt+Click kills session)",
                             Some("Ctrl+Shift+W"),
                         ))
                         .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, window, cx| {
                             cx.stop_propagation();
+                            let was_sweeping = ws.tab_sweep_active;
+                            ws.tab_close_sweep_origin = None;
+                            ws.tab_sweep_active = false;
+                            ws.tab_sweep_closed_ids.clear();
+                            if was_sweeping {
+                                return;
+                            }
                             if ev.modifiers().alt {
                                 if let Some(ref sid) = tab_sid_for_cls {
                                     ws.request_terminate_session(
@@ -20597,34 +20858,90 @@ impl Workspace {
                                     .child(SharedString::from(font_label)),
                             ),
                     )
-                    .child(
+                    .child({
+                        let (ver_label, ver_color, ver_tip) = match &self.update_status {
+                            UpdateStatus::Checking => (
+                                "Checking…".to_string(),
+                                theme::accent_link(),
+                                "Checking for SRV updates… (click to open Updates)",
+                            ),
+                            UpdateStatus::Downloading {
+                                bytes_done,
+                                bytes_total,
+                                ..
+                            } => {
+                                let tot = (*bytes_total).max(*bytes_done).max(1);
+                                let pct = (((*bytes_done as f64) / (tot as f64)) * 100.0)
+                                    .round()
+                                    .clamp(0.0, 100.0) as u32;
+                                (
+                                    format!("Updating {pct}%"),
+                                    theme::accent_link(),
+                                    "Downloading SRV update — click to open Updates",
+                                )
+                            }
+                            UpdateStatus::Verifying { .. } => (
+                                "Verifying…".to_string(),
+                                theme::accent_link(),
+                                "Verifying update checksum — click to open Updates",
+                            ),
+                            UpdateStatus::Applied { version, .. } => (
+                                format!(
+                                    "Restart {}",
+                                    version.as_deref().unwrap_or("update")
+                                ),
+                                theme::ready(),
+                                "Update downloaded — click to restart SRV now",
+                            ),
+                            UpdateStatus::Error(_) | UpdateStatus::ManualAction { .. } => (
+                                format!("v{} · Retry", updater::app_version()),
+                                theme::danger(),
+                                "Update needs attention — click to open Updates",
+                            ),
+                            _ => (
+                                format!("v{}", updater::app_version()),
+                                theme::ink_muted(),
+                                "Click to check & install SRV updates (1-click)",
+                            ),
+                        };
                         div()
                             .id("sb-version-btn")
                             .h_full()
                             .px(theme::s(6.0))
                             .hover(|s| s.bg(theme::bg_elevated()).text_color(theme::ink_bright()))
                             .active(|s| s.opacity(0.75))
-                            .tooltip(tooltip::tip("Click to check & install SRV updates (1-click)", None))
+                            .tooltip(tooltip::tip(ver_tip, None))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .whitespace_nowrap()
                             .font_family(theme::mono_font_family())
                             .text_size(theme::st(10.0))
-                            .text_color(theme::ink_muted())
+                            .text_color(ver_color)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|ws, _, _, cx| {
                                     cx.stop_propagation();
-                                    if matches!(ws.update_status, UpdateStatus::ManualAction { .. }) {
-                                        ws.open_settings_window(Some(SettingsTab::Updates), cx);
-                                    } else {
-                                        ws.check_for_updates(true, cx);
+                                    match &ws.update_status {
+                                        UpdateStatus::Applied { .. } => {
+                                            ws.restart_for_update(cx);
+                                        }
+                                        UpdateStatus::Checking
+                                        | UpdateStatus::Downloading { .. }
+                                        | UpdateStatus::Verifying { .. }
+                                        | UpdateStatus::ManualAction { .. }
+                                        | UpdateStatus::Error(_) => {
+                                            ws.open_settings_window(Some(SettingsTab::Updates), cx);
+                                        }
+                                        _ => {
+                                            ws.show_toast("Checking for SRV updates…", false, cx);
+                                            ws.check_for_updates(true, cx);
+                                        }
                                     }
                                 }),
                             )
-                            .child(SharedString::from(format!("v{}", updater::app_version()))),
-                    )
+                            .child(SharedString::from(ver_label))
+                    })
                     .when_some(telemetry_stats, |el, (cpu_s, cpu_p, ram_s, ram_p, disk_s, disk_p)| {
                         let cpu_pts = self
                             .cpu_history
@@ -22269,6 +22586,11 @@ impl Workspace {
         let mut fill_tint = accent_col;
         fill_tint.a = 0.22;
 
+        let hud_bg = if theme::is_light_theme() {
+            theme::bg_surface()
+        } else {
+            theme::bg_elevated()
+        };
         let capsule = match payload {
             IslandKind::Transfer {
                 label,
@@ -22279,16 +22601,19 @@ impl Workspace {
                 .id("dynamic-island-xfer")
                 .relative()
                 .overflow_hidden()
-                .h(theme::s(28.0))
+                .h(theme::s(30.0))
                 .max_w(theme::s(340.0))
-                .rounded(theme::s(8.0))
-                .bg(theme::bg_elevated())
+                .px(theme::s(10.0))
+                .rounded(theme::s(10.0))
+                .bg(hud_bg)
                 .border_1()
                 .border_color(theme::border_strong())
                 .shadow(ui::elevation_popover())
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::bg_surface()))
                 .flex()
+                .items_center()
+                .gap(theme::s(7.5))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|ws, _, _, cx| {
@@ -22300,57 +22625,60 @@ impl Workspace {
                         cx.notify();
                     }),
                 )
-                .child(div().w(px(2.5)).flex_shrink_0().bg(accent_col))
                 .child(
                     div()
-                        .px(theme::s(10.0))
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(7.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .max_w(theme::s(140.0))
-                                .truncate()
-                                .text_size(theme::st(11.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::ink_bright())
-                                .child(SharedString::from(label)),
-                        )
-                        .when(spark.len() >= 2, |row| {
-                            row.child(motion::render_sparkline(
-                                spark,
-                                theme::s(36.0),
-                                theme::s(14.0),
-                                accent_col,
-                                fill_tint,
-                            ))
-                        })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(10.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::ink_secondary())
-                                .child(SharedString::from(format!("{pct} · {speed}"))),
-                        ),
+                        .w(theme::s(6.0))
+                        .h(theme::s(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(accent_col),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(theme::s(140.0))
+                        .truncate()
+                        .text_size(theme::st(11.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::ink_bright())
+                        .child(SharedString::from(label)),
+                )
+                .when(spark.len() >= 2, |row| {
+                    row.child(motion::render_sparkline(
+                        spark,
+                        theme::s(36.0),
+                        theme::s(14.0),
+                        accent_col,
+                        fill_tint,
+                    ))
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::ink_secondary())
+                        .child(SharedString::from(format!("{pct} · {speed}"))),
                 ),
             IslandKind::Update { label, can_restart } => div()
                 .id("dynamic-island-update")
                 .relative()
                 .overflow_hidden()
-                .h(theme::s(28.0))
+                .h(theme::s(30.0))
                 .max_w(theme::s(320.0))
-                .rounded(theme::s(8.0))
-                .bg(theme::bg_elevated())
+                .px(theme::s(10.0))
+                .rounded(theme::s(10.0))
+                .bg(hud_bg)
                 .border_1()
                 .border_color(theme::border_strong())
                 .shadow(ui::elevation_popover())
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::bg_surface()))
                 .flex()
+                .items_center()
+                .gap(theme::s(7.5))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ws, _, _, cx| {
@@ -22362,22 +22690,23 @@ impl Workspace {
                         }
                     }),
                 )
-                .child(div().w(px(2.5)).flex_shrink_0().bg(accent_col))
+                .child(icons::icon(
+                    if can_restart {
+                        icons::CHECK
+                    } else {
+                        icons::CLOUD_DOWNLOAD
+                    },
+                    12.5,
+                    accent_col,
+                ))
                 .child(
                     div()
-                        .px(theme::s(10.0))
-                        .flex()
-                        .items_center()
-                        .gap(theme::s(7.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(theme::st(11.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::ink_bright())
-                                .child(SharedString::from(label)),
-                        ),
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme::st(11.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::ink_bright())
+                        .child(SharedString::from(label)),
                 ),
             IslandKind::Waiting {
                 host,
@@ -22393,16 +22722,20 @@ impl Workspace {
                     .id("dynamic-island-wait")
                     .relative()
                     .overflow_hidden()
-                    .h(theme::s(28.0))
-                    .max_w(theme::s(320.0))
-                    .rounded(theme::s(8.0))
-                    .bg(theme::bg_elevated())
+                    .h(theme::s(30.0))
+                    .max_w(theme::s(336.0))
+                    .pl(theme::s(10.0))
+                    .pr(theme::s(6.0))
+                    .rounded(theme::s(10.0))
+                    .bg(hud_bg)
                     .border_1()
                     .border_color(theme::border_strong())
                     .shadow(ui::elevation_popover())
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::bg_surface()))
                     .flex()
+                    .items_center()
+                    .gap(theme::s(7.5))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |ws, _, w, cx| {
@@ -22410,72 +22743,71 @@ impl Workspace {
                             ws.jump_to_notification_session(&h_jump, &s_jump, w, cx);
                         }),
                     )
-                    .child(div().w(px(2.5)).flex_shrink_0().bg(accent_col))
                     .child(
                         div()
-                            .pl(theme::s(9.0))
-                            .pr(theme::s(5.0))
+                            .w(theme::s(6.0))
+                            .h(theme::s(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(accent_col),
+                    )
+                    .child(icons::icon(icons::agent_icon(&agent), 12.5, agent_fg))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(theme::s(150.0))
+                            .truncate()
+                            .text_size(theme::st(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::ink_bright())
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font_family())
+                            .text_size(theme::st(10.0))
+                            .text_color(theme::ink_muted())
+                            .child("waiting"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(theme::s(7.0))
+                            .py(px(1.5))
+                            .rounded(theme::s(5.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .text_size(theme::st(10.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::ink_primary())
+                            .child("Open"),
+                    )
+                    .child(
+                        div()
+                            .id("dynamic-island-dismiss")
+                            .w(theme::s(18.0))
+                            .h(theme::s(18.0))
+                            .rounded(theme::s(4.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(theme::s(7.0))
-                            .child(icons::icon(icons::agent_icon(&agent), 12.0, agent_fg))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .max_w(theme::s(150.0))
-                                    .truncate()
-                                    .text_size(theme::st(11.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::ink_bright())
-                                    .child(SharedString::from(title)),
+                            .justify_center()
+                            .opacity(0.6)
+                            .hover(|s| s.bg(theme::bg_surface()).opacity(1.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |ws, _, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.island_dismissed_sid = Some(s_dis.clone());
+                                    cx.notify();
+                                }),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .font_family(theme::mono_font_family())
-                                    .text_size(theme::st(10.0))
-                                    .text_color(theme::ink_muted())
-                                    .child("waiting"),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px(theme::s(6.0))
-                                    .py(px(1.5))
-                                    .rounded(theme::s(4.0))
-                                    .bg(theme::bg_surface())
-                                    .border_1()
-                                    .border_color(theme::border_subtle())
-                                    .text_size(theme::st(10.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::ink_primary())
-                                    .child("Open"),
-                            )
-                            .child(
-                                div()
-                                    .id("dynamic-island-dismiss")
-                                    .w(theme::s(18.0))
-                                    .h(theme::s(18.0))
-                                    .rounded(theme::s(4.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(0.6)
-                                    .hover(|s| s.bg(theme::bg_surface()).opacity(1.0))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |ws, _, _, cx| {
-                                            cx.stop_propagation();
-                                            ws.island_dismissed_sid = Some(s_dis.clone());
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(icons::icon(icons::CLOSE, 9.5, theme::ink_secondary())),
-                            ),
+                            .child(icons::icon(icons::CLOSE, 9.5, theme::ink_secondary())),
                     )
             }
         };
@@ -23834,6 +24166,7 @@ impl Render for Workspace {
 
         // Floating Inset macOS Tahoe Source-List Sidebar (smooth interruptible spring glide, zero reflow)
         let pending_kill_ids = self.pending_kill_ids_for(&self.active_server);
+        let session_statuses = self.compute_session_statuses(&self.active_server, cx);
         let armed_kill_id = self.armed_kill_id().map(|s| s.to_string());
         let sb_ent = ws_entity.clone();
         let sb_spring_v = self.sidebar_spring.value.clamp(0.0, 1.0);
@@ -23868,7 +24201,7 @@ impl Render for Workspace {
                     session_hover: &self.session_hover,
                     file_hover: &self.file_hover,
                     server_accents: &self.settings.server_accents,
-                    session_activity: &session_activity,
+                    session_statuses: &session_statuses,
                     pending_kill_ids: &pending_kill_ids,
                     armed_kill_id: armed_kill_id.as_deref(),
                     selected_sessions: &self.selected_sessions,
@@ -29723,6 +30056,7 @@ mod tests {
 
     #[test]
     fn palette_kill_query_matches_prefix_idle_waiting_and_all() {
+        use notifications::SessionLiveStatus;
         let mk = |id: &str, name: &str, waiting: bool, exited: bool| SessionInfo {
             id: id.into(),
             name: name.into(),
@@ -29738,11 +30072,17 @@ mod tests {
             mk("3", "rr_view", true, false),
             mk("4", "rr_model", false, true),
         ];
+        let mut statuses = HashMap::new();
+        statuses.insert("1".into(), SessionLiveStatus::Idle { idle_mins: 12 });
+        statuses.insert("2".into(), SessionLiveStatus::Working);
+        statuses.insert("3".into(), SessionLiveStatus::Waiting);
+        statuses.insert("4".into(), SessionLiveStatus::Exited);
 
-        assert!(match_palette_kill_query("rr_", &sessions).is_none());
-        assert!(match_palette_kill_query("kill", &sessions).is_none());
+        assert!(match_palette_kill_query("rr_", &sessions, &statuses).is_none());
+        assert!(match_palette_kill_query("kill", &sessions, &statuses).is_none());
 
-        let (lbl, m) = match_palette_kill_query("kill rr_", &sessions).expect("rr_ match");
+        let (lbl, m) =
+            match_palette_kill_query("kill rr_", &sessions, &statuses).expect("rr_ match");
         assert_eq!(lbl, "\"rr_\"");
         assert_eq!(
             m.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
@@ -29750,26 +30090,37 @@ mod tests {
         );
 
         let (lbl_star, m_star) =
-            match_palette_kill_query("KILL rr_*", &sessions).expect("rr_* match");
+            match_palette_kill_query("KILL rr_*", &sessions, &statuses).expect("rr_* match");
         assert_eq!(lbl_star, "\"rr_*\"");
         assert_eq!(m_star.len(), 3);
 
-        let (lbl_idle, m_idle) = match_palette_kill_query("kill idle", &sessions).expect("idle");
+        // `kill idle` MUST skip actively running session "2" and only select truly idle "1".
+        let (lbl_idle, m_idle) =
+            match_palette_kill_query("kill idle", &sessions, &statuses).expect("idle");
         assert_eq!(lbl_idle, "idle sessions");
         assert_eq!(
             m_idle.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-            vec!["1", "2"]
+            vec!["1"]
+        );
+
+        let (lbl_run, m_run) =
+            match_palette_kill_query("kill run", &sessions, &statuses).expect("run");
+        assert_eq!(lbl_run, "running sessions");
+        assert_eq!(
+            m_run.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["2"]
         );
 
         let (lbl_wait, m_wait) =
-            match_palette_kill_query("kill waiting", &sessions).expect("waiting");
+            match_palette_kill_query("kill waiting", &sessions, &statuses).expect("waiting");
         assert_eq!(lbl_wait, "waiting sessions");
         assert_eq!(
             m_wait.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             vec!["3"]
         );
 
-        let (lbl_all, m_all) = match_palette_kill_query("убить all", &sessions).expect("all");
+        let (lbl_all, m_all) =
+            match_palette_kill_query("убить all", &sessions, &statuses).expect("all");
         assert_eq!(lbl_all, "all sessions");
         assert_eq!(m_all.len(), 4);
     }

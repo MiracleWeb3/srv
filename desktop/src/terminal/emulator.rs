@@ -1357,15 +1357,16 @@ impl NetworkLinkStats {
         self.rto_ms().max(floor).clamp(2800, 6500)
     }
 
-    /// Mosh-style auto-mode: disables local prediction on fast LAN links (`srtt < 45ms`),
-    /// auto-enables on high-latency links (`srtt >= 45ms`), respecting the Settings override.
+    /// Mosh-style auto-mode: disables local prediction on normal/broadband links (`srtt < 120ms`,
+    /// where authoritative server echo arrives in <0.1s with zero TUI redraw conflicts), and
+    /// auto-enables on genuinely high-latency links (`srtt >= 120ms`), respecting Settings override.
     pub fn should_predict(&self, user_enabled: bool) -> bool {
         if !user_enabled {
             return false;
         }
         match self.srtt_ms {
-            Some(srtt) => srtt >= 45.0,
-            None => true,
+            Some(srtt) => srtt >= 120.0,
+            None => false,
         }
     }
 }
@@ -1374,6 +1375,9 @@ impl NetworkLinkStats {
 pub struct PredictedChar {
     pub c: char,
     pub sent_at: Instant,
+    /// Pre-existing screen char under this cell when predicted (e.g. gray TUI placeholder text)
+    /// so unrelated statusbar frames never mistake unchanged placeholders for mismatching echoes.
+    pub orig_char: Option<char>,
 }
 
 /// Mosh-style predictive local echo: renders typed characters at 0ms over high-RTT
@@ -1386,6 +1390,7 @@ pub struct PredictionState {
     pub base_col: usize,
     pub entries: Vec<PredictedChar>,
     pub last_progress_at: Option<Instant>,
+    pub last_typed_at: Option<Instant>,
     pub suppressed_until: Option<Instant>,
     pub virtual_mode: bool,
     confirmed_any: bool,
@@ -1401,6 +1406,7 @@ impl PredictionState {
         self.base_col = 0;
         self.entries.clear();
         self.last_progress_at = None;
+        self.last_typed_at = None;
         self.virtual_mode = false;
         self.confirmed_any = false;
     }
@@ -1439,7 +1445,17 @@ impl PredictionState {
         if self.entries.is_empty() {
             self.last_progress_at = Some(now);
         }
-        self.entries.push(PredictedChar { c: ch, sent_at: now });
+        self.last_typed_at = Some(now);
+        let orig_char = self
+            .row
+            .and_then(|r| snap.rows_data.get(r))
+            .and_then(|row| row.get(next_col))
+            .map(|cell| cell.c);
+        self.entries.push(PredictedChar {
+            c: ch,
+            sent_at: now,
+            orig_char,
+        });
         true
     }
 
@@ -1491,23 +1507,37 @@ impl PredictionState {
         timeout: Duration,
         now: Instant,
     ) -> Option<u32> {
-        let pred_row = self.row?;
+        let mut pred_row = self.row?;
         if snap.display_offset > 0 {
             self.reset();
             return None;
         }
         let eff_cur = snap.effective_cursor();
 
-        // If authoritative cursor on our row moved left of base_col (e.g. remote backspace/Ctrl+U), reset.
+        // Follow TUI prompt box growing upward by 1 row (1 line -> 2 lines) without wiping text.
         if let Some((cur_c, cur_r, _)) = eff_cur {
-            if cur_r == pred_row && cur_c < self.base_col {
+            if cur_r + 1 == pred_row && cur_c >= self.base_col {
+                if let Some(first_c) = self.entries.first().map(|e| e.c) {
+                    if snap
+                        .rows_data
+                        .get(cur_r)
+                        .and_then(|r| r.get(self.base_col))
+                        .map(|c| c.c)
+                        == Some(first_c)
+                    {
+                        self.row = Some(cur_r);
+                        pred_row = cur_r;
+                    }
+                }
+            } else if cur_r == pred_row && cur_c < self.base_col {
                 self.reset();
                 return None;
             }
         }
 
         // Confirm leading predicted characters at `base_col`. Never reset merely because
-        // the TUI transiently hid or moved the cursor for a status-bar redraw frame.
+        // the TUI transiently hid or moved the cursor for a status-bar redraw frame, or because
+        // unchanged pre-existing placeholder text is still visible before the first echo arrives.
         let mut latest_echo_ms: Option<u32> = None;
         if let Some(screen_row) = snap.rows_data.get(pred_row) {
             while let Some(front) = self.entries.first() {
@@ -1526,8 +1556,11 @@ impl PredictionState {
                     self.base_col += 1;
                     self.confirmed_any = true;
                     self.last_progress_at = Some(now);
-                } else if matches!(screen_ch, Some(ch) if ch != ' ' && ch != '\0' && ch != front.c) {
-                    // Authoritative screen shows a different character (e.g. non-echo keybinding).
+                } else if matches!(
+                    screen_ch,
+                    Some(ch) if ch != ' ' && ch != '\0' && ch != front.c && Some(ch) != front.orig_char
+                ) {
+                    // Authoritative screen shows a genuinely NEW different character (e.g. non-echo keybinding).
                     self.reset();
                     return latest_echo_ms;
                 } else {
@@ -1542,12 +1575,22 @@ impl PredictionState {
         }
 
         // Expire only when no progress has arrived within the RTT-scaled timeout window.
+        // While the user is actively typing (<1.8s since last key), extend the grace window up to
+        // 6.5s so mid-sentence typing never vanishes and pops back during brief RTT spikes.
         let since = self
             .last_progress_at
             .or_else(|| self.entries.first().map(|e| e.sent_at))
             .unwrap_or(now);
-        if now.duration_since(since) > timeout {
-            let suppress = !self.confirmed_any;
+        let actively_typing = self
+            .last_typed_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1800));
+        let eff_timeout = if actively_typing {
+            timeout.max(Duration::from_millis(6500))
+        } else {
+            timeout
+        };
+        if now.duration_since(since) > eff_timeout {
+            let suppress = !self.confirmed_any && !actively_typing;
             self.reset();
             if suppress {
                 self.suppressed_until = Some(now + Duration::from_millis(450));
@@ -2331,14 +2374,17 @@ mod tests {
     #[test]
     fn adaptive_network_link_stats_fast_attack_rto_and_auto_predict() {
         let mut link = NetworkLinkStats::default();
-        assert!(link.should_predict(true));
+        // Wait for measured high RTT (>=120ms) before turning on speculative echo.
+        assert!(!link.should_predict(true));
         assert!(!link.should_predict(false));
 
-        // Fast LAN link -> auto-disables local prediction to keep pure authoritative echo.
+        // Normal broadband / LAN link (12–71ms) -> keeps pure authoritative echo with zero vanish glitches.
         link.observe_rtt(12);
         assert_eq!(link.srtt_ms(), Some(12));
         assert!(!link.should_predict(true));
         assert!(link.rto_ms() >= 1200);
+        link.observe_rtt(71);
+        assert!(!link.should_predict(true));
 
         // Sudden 2020ms spike -> fast-attack adapts immediately on the very first packet!
         link.observe_rtt(2020);
@@ -2354,13 +2400,40 @@ mod tests {
         let t0 = Instant::now();
         let mut pred = PredictionState::default();
         let mut spike_link = NetworkLinkStats::default();
-        spike_link.observe_rtt(80);
+        spike_link.observe_rtt(180);
         assert!(pred.predict_char_at(&snap0, 'x', t0));
         emu.feed_bytes(b"x");
         let snap1 = emu.snapshot();
         pred.reconcile_with_stats_at(&snap1, &mut spike_link, t0 + Duration::from_millis(1600));
         assert!(!pred.is_active());
         assert!(spike_link.srtt_ms().unwrap() >= 800);
+    }
+
+    #[test]
+    fn predictive_echo_ignores_unchanged_placeholder_text_and_active_typing_spike() {
+        let mut emu = TerminalEmulator::new(40, 6);
+        // Prompt with pre-existing dim placeholder text right at cursor (`> Type...`, cursor at 'T').
+        emu.feed_bytes(b"> Type a message...\x1b[1;3H");
+        let snap0 = emu.snapshot();
+        assert_eq!(snap0.cursor.col, 2);
+
+        let t0 = Instant::now();
+        let mut pred = PredictionState::default();
+        assert!(pred.predict_char_at(&snap0, 'h', t0));
+        assert!(pred.predict_char_at(&snap0, 'i', t0 + Duration::from_millis(80)));
+
+        // Unrelated statusbar redraw arrives before echo: 'T' placeholder is still at col 2 -> MUST NOT wipe "hi"!
+        emu.feed_bytes(b"\x1b[5;1Hclock 03:10\x1b[1;3H");
+        let snap_tick = emu.snapshot();
+        pred.reconcile_at(&snap_tick, Some(400), t0 + Duration::from_millis(200));
+        assert!(pred.is_active());
+        assert_eq!(pred.entries.len(), 2);
+
+        // User keeps typing at t=2.7s during a 3s RTT spike -> MUST NOT vanish at t=3.0s!
+        assert!(pred.predict_char_at(&snap_tick, '!', t0 + Duration::from_millis(2700)));
+        pred.reconcile_at(&snap_tick, Some(400), t0 + Duration::from_millis(3000));
+        assert!(pred.is_active());
+        assert_eq!(pred.entries.len(), 3);
     }
 
     #[test]

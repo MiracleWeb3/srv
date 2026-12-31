@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::client::SessionInfo;
 use crate::config::Server;
 use crate::icons;
+use crate::notifications::{format_idle_age, SessionLiveStatus};
 use crate::theme;
 use crate::views::drag::{DragExplorerSection, DragFile, DragGhost, DragSession};
 use crate::views::file_tree::{self, FileTreeState, VisibleTreeRow};
@@ -60,6 +61,16 @@ pub enum SidebarAction {
     RenameSession(String, String),
     CloseSession(String),
     CloseSessionImmediate(String),
+    ArmSidebarSweep {
+        id: String,
+        y: f32,
+    },
+    SweepKillSession {
+        id: String,
+        y: f32,
+        middle: bool,
+    },
+    EndSidebarSweep,
     ToggleGroupByPrefix,
     TogglePrefixFolder(String),
     KillPrefixGroup(Vec<String>),
@@ -128,7 +139,7 @@ pub struct SidebarProps<'a> {
     pub session_hover: &'a theme::HoverCrossfade<String>,
     pub file_hover: &'a theme::HoverCrossfade<String>,
     pub server_accents: &'a HashMap<String, String>,
-    pub session_activity: &'a HashMap<String, ([f32; 3], f32)>,
+    pub session_statuses: &'a HashMap<String, SessionLiveStatus>,
     pub pending_kill_ids: &'a HashSet<String>,
     pub armed_kill_id: Option<&'a str>,
     pub selected_sessions: &'a BTreeSet<String>,
@@ -726,6 +737,11 @@ pub fn render_sidebar(
                                         let is_sel = props.selected_sessions.contains(&s.id);
                                         let is_armed =
                                             props.armed_kill_id == Some(s.id.as_str());
+                                        let live_status = props
+                                            .session_statuses
+                                            .get(&s.id)
+                                            .copied()
+                                            .unwrap_or_else(|| fallback_session_status(s));
                                         render_session_row(
                                             props.active_server,
                                             s,
@@ -735,7 +751,7 @@ pub fn render_sidebar(
                                             is_armed,
                                             8.0,
                                             props.session_hover,
-                                            props.session_activity.get(&s.id).copied(),
+                                            live_status,
                                             on_action.clone(),
                                         )
                                         .into_any_element()
@@ -755,16 +771,41 @@ pub fn render_sidebar(
                                                     .iter()
                                                     .any(|id| id == &s.id)
                                         });
-                                        let group_dot = if sessions
-                                            .iter()
-                                            .any(|s| !s.exited && s.waiting)
-                                        {
+                                        let mut working_cnt = 0usize;
+                                        let mut waiting_cnt = 0usize;
+                                        let mut stalled_cnt = 0usize;
+                                        let mut idle_cnt = 0usize;
+                                        for s in &sessions {
+                                            match props
+                                                .session_statuses
+                                                .get(&s.id)
+                                                .copied()
+                                                .unwrap_or_else(|| fallback_session_status(s))
+                                            {
+                                                SessionLiveStatus::Working => working_cnt += 1,
+                                                SessionLiveStatus::Waiting => waiting_cnt += 1,
+                                                SessionLiveStatus::Stalled => stalled_cnt += 1,
+                                                SessionLiveStatus::Idle { .. } => idle_cnt += 1,
+                                                SessionLiveStatus::Exited => {}
+                                            }
+                                        }
+                                        let group_dot = if waiting_cnt > 0 {
                                             theme::waiting()
-                                        } else if sessions.iter().any(|s| !s.exited) {
+                                        } else if stalled_cnt > 0 {
+                                            theme::danger()
+                                        } else if working_cnt > 0 {
                                             theme::ready()
                                         } else {
                                             theme::ink_muted()
                                         };
+                                        let count_label = if working_cnt > 0 {
+                                            format!("{working_cnt}/{count}")
+                                        } else {
+                                            count.to_string()
+                                        };
+                                        let group_tip = format!(
+                                            "{working_cnt} running · {waiting_cnt} waiting · {stalled_cnt} err · {idle_cnt} idle"
+                                        );
                                         let group_ids: Vec<String> =
                                             sessions.iter().map(|s| s.id.clone()).collect();
                                         let ids_tabs = group_ids.clone();
@@ -800,6 +841,7 @@ pub fn render_sidebar(
                                                     })
                                                     .hover(|el| el.bg(theme::bg_elevated()))
                                                     .active(|el| el.opacity(0.8))
+                                                    .tooltip(tooltip::tip(group_tip, None))
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
@@ -867,12 +909,23 @@ pub fn render_sidebar(
                                                             .px(theme::s(4.5))
                                                             .py(px(1.0))
                                                             .rounded(theme::s(4.0))
-                                                            .bg(theme::bg_surface())
+                                                            .bg(if working_cnt > 0 {
+                                                                gpui::Rgba {
+                                                                    a: 0.14,
+                                                                    ..theme::ready()
+                                                                }
+                                                            } else {
+                                                                theme::bg_surface()
+                                                            })
                                                             .font_family(theme::mono_font_family())
                                                             .text_size(theme::st(9.5))
-                                                            .text_color(theme::ink_secondary())
+                                                            .text_color(if working_cnt > 0 {
+                                                                theme::ready()
+                                                            } else {
+                                                                theme::ink_secondary()
+                                                            })
                                                             .child(SharedString::from(
-                                                                count.to_string(),
+                                                                count_label,
                                                             )),
                                                     )
                                                     .child(
@@ -972,6 +1025,13 @@ pub fn render_sidebar(
                                                         props.selected_sessions.contains(&s.id);
                                                     let is_armed = props.armed_kill_id
                                                         == Some(s.id.as_str());
+                                                    let live_status = props
+                                                        .session_statuses
+                                                        .get(&s.id)
+                                                        .copied()
+                                                        .unwrap_or_else(|| {
+                                                            fallback_session_status(s)
+                                                        });
                                                     render_session_row(
                                                         props.active_server,
                                                         s,
@@ -981,7 +1041,7 @@ pub fn render_sidebar(
                                                         is_armed,
                                                         18.0,
                                                         props.session_hover,
-                                                        props.session_activity.get(&s.id).copied(),
+                                                        live_status,
                                                         on_action.clone(),
                                                     )
                                                 }))
@@ -1233,6 +1293,11 @@ pub fn render_sidebar(
                                                 let is_sel = props.selected_sessions.contains(&s.id);
                                                 let is_armed =
                                                     props.armed_kill_id == Some(s.id.as_str());
+                                                let live_status = props
+                                                    .session_statuses
+                                                    .get(&s.id)
+                                                    .copied()
+                                                    .unwrap_or_else(|| fallback_session_status(s));
                                                 render_session_row(
                                                     props.active_server,
                                                     s,
@@ -1242,7 +1307,7 @@ pub fn render_sidebar(
                                                     is_armed,
                                                     16.0,
                                                     props.session_hover,
-                                                    props.session_activity.get(&s.id).copied(),
+                                                    live_status,
                                                     on_action.clone(),
                                                 )
                                             }))
@@ -2275,6 +2340,16 @@ fn rotated_chevron(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fallback_session_status(s: &SessionInfo) -> SessionLiveStatus {
+    if s.exited {
+        SessionLiveStatus::Exited
+    } else if s.waiting {
+        SessionLiveStatus::Waiting
+    } else {
+        SessionLiveStatus::Idle { idle_mins: 0 }
+    }
+}
+
 fn render_session_row(
     server_host: &str,
     s: &SessionInfo,
@@ -2284,20 +2359,22 @@ fn render_session_row(
     is_armed: bool,
     pad_left: f32,
     session_hover: &theme::HoverCrossfade<String>,
-    activity: Option<([f32; 3], f32)>,
+    live_status: SessionLiveStatus,
     on_action: impl Fn(SidebarAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> impl IntoElement {
-    let dot = if s.exited {
-        theme::ink_muted()
-    } else if s.waiting {
-        theme::waiting()
-    } else {
-        theme::ready()
+    let dot = match live_status {
+        SessionLiveStatus::Working => theme::ready(),
+        SessionLiveStatus::Waiting => theme::waiting(),
+        SessionLiveStatus::Stalled => theme::danger(),
+        SessionLiveStatus::Idle { .. } | SessionLiveStatus::Exited => theme::ink_muted(),
     };
     let id_open = s.id.clone();
     let id_hov = s.id.clone();
     let id_ren = s.id.clone();
     let id_drop = s.id.clone();
+    let id_sweep_mid = s.id.clone();
+    let id_sweep_move = s.id.clone();
+    let id_arm_sweep = s.id.clone();
     let cur_name = s.name.clone();
     let id_close = s.id.clone();
     let sess_ctx = s.clone();
@@ -2344,6 +2421,9 @@ fn render_session_row(
     let act_ren = on_action.clone();
     let act_drag = on_action.clone();
     let act_drop = on_action.clone();
+    let act_mid = on_action.clone();
+    let act_move = on_action.clone();
+    let act_arm_sw = on_action.clone();
     let act_cls = on_action;
     let sid_ren_btn = SharedString::from(format!("srow-ren-{}", s.id));
     let sid_cls_btn = SharedString::from(format!("srow-cls-{}", s.id));
@@ -2448,6 +2528,43 @@ fn render_session_row(
                 act_open(SidebarAction::OpenSession(id_open.clone()), w, cx);
             }
         })
+        .on_mouse_down(MouseButton::Middle, move |ev, w, cx| {
+            cx.stop_propagation();
+            act_mid(
+                SidebarAction::SweepKillSession {
+                    id: id_sweep_mid.clone(),
+                    y: f32::from(ev.position.y),
+                    middle: true,
+                },
+                w,
+                cx,
+            );
+        })
+        .on_mouse_move(move |ev: &gpui::MouseMoveEvent, w, cx| {
+            if ev.pressed_button == Some(MouseButton::Middle) {
+                act_move(
+                    SidebarAction::SweepKillSession {
+                        id: id_sweep_move.clone(),
+                        y: f32::from(ev.position.y),
+                        middle: true,
+                    },
+                    w,
+                    cx,
+                );
+            } else if ev.pressed_button == Some(MouseButton::Left) {
+                act_move(
+                    SidebarAction::SweepKillSession {
+                        id: id_sweep_move.clone(),
+                        y: f32::from(ev.position.y),
+                        middle: false,
+                    },
+                    w,
+                    cx,
+                );
+            } else {
+                act_move(SidebarAction::EndSidebarSweep, w, cx);
+            }
+        })
         .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
             cx.stop_propagation();
             act_rclick(SidebarAction::ContextSession(sess_ctx.clone(), ev.position), w, cx);
@@ -2530,22 +2647,29 @@ fn render_session_row(
                         .child(SharedString::from(sub)),
                 ),
         )
-        .when_some(
-            (!s.exited && !s.waiting && !show_actions && !theme::reduced_motion())
-                .then(|| activity.filter(|&(_, energy)| energy > 0.04))
-                .flatten(),
-            |row_el, (bars, energy)| {
-                row_el.child(crate::motion::render_activity_bars(
-                    bars,
-                    energy,
-                    theme::s(13.0),
-                    theme::s(11.0),
-                    theme::agent_semantic_colors(&s.agent).1,
-                ))
-            },
-        )
-        .when(!s.exited && s.waiting && !show_actions, |row_el| {
-            row_el.child(ui::maybe_animate(
+        .when(!show_actions, |row_el| match live_status {
+            SessionLiveStatus::Working => row_el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(theme::s(5.0))
+                    .py(px(1.0))
+                    .rounded(theme::s(4.0))
+                    .bg(gpui::Rgba {
+                        a: 0.14,
+                        ..theme::ready()
+                    })
+                    .border_1()
+                    .border_color(gpui::Rgba {
+                        a: 0.55,
+                        ..theme::ready()
+                    })
+                    .font_family(theme::mono_font_family())
+                    .text_size(theme::st(9.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::ready())
+                    .child("RUN"),
+            ),
+            SessionLiveStatus::Waiting => row_el.child(ui::maybe_animate(
                 div()
                     .flex_shrink_0()
                     .px(theme::s(5.0))
@@ -2555,7 +2679,7 @@ fn render_session_row(
                     .border_1()
                     .border_color(theme::waiting())
                     .font_family(theme::mono_font_family())
-                    .text_size(theme::st(10.0))
+                    .text_size(theme::st(9.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::waiting())
                     .child("WAIT"),
@@ -2563,14 +2687,45 @@ fn render_session_row(
                 Animation::new(Duration::from_millis(1600))
                     .with_easing(crate::motion::finite_pulse(2.0, 0.72, 1.0, 1.0)),
                 |el, d| el.opacity(d),
-            ))
+            )),
+            SessionLiveStatus::Stalled => row_el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(theme::s(5.0))
+                    .py(px(1.0))
+                    .rounded(theme::s(4.0))
+                    .bg(theme::danger_tint())
+                    .border_1()
+                    .border_color(theme::danger())
+                    .font_family(theme::mono_font_family())
+                    .text_size(theme::st(9.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::danger())
+                    .child("ERR"),
+            ),
+            SessionLiveStatus::Idle { idle_mins } => row_el.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(theme::mono_font_family())
+                    .text_size(theme::st(9.5))
+                    .text_color(theme::ink_muted())
+                    .child(SharedString::from(format_idle_age(idle_mins))),
+            ),
+            SessionLiveStatus::Exited => row_el.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(theme::mono_font_family())
+                    .text_size(theme::st(9.5))
+                    .text_color(theme::ink_muted())
+                    .child("exit"),
+            ),
         })
         .when(show_actions, |row_el| {
             let seq = hover_entering.unwrap_or(0);
             let cls_tip = if is_armed {
                 "Click again to terminate active session (5s Undo)"
             } else {
-                "Terminate Session (5s Undo · Alt+Click skips confirm)"
+                "Terminate Session (5s Undo · Hold & drag down or Middle-Drag to sweep)"
             };
             row_el.child(ui::maybe_animate(
                 div()
@@ -2637,6 +2792,17 @@ fn render_session_row(
                             .active(|el| el.opacity(0.75))
                             .tooltip(tooltip::tip(cls_tip, None))
                             .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                                cx.stop_propagation();
+                                act_arm_sw(
+                                    SidebarAction::ArmSidebarSweep {
+                                        id: id_arm_sweep.clone(),
+                                        y: f32::from(ev.position.y),
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            })
                             .on_click(move |ev, w, cx| {
                                 cx.stop_propagation();
                                 if ev.modifiers().alt {

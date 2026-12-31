@@ -231,7 +231,7 @@ fn render_compact_feed_chip(
     let chip = div()
         .id(SharedString::from(format!("{id_prefix}-feed-{id}")))
         .max_w(theme::s(336.0))
-        .rounded(theme::s(8.0))
+        .rounded(theme::s(10.0))
         .overflow_hidden()
         .bg(card_bg)
         .border_1()
@@ -240,7 +240,7 @@ fn render_compact_feed_chip(
         } else {
             border_color
         })
-        .shadow(crate::views::ui::elevation_card())
+        .shadow(crate::views::ui::elevation_popover())
         .cursor_pointer()
         .occlude()
         .flex()
@@ -257,16 +257,23 @@ fn render_compact_feed_chip(
             cx.stop_propagation();
             on_click(window, cx);
         })
-        .child(div().w(px(2.5)).flex_shrink_0().bg(tone_color))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .px(theme::s(9.0))
-                .py(theme::s(6.0))
+                .px(theme::s(10.0))
+                .py(theme::s(7.0))
                 .flex()
                 .items_center()
-                .gap(theme::s(7.0))
+                .gap(theme::s(7.5))
+                .child(
+                    div()
+                        .w(theme::s(6.0))
+                        .h(theme::s(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(tone_color),
+                )
                 .child(icons::icon(svg, 12.5, fg))
                 .child(
                     div()
@@ -475,16 +482,15 @@ pub fn render_toast_card_styled(
             on_click(window, cx);
         })
         .flex()
-        .child(div().w(px(2.5)).flex_shrink_0().bg(tone_color))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .px(theme::s(11.0))
-                .py(theme::s(9.5))
+                .px(theme::s(12.0))
+                .py(theme::s(10.0))
                 .flex()
                 .items_start()
-                .gap(theme::s(9.5))
+                .gap(theme::s(10.0))
                 .child(render_notification_avatar(
                     t.agent.as_deref(),
                     t.tone,
@@ -718,16 +724,15 @@ fn render_overlay_card_row(
             on_click(window, cx);
         })
         .flex()
-        .child(div().w(px(2.5)).flex_shrink_0().bg(tone_color))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .px(theme::s(11.0))
-                .py(theme::s(9.0))
+                .px(theme::s(12.0))
+                .py(theme::s(9.5))
                 .flex()
                 .items_center()
-                .gap(theme::s(9.5))
+                .gap(theme::s(10.0))
                 .child(render_notification_avatar(
                     t.agent.as_deref(),
                     t.tone,

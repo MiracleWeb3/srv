@@ -1617,6 +1617,10 @@ impl NodeClient {
 
         rt.spawn(async move {
             let mut backoff_ms = 500u64;
+            let mut pending_input: std::collections::VecDeque<(Instant, Vec<u8>)> =
+                std::collections::VecDeque::new();
+            const PENDING_INPUT_MAX: usize = 64;
+            const PENDING_INPUT_TTL: Duration = Duration::from_secs(6);
             loop {
                 let mut req = match ws_url.clone().into_client_request() {
                     Ok(r) => r,
@@ -1629,7 +1633,8 @@ impl NodeClient {
                     req.headers_mut().insert("Authorization", hv);
                 }
 
-                // Bound handshake to 8s and allow instant abort on Retry/Close.
+                // Bound handshake to 8s and allow instant abort on Retry/Close while preserving
+                // user keystrokes typed during brief reconnects.
                 let connect_fut = tokio::time::timeout(
                     Duration::from_secs(8),
                     tokio_tungstenite::connect_async_with_config(req, None, true),
@@ -1639,8 +1644,15 @@ impl NodeClient {
                     tokio::select! {
                         res = &mut connect_fut => break Some(res),
                         outbound = out_rx.recv() => {
-                            if matches!(outbound, Some(TerminalOutbound::Close) | None) {
-                                break None;
+                            match outbound {
+                                Some(TerminalOutbound::Close) | None => break None,
+                                Some(TerminalOutbound::RawBytes(bytes)) => {
+                                    if pending_input.len() >= PENDING_INPUT_MAX {
+                                        pending_input.pop_front();
+                                    }
+                                    pending_input.push_back((Instant::now(), bytes));
+                                }
+                                Some(TerminalOutbound::TextJson(_)) => {}
                             }
                         }
                     }
@@ -1654,6 +1666,25 @@ impl NodeClient {
                         backoff_ms = 500;
                         let _ = ev_tx.send(TerminalStreamEvent::Connected);
                         let (mut write, mut read) = ws_stream.split();
+
+                        // Replay fresh keystrokes buffered during brief reconnects (<=6s old).
+                        let mut replay_err = false;
+                        let now_flush = Instant::now();
+                        while let Some((ts, bytes)) = pending_input.pop_front() {
+                            if now_flush.saturating_duration_since(ts) > PENDING_INPUT_TTL {
+                                continue;
+                            }
+                            if write.send(Message::Binary(bytes.into())).await.is_err() {
+                                replay_err = true;
+                                break;
+                            }
+                        }
+                        if replay_err {
+                            let _ = ev_tx.send(TerminalStreamEvent::Disconnected(
+                                "reconnecting".into(),
+                            ));
+                            continue;
+                        }
 
                         let mut ping_interval = tokio::time::interval_at(
                             tokio::time::Instant::now() + Duration::from_millis(5000),
@@ -1810,15 +1841,23 @@ impl NodeClient {
                     }
                 }
 
-                // Backoff before automatic reconnect; abort immediately if tab closed.
+                // Backoff before automatic reconnect; abort immediately if tab closed while
+                // preserving keystrokes typed during brief reconnects.
                 let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
                 tokio::pin!(sleep);
                 loop {
                     tokio::select! {
                         _ = &mut sleep => break,
                         outbound = out_rx.recv() => {
-                            if matches!(outbound, Some(TerminalOutbound::Close) | None) {
-                                return;
+                            match outbound {
+                                Some(TerminalOutbound::Close) | None => return,
+                                Some(TerminalOutbound::RawBytes(bytes)) => {
+                                    if pending_input.len() >= PENDING_INPUT_MAX {
+                                        pending_input.pop_front();
+                                    }
+                                    pending_input.push_back((Instant::now(), bytes));
+                                }
+                                Some(TerminalOutbound::TextJson(_)) => {}
                             }
                         }
                     }

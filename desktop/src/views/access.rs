@@ -337,18 +337,43 @@ pub fn render_access_view(
                         .items_center()
                         .gap(theme::s(6.0))
                         .when_some(toast.map(String::from), |el, msg| {
+                            let is_err = msg.to_lowercase().contains("fail")
+                                || msg.to_lowercase().contains("error");
                             el.child(
                                 div()
-                                    .px(theme::s(8.0))
-                                    .py(theme::s(2.5))
-                                    .rounded(theme::s(6.0))
-                                    .bg(theme::ready_tint())
+                                    .px(theme::s(9.0))
+                                    .py(theme::s(3.0))
+                                    .rounded(theme::s(8.0))
+                                    .bg(if theme::is_light_theme() {
+                                        theme::bg_surface()
+                                    } else {
+                                        theme::bg_elevated()
+                                    })
                                     .border_1()
-                                    .border_color(theme::ready())
-                                    .whitespace_nowrap()
-                                    .text_size(theme::st(11.0))
-                                    .text_color(theme::ready())
-                                    .child(SharedString::from(msg)),
+                                    .border_color(theme::border_strong())
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(6.0))
+                                    .child(
+                                        div()
+                                            .w(theme::s(6.0))
+                                            .h(theme::s(6.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(if is_err {
+                                                theme::danger()
+                                            } else {
+                                                theme::ready()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(theme::st(11.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::ink_bright())
+                                            .child(SharedString::from(msg)),
+                                    ),
                             )
                         })
                         .child(

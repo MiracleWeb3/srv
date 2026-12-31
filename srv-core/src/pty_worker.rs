@@ -122,7 +122,7 @@ pub struct PtySession {
     pub child_pid: i32,
     master_fd: OwnedFd,
     inner: Mutex<PtyInner>,
-    changed: Notify,
+    changed_tx: tokio::sync::watch::Sender<u64>,
     async_tx: tokio::sync::mpsc::Sender<String>,
 }
 
@@ -131,8 +131,18 @@ impl PtySession {
         self.inner.lock().unwrap().vt.total_memory_bytes()
     }
 
+    #[inline]
+    fn notify_changed(&self) {
+        self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn subscribe_changed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed_tx.subscribe()
+    }
+
     pub async fn changed_notified(&self) {
-        self.changed.notified().await;
+        let mut rx = self.changed_tx.subscribe();
+        let _ = rx.changed().await;
     }
 
     /// Non-blocking fire-and-forget prompt enqueue (`<20µs`, never blocks on settle sleep!).
@@ -167,7 +177,7 @@ impl PtySession {
         let mut g = self.inner.lock().unwrap();
         g.info.launch.name = trimmed.to_string();
         drop(g);
-        self.changed.notify_waiters();
+        self.notify_changed();
         Ok(())
     }
 
@@ -274,7 +284,7 @@ impl PtySession {
         g.info.launch.cols = cols;
         g.info.launch.rows = rows;
         drop(g);
-        self.changed.notify_waiters();
+        self.notify_changed();
         Ok(())
     }
 
@@ -611,6 +621,7 @@ impl PtyHub {
         };
 
         let (async_tx, mut async_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let (changed_tx, _changed_rx_keepalive) = tokio::sync::watch::channel(0u64);
         let sess = Arc::new(PtySession {
             id: id.clone(),
             owner,
@@ -622,7 +633,7 @@ impl PtyHub {
                 exited: false,
                 seen_idempotency: HashSet::new(),
             }),
-            changed: Notify::new(),
+            changed_tx,
             async_tx,
         });
 
@@ -690,7 +701,7 @@ impl PtyHub {
                         for reply in pty_replies {
                             let _ = sess_reader.write_bytes(reply.as_bytes());
                         }
-                        sess_reader.changed.notify_waiters();
+                        sess_reader.notify_changed();
                     }
                     Ok(Err(_)) => break,
                     Err(_would_block) => continue,
@@ -711,7 +722,7 @@ impl PtyHub {
                 g.info.exited = true;
                 g.info.updated = now_millis();
             }
-            sess_reader.changed.notify_waiters();
+            sess_reader.notify_changed();
             hub_reader.events_notify.notify_waiters();
         });
 
@@ -1229,6 +1240,10 @@ pub async fn handle_worker_request_with_peer(
                     no_clipboard,
                     ..Default::default()
                 };
+                // Subscribe BEFORE taking the initial snapshot so PTY writes arriving during
+                // first_json or write_ws_text().await can NEVER be lost (watch::Receiver retains
+                // dirty state across awaits, unlike Notify::notify_waiters).
+                let mut changed_rx = sess.subscribe_changed();
                 // Initial 100% srv-desktop/xterm.js wire-compatible snapshot frame
                 let first_json = {
                     let g = sess.inner.lock().unwrap();
@@ -1258,13 +1273,20 @@ pub async fn handle_worker_request_with_peer(
                                 break;
                             }
                         }
-                        _ = sess.changed.notified() => {
+                        changed_res = changed_rx.changed() => {
+                            if changed_res.is_err() {
+                                break;
+                            }
                             // 60 FPS frame coalescing: first frame after idle fires immediately (0ms),
                             // while bursty PTY writes batch cleanly into one synchronized frame.
                             let elapsed = last_send.elapsed();
                             if elapsed < frame_interval {
                                 tokio::time::sleep(frame_interval - elapsed).await;
                             }
+                            // Mark latest version observed right before building the frame so any
+                            // PTY write arriving while write_ws_text().await runs triggers an
+                            // immediate follow-up wakeup with zero lost frames!
+                            let _ = changed_rx.borrow_and_update();
                             let next_frame = {
                                 let g = sess.inner.lock().unwrap();
                                 let exited = g.exited;
