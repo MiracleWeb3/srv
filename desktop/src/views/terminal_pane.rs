@@ -244,6 +244,7 @@ pub struct TerminalPane {
     on_file_hint: Option<Rc<dyn Fn(String, Option<usize>, &mut App)>>,
     on_alert: Option<Rc<dyn Fn(String, Option<String>, &mut App)>>,
     on_user_input: Option<Rc<dyn Fn(String, bool, &mut App)>>,
+    on_interrupt: Option<Rc<dyn Fn(&mut App)>>,
     on_close_tab: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_bg_activity: Option<Rc<dyn Fn(&mut App)>>,
     saw_initial_frame: bool,
@@ -364,6 +365,7 @@ impl TerminalPane {
             on_file_hint: None,
             on_alert: None,
             on_user_input: None,
+            on_interrupt: None,
             on_close_tab: None,
             on_bg_activity: None,
             saw_initial_frame: false,
@@ -544,6 +546,10 @@ impl TerminalPane {
         self.on_user_input = Some(Rc::new(cb));
     }
 
+    pub fn set_on_interrupt(&mut self, cb: impl Fn(&mut App) + 'static) {
+        self.on_interrupt = Some(Rc::new(cb));
+    }
+
     pub fn set_on_close_tab(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
         self.on_close_tab = Some(Box::new(cb));
     }
@@ -638,6 +644,9 @@ impl TerminalPane {
 
     pub fn send_ctrl_c(&mut self, cx: &mut Context<Self>) {
         self.prediction.reset();
+        if let Some(ref cb) = self.on_interrupt {
+            cb(cx);
+        }
         self.send_raw_bytes(vec![0x03]);
         self.set_toast("Sent Ctrl+C".into(), false, cx);
     }
@@ -1408,11 +1417,17 @@ impl TerminalPane {
                     self.prediction.reset();
                 }
             }
+            let is_ctrl_c = bytes.as_slice() == [0x03];
             let submitted = !mods.shift
                 && !mods.alt
                 && !mods.control
                 && !mods.platform
                 && matches!(key.as_str(), "enter" | "return");
+            if is_ctrl_c {
+                if let Some(ref cb) = self.on_interrupt {
+                    cb(cx);
+                }
+            }
             self.notify_user_input(submitted, cx);
             self.send_raw_bytes(bytes);
         }

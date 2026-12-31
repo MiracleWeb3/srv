@@ -1,8 +1,9 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::client::SessionInfo;
@@ -17,7 +18,287 @@ const USER_TYPING_ECHO_WINDOW: Duration = Duration::from_secs(4);
 const SESSION_ALERT_COOLDOWN: Duration = Duration::from_secs(6);
 const TERMINAL_ALERT_COOLDOWN: Duration = Duration::from_secs(4);
 const DONE_EXIT_DEDUP: Duration = Duration::from_secs(15);
-const GLOBAL_SOUND_COOLDOWN_MS: u64 = 700;
+const GLOBAL_SOUND_COOLDOWN_MS: u64 = 650;
+const STILL_WAITING_NUDGE_AFTER: Duration = Duration::from_secs(90);
+const ERROR_STREAK_WINDOW: Duration = Duration::from_secs(600);
+const IDLE_RETURN_THRESHOLD: Duration = Duration::from_secs(45 * 60);
+const RAGE_INPUT_WINDOW: Duration = Duration::from_secs(20);
+const RAGE_INPUT_THRESHOLD: usize = 4;
+const RAGE_INPUT_COOLDOWN: Duration = Duration::from_secs(75);
+const QUICK_TASK_SECS: u64 = 20;
+const MARATHON_TASK_SECS: u64 = 120;
+const PCM_CACHE_MAX_ENTRIES: usize = 32;
+
+/// Controls how talkative the Aperture Science / Facility Voice Announcer is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnnouncerVerbosity {
+    /// Core actionable alerts only (Done, Question/Approval, Quota, Error, Exited).
+    Focused = 0,
+    /// Core alerts + major milestones & anomalies (Boot, Fleet, Offline, Rage Ctrl+C, Updates).
+    Standard = 1,
+    /// Full Aperture Science awareness (+ Idle return, New session, Waiting nudge, Reconnect).
+    Full = 2,
+}
+
+impl AnnouncerVerbosity {
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "focused" | "quiet" | "minimal" => Self::Focused,
+            "standard" | "balanced" | "normal" => Self::Standard,
+            _ => Self::Full,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Focused => "focused",
+            Self::Standard => "standard",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn allows(self, cue: AnnouncerCue) -> bool {
+        self >= cue.min_verbosity()
+    }
+}
+
+/// 20 distinct real-world SRV lifecycle situations routed to specialized Aperture GLaDOS
+/// voice categories (with smooth CESP v1.0 fallback for any third-party or custom pack).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnnouncerCue {
+    Boot,
+    BootLateNight,
+    ReturnFromIdle,
+    SessionSpawn,
+    FleetLaunch,
+    DoneQuick,
+    DoneStandard,
+    DoneMarathon,
+    DoneStreak,
+    NeedInput,
+    NeedApproval,
+    StillWaiting,
+    RateLimitQuota,
+    ErrorSingle,
+    ErrorStreak,
+    SessionExited,
+    NodeOffline,
+    NodeOnline,
+    RageInput,
+    UpdateReady,
+}
+
+impl AnnouncerCue {
+    pub fn category_priority(self) -> &'static [&'static str] {
+        match self {
+            Self::Boot => &["srv.boot", "session.start"],
+            Self::BootLateNight => &["srv.boot.night", "srv.boot", "session.start"],
+            Self::ReturnFromIdle => &["srv.idle.return", "srv.boot", "session.start"],
+            Self::SessionSpawn => &["srv.session.spawn", "task.acknowledge", "session.start"],
+            Self::FleetLaunch => &["srv.fleet.launch", "srv.session.spawn", "session.start"],
+            Self::DoneQuick => &["srv.done.quick", "task.complete", "task.acknowledge"],
+            Self::DoneStandard => &["task.complete", "srv.done.quick", "task.acknowledge"],
+            Self::DoneMarathon => &["srv.done.marathon", "task.complete"],
+            Self::DoneStreak => &["srv.done.streak", "srv.done.marathon", "task.complete"],
+            Self::NeedInput => &["input.required", "srv.approval", "session.start"],
+            Self::NeedApproval => &["srv.approval", "input.required"],
+            Self::StillWaiting => &["srv.waiting.nudge", "input.required"],
+            Self::RateLimitQuota => &["resource.limit", "task.error"],
+            Self::ErrorSingle => &["task.error", "resource.limit"],
+            Self::ErrorStreak => &["srv.error.streak", "task.error", "user.spam"],
+            Self::SessionExited => &["srv.session.exited", "task.error"],
+            Self::NodeOffline => &["srv.node.offline", "task.error"],
+            Self::NodeOnline => &["srv.node.online", "task.acknowledge", "session.start"],
+            Self::RageInput => &["user.spam", "srv.error.streak", "task.error"],
+            Self::UpdateReady => &["srv.update.ready", "task.complete", "session.start"],
+        }
+    }
+
+    pub fn fallback_kind(self) -> NotificationKind {
+        match self {
+            Self::NeedInput | Self::NeedApproval | Self::StillWaiting => NotificationKind::Question,
+            Self::RateLimitQuota
+            | Self::ErrorSingle
+            | Self::ErrorStreak
+            | Self::NodeOffline
+            | Self::RageInput => NotificationKind::Stalled,
+            Self::SessionExited => NotificationKind::Exited,
+            Self::Boot
+            | Self::BootLateNight
+            | Self::ReturnFromIdle
+            | Self::SessionSpawn
+            | Self::FleetLaunch
+            | Self::DoneQuick
+            | Self::DoneStandard
+            | Self::DoneMarathon
+            | Self::DoneStreak
+            | Self::NodeOnline
+            | Self::UpdateReady => NotificationKind::Completed,
+        }
+    }
+
+    pub fn from_kind(kind: NotificationKind) -> Self {
+        match kind {
+            NotificationKind::Question => Self::NeedInput,
+            NotificationKind::Completed => Self::DoneStandard,
+            NotificationKind::Stalled => Self::ErrorSingle,
+            NotificationKind::Exited => Self::SessionExited,
+            NotificationKind::Bell => Self::SessionSpawn,
+        }
+    }
+
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::ErrorStreak => 10,
+            Self::RateLimitQuota | Self::NeedApproval => 9,
+            Self::NeedInput | Self::RageInput => 8,
+            Self::ErrorSingle | Self::SessionExited | Self::NodeOffline => 7,
+            Self::DoneMarathon | Self::DoneStreak => 6,
+            Self::StillWaiting | Self::UpdateReady => 5,
+            Self::DoneStandard | Self::DoneQuick => 4,
+            Self::FleetLaunch | Self::NodeOnline => 3,
+            Self::Boot | Self::BootLateNight | Self::ReturnFromIdle => 2,
+            Self::SessionSpawn => 1,
+        }
+    }
+
+    pub fn min_verbosity(self) -> AnnouncerVerbosity {
+        match self {
+            Self::DoneQuick
+            | Self::DoneStandard
+            | Self::DoneMarathon
+            | Self::DoneStreak
+            | Self::NeedInput
+            | Self::NeedApproval
+            | Self::RateLimitQuota
+            | Self::ErrorSingle
+            | Self::ErrorStreak
+            | Self::SessionExited => AnnouncerVerbosity::Focused,
+            Self::Boot
+            | Self::BootLateNight
+            | Self::FleetLaunch
+            | Self::NodeOffline
+            | Self::RageInput
+            | Self::UpdateReady => AnnouncerVerbosity::Standard,
+            Self::ReturnFromIdle
+            | Self::SessionSpawn
+            | Self::StillWaiting
+            | Self::NodeOnline => AnnouncerVerbosity::Full,
+        }
+    }
+
+    /// Minimum per-cue anti-spam cooldown in milliseconds (ignored when auditing in Settings).
+    pub fn cooldown_ms(self) -> u64 {
+        match self {
+            Self::Boot | Self::BootLateNight => 300_000,
+            Self::ReturnFromIdle => 180_000,
+            Self::SessionSpawn => 90_000,
+            Self::FleetLaunch => 20_000,
+            Self::NodeOffline | Self::NodeOnline => 25_000,
+            Self::StillWaiting => 60_000,
+            Self::RageInput => 60_000,
+            Self::UpdateReady => 60_000,
+            _ => 900,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Boot => "Boot",
+            Self::BootLateNight => "Late Night",
+            Self::ReturnFromIdle => "AFK Return",
+            Self::SessionSpawn => "Spawn",
+            Self::FleetLaunch => "Fleet",
+            Self::DoneQuick => "Quick Done",
+            Self::DoneStandard => "Done",
+            Self::DoneMarathon => "Marathon",
+            Self::DoneStreak => "Streak",
+            Self::NeedInput => "Question",
+            Self::NeedApproval => "Approval",
+            Self::StillWaiting => "Waiting Nudge",
+            Self::RateLimitQuota => "Quota / 429",
+            Self::ErrorSingle => "Error",
+            Self::ErrorStreak => "Error Streak",
+            Self::SessionExited => "Exited",
+            Self::NodeOffline => "Node Offline",
+            Self::NodeOnline => "Node Online",
+            Self::RageInput => "Rage Ctrl+C",
+            Self::UpdateReady => "Update Ready",
+        }
+    }
+}
+
+/// Returns `true` when the local clock is between 00:00 and 05:00 (for late-night GLaDOS boot lines).
+pub fn is_late_night_now() -> bool {
+    let hour = local_hour_24();
+    hour < 5
+}
+
+fn local_hour_24() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        let now_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as libc::time_t)
+            .unwrap_or(0);
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ptr = unsafe { libc::localtime_r(&now_sec, &mut tm) };
+        if !ptr.is_null() && (0..24).contains(&tm.tm_hour) {
+            return tm.tm_hour as u32;
+        }
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ((secs / 3600) % 24) as u32
+}
+
+pub fn boot_cue_for_now() -> AnnouncerCue {
+    if is_late_night_now() {
+        AnnouncerCue::BootLateNight
+    } else {
+        AnnouncerCue::Boot
+    }
+}
+
+pub fn is_rate_limit_text(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("rate limit")
+        || low.contains("quota exceeded")
+        || low.contains("insufficient_quota")
+        || low.contains("exceeded your current quota")
+        || low.contains("too many requests")
+        || low.contains("429 ")
+        || low.contains("http 429")
+        || low.contains("overloaded_error")
+        || low.contains("capacity limit")
+}
+
+pub fn is_approval_prompt_text(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("approv")
+        || low.contains("permission")
+        || low.contains("allow this action")
+        || low.contains("yes, allow")
+        || low.contains("allow once")
+        || low.contains("allow always")
+        || low.contains("confirm")
+        || low.contains("proceed?")
+        || low.contains("passphrase")
+        || low.contains("password for ")
+        || low.contains("sudo")
+        || low.contains("подтверд")
+        || low.contains("разреш")
+}
+
+fn classify_completed_cue(elapsed_secs: Option<u64>) -> AnnouncerCue {
+    match elapsed_secs {
+        Some(s) if s >= MARATHON_TASK_SECS => AnnouncerCue::DoneMarathon,
+        Some(s) if s < QUICK_TASK_SECS => AnnouncerCue::DoneQuick,
+        _ => AnnouncerCue::DoneStandard,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationKind {
@@ -49,6 +330,7 @@ pub struct SessionNotification {
     pub title: String,
     pub agent: String,
     pub kind: NotificationKind,
+    pub cue: AnnouncerCue,
     pub detail: Option<String>,
     /// Elapsed active work time in seconds when known (used for Apple × Game magnitude tiers).
     pub elapsed_secs: Option<u64>,
@@ -77,18 +359,26 @@ struct TrackedSession {
     last_bell_at: Option<Instant>,
     last_done_or_exit_at: Option<Instant>,
     last_typing_at: Option<Instant>,
+    waiting_since: Option<Instant>,
+    waiting_nudged: bool,
+    consecutive_errors: u32,
+    last_error_at: Option<Instant>,
 }
 
 /// Tracks per-server, per-session lifecycle transitions across all connected nodes:
-/// - Question / approval / interactive prompt detection (server flag + client preview heuristics)
+/// - Question vs Approval prompt detection + unanswered `StillWaiting` nudge after 90s
 /// - Active work / mid-step checkpoint suppression (never fires false Done while agent spins/steps)
-/// - Task completion (sustained activity followed by quiet settle with no active spinner)
-/// - Stalled / error / crash & process exit (deduplicated against Completed)
+/// - Task completion magnitude (`DoneQuick` / `DoneStandard` / `DoneMarathon`)
+/// - Rate-limit/quota (`RateLimitQuota`), single error (`ErrorSingle`), consecutive `ErrorStreak`, & `SessionExited`
+/// - Global AFK idle return (`ReturnFromIdle`) & rapid Ctrl+C burst (`RageInput`)
 /// - Live terminal BEL & OSC 9/777/99 alerts (silent visual checkpoints vs sound-worthy events)
 #[derive(Debug, Default)]
 pub struct SessionNotifier {
     initialized_servers: HashSet<String>,
     sessions: HashMap<String, TrackedSession>,
+    last_user_interaction_at: Option<Instant>,
+    interrupt_times: VecDeque<Instant>,
+    last_rage_at: Option<Instant>,
 }
 
 impl SessionNotifier {
@@ -164,6 +454,8 @@ impl SessionNotifier {
                         prev.notified_idle = true;
                         prev.active_started_at = None;
                         prev.busy_changes = 0;
+                        prev.waiting_since = None;
+                        prev.waiting_nudged = false;
                         // Done & Exited right next to each other are the same ending — don't double-alert.
                         let recently_finished = prev
                             .last_done_or_exit_at
@@ -178,6 +470,7 @@ impl SessionNotifier {
                                 title,
                                 agent,
                                 kind: NotificationKind::Exited,
+                                cue: AnnouncerCue::SessionExited,
                                 detail: non_empty(prev.last_preview_line.as_str()),
                                 elapsed_secs,
                             });
@@ -198,14 +491,26 @@ impl SessionNotifier {
                         prev.active_started_at = None;
                         prev.busy_changes = 0;
                         if new_question {
+                            let detail = detected_question.or_else(|| non_empty(&last_line));
+                            let cue = if detail
+                                .as_deref()
+                                .is_some_and(is_approval_prompt_text)
+                            {
+                                AnnouncerCue::NeedApproval
+                            } else {
+                                AnnouncerCue::NeedInput
+                            };
                             prev.last_alert_at = Some(now);
+                            prev.waiting_since = Some(now);
+                            prev.waiting_nudged = false;
                             events.push(SessionNotification {
                                 session_id: s.id.clone(),
                                 server_host: server_host.to_string(),
                                 title,
                                 agent,
                                 kind: NotificationKind::Question,
-                                detail: detected_question.or_else(|| non_empty(&last_line)),
+                                cue,
+                                detail,
                                 elapsed_secs,
                             });
                         }
@@ -217,6 +522,8 @@ impl SessionNotifier {
                         prev.last_activity_at = now;
                         prev.was_busy = true;
                         prev.notified_idle = false;
+                        prev.waiting_since = None;
+                        prev.waiting_nudged = false;
                     } else if let Some(err_detail) = detected_error {
                         let elapsed_secs = prev
                             .active_started_at
@@ -231,7 +538,25 @@ impl SessionNotifier {
                         prev.notified_idle = true;
                         prev.active_started_at = None;
                         prev.busy_changes = 0;
+                        prev.waiting_since = None;
+                        prev.waiting_nudged = false;
                         if new_error {
+                            let streak_alive = prev
+                                .last_error_at
+                                .is_some_and(|t| now.duration_since(t) <= ERROR_STREAK_WINDOW);
+                            prev.consecutive_errors = if streak_alive {
+                                prev.consecutive_errors.saturating_add(1)
+                            } else {
+                                1
+                            };
+                            prev.last_error_at = Some(now);
+                            let cue = if is_rate_limit_text(&err_detail) {
+                                AnnouncerCue::RateLimitQuota
+                            } else if prev.consecutive_errors >= 2 {
+                                AnnouncerCue::ErrorStreak
+                            } else {
+                                AnnouncerCue::ErrorSingle
+                            };
                             prev.last_alert_at = Some(now);
                             prev.last_done_or_exit_at = Some(now);
                             events.push(SessionNotification {
@@ -240,11 +565,14 @@ impl SessionNotifier {
                                 title,
                                 agent,
                                 kind: NotificationKind::Stalled,
+                                cue,
                                 detail: Some(err_detail),
                                 elapsed_secs,
                             });
                         }
                     } else if !s.exited && content_changed {
+                        prev.waiting_since = None;
+                        prev.waiting_nudged = false;
                         let from_user_typing = prev
                             .last_typing_at
                             .map(|t| now.duration_since(t) < USER_TYPING_ECHO_WINDOW)
@@ -285,6 +613,11 @@ impl SessionNotifier {
                     } else if was_working && !actively_working {
                         // Just transitioned out of active work: anchor settle timer at `now`.
                         prev.last_activity_at = now;
+                        prev.waiting_since = None;
+                        prev.waiting_nudged = false;
+                    } else if !is_waiting {
+                        prev.waiting_since = None;
+                        prev.waiting_nudged = false;
                     }
                 }
             } else {
@@ -310,8 +643,18 @@ impl SessionNotifier {
                     last_bell_at: None,
                     last_done_or_exit_at: None,
                     last_typing_at: None,
+                    waiting_since: if is_waiting { Some(now) } else { None },
+                    waiting_nudged: false,
+                    consecutive_errors: 0,
+                    last_error_at: None,
                 };
                 if is_initialized && is_waiting {
+                    let detail = detected_question.or_else(|| non_empty(&last_line));
+                    let cue = if detail.as_deref().is_some_and(is_approval_prompt_text) {
+                        AnnouncerCue::NeedApproval
+                    } else {
+                        AnnouncerCue::NeedInput
+                    };
                     tr.last_alert_at = Some(now);
                     events.push(SessionNotification {
                         session_id: s.id.clone(),
@@ -319,7 +662,8 @@ impl SessionNotifier {
                         title,
                         agent,
                         kind: NotificationKind::Question,
-                        detail: detected_question.or_else(|| non_empty(&last_line)),
+                        cue,
+                        detail,
                         elapsed_secs: None,
                     });
                 }
@@ -350,6 +694,7 @@ impl SessionNotifier {
             tr.notified_idle = true;
             tr.active_started_at = None;
             tr.busy_changes = 0;
+            tr.consecutive_errors = 0;
 
             let cooled = tr
                 .last_alert_at
@@ -366,6 +711,7 @@ impl SessionNotifier {
                 title: tr.title.clone(),
                 agent: tr.agent.clone(),
                 kind: NotificationKind::Completed,
+                cue: classify_completed_cue(elapsed_secs),
                 detail: non_empty(tr.last_preview_line.as_str()),
                 elapsed_secs,
             });
@@ -373,17 +719,54 @@ impl SessionNotifier {
         events
     }
 
+    /// Emits a single gentle `StillWaiting` nudge when an unanswered Question/Approval has sat
+    /// untouched for >= 90s (fires at most once per waiting period; cancelled on any user input).
+    pub fn poll_still_waiting(&mut self, now: Instant) -> Vec<SessionNotification> {
+        let mut events = Vec::new();
+        for tr in self.sessions.values_mut() {
+            if tr.exited || !tr.waiting || tr.waiting_nudged {
+                continue;
+            }
+            let Some(since) = tr.waiting_since else {
+                continue;
+            };
+            if now.duration_since(since) < STILL_WAITING_NUDGE_AFTER {
+                continue;
+            }
+            tr.waiting_nudged = true;
+            events.push(SessionNotification {
+                session_id: tr.session_id.clone(),
+                server_host: tr.server_host.clone(),
+                title: tr.title.clone(),
+                agent: tr.agent.clone(),
+                kind: NotificationKind::Question,
+                cue: AnnouncerCue::StillWaiting,
+                detail: Some("Still waiting for your response".to_string()),
+                elapsed_secs: Some(now.duration_since(since).as_secs()),
+            });
+        }
+        events
+    }
+
     /// Records local user keyboard/paste/scroll input so composing a prompt (without Enter)
     /// never makes preview echoes look like an active agent run that fires a false `DONE` alert.
+    /// Returns `Some(AnnouncerCue::ReturnFromIdle)` when returning after >= 45m of silence.
     pub fn record_user_input(
         &mut self,
         server_host: &str,
         session_id: &str,
         submitted: bool,
         now: Instant,
-    ) {
+    ) -> Option<AnnouncerCue> {
+        let returned_from_idle = self
+            .last_user_interaction_at
+            .is_some_and(|prev| now.duration_since(prev) >= IDLE_RETURN_THRESHOLD);
+        self.last_user_interaction_at = Some(now);
+
         let key = format!("{server_host}:{session_id}");
         if let Some(tr) = self.sessions.get_mut(&key) {
+            tr.waiting_since = None;
+            tr.waiting_nudged = false;
             if submitted {
                 tr.last_typing_at = None;
             } else {
@@ -396,6 +779,32 @@ impl SessionNotifier {
                 }
             }
         }
+        returned_from_idle.then_some(AnnouncerCue::ReturnFromIdle)
+    }
+
+    /// Records a Ctrl+C / SIGINT interrupt. Fires `AnnouncerCue::RageInput` when 4+ rapid
+    /// interrupts occur within 20s (subject to a 75s cooldown).
+    pub fn record_interrupt(&mut self, now: Instant) -> Option<AnnouncerCue> {
+        self.last_user_interaction_at = Some(now);
+        while let Some(&front) = self.interrupt_times.front() {
+            if now.duration_since(front) > RAGE_INPUT_WINDOW {
+                self.interrupt_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.interrupt_times.push_back(now);
+        if self.interrupt_times.len() >= RAGE_INPUT_THRESHOLD {
+            let cooled = self
+                .last_rage_at
+                .is_none_or(|prev| now.duration_since(prev) >= RAGE_INPUT_COOLDOWN);
+            if cooled {
+                self.interrupt_times.clear();
+                self.last_rage_at = Some(now);
+                return Some(AnnouncerCue::RageInput);
+            }
+        }
+        None
     }
 
     pub fn record_terminal_alert(
@@ -412,6 +821,7 @@ impl SessionNotifier {
         let mut kind = classify_terminal_alert(cleaned.as_deref());
 
         let mut elapsed_secs = None;
+        let mut err_streak = 0u32;
         if let Some(tr) = self.sessions.get_mut(&key) {
             // If the agent is still mid-task (e.g. step 4/6), downgrade non-urgent alerts to
             // a silent visual checkpoint (`Bell`) and preserve `was_busy` so real completion still alerts!
@@ -448,6 +858,20 @@ impl SessionNotifier {
                 tr.notified_idle = true;
                 tr.active_started_at = None;
                 tr.busy_changes = 0;
+                if matches!(kind, NotificationKind::Completed) {
+                    tr.consecutive_errors = 0;
+                } else if matches!(kind, NotificationKind::Stalled) {
+                    let alive = tr
+                        .last_error_at
+                        .is_some_and(|t| now.duration_since(t) <= ERROR_STREAK_WINDOW);
+                    tr.consecutive_errors = if alive {
+                        tr.consecutive_errors.saturating_add(1)
+                    } else {
+                        1
+                    };
+                    tr.last_error_at = Some(now);
+                    err_streak = tr.consecutive_errors;
+                }
                 if matches!(kind, NotificationKind::Completed | NotificationKind::Stalled) {
                     tr.last_done_or_exit_at = Some(now);
                 }
@@ -459,6 +883,28 @@ impl SessionNotifier {
             .sessions
             .get(&key)
             .and_then(|tr| non_empty(tr.last_preview_line.as_str()));
+        let detail = cleaned.or(fallback_detail);
+        let cue = match kind {
+            NotificationKind::Question => {
+                if detail.as_deref().is_some_and(is_approval_prompt_text) {
+                    AnnouncerCue::NeedApproval
+                } else {
+                    AnnouncerCue::NeedInput
+                }
+            }
+            NotificationKind::Completed => classify_completed_cue(elapsed_secs),
+            NotificationKind::Stalled => {
+                if detail.as_deref().is_some_and(is_rate_limit_text) {
+                    AnnouncerCue::RateLimitQuota
+                } else if err_streak >= 2 {
+                    AnnouncerCue::ErrorStreak
+                } else {
+                    AnnouncerCue::ErrorSingle
+                }
+            }
+            NotificationKind::Exited => AnnouncerCue::SessionExited,
+            NotificationKind::Bell => AnnouncerCue::SessionSpawn,
+        };
 
         Some(SessionNotification {
             session_id: session_id.to_string(),
@@ -466,7 +912,8 @@ impl SessionNotifier {
             title: title.to_string(),
             agent: agent.to_string(),
             kind,
-            detail: cleaned.or(fallback_detail),
+            cue,
+            detail,
             elapsed_secs,
         })
     }
@@ -938,6 +1385,23 @@ impl SoundPreset {
         Self::Bell,
         Self::Ping,
         Self::Retro,
+        Self::Subtle,
+    ];
+
+    /// Curated SRV-fitting synthesized tones shown in Settings (drops off-theme arcade/RPG presets
+    /// while keeping `ALL` and `from_key` 100% backward-compatible for existing configs).
+    pub const VISIBLE: &'static [Self] = &[
+        Self::TahoeTrophy,
+        Self::Glass,
+        Self::Marimba,
+        Self::TriTone,
+        Self::AiryTap,
+        Self::Portal,
+        Self::HalfLife,
+        Self::Cyberpunk,
+        Self::PipBoy,
+        Self::Chime,
+        Self::Ping,
         Self::Subtle,
     ];
 
@@ -2024,6 +2488,96 @@ fn should_play_sound_now() -> bool {
         .is_ok()
 }
 
+fn cue_cooldown_passed(cue: AnnouncerCue) -> bool {
+    static CUE_TIMES: OnceLock<Mutex<HashMap<AnnouncerCue, Instant>>> = OnceLock::new();
+    let map = CUE_TIMES.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let cd = Duration::from_millis(cue.cooldown_ms());
+    if let Ok(mut guard) = map.lock() {
+        if let Some(&prev) = guard.get(&cue) {
+            if now.duration_since(prev) < cd {
+                return false;
+            }
+        }
+        guard.insert(cue, now);
+    }
+    true
+}
+
+// ── Single-Lane Priority Voice Arbiter (Zero Overlap · Priority Preemption · Zero Thread Churn) ──
+
+#[derive(Debug, Clone)]
+struct QueuedVoiceJob {
+    path: PathBuf,
+    volume: f32,
+    kind: NotificationKind,
+    priority: u8,
+    preempt: bool,
+}
+
+#[derive(Default)]
+struct VoiceMailbox {
+    pending: Option<QueuedVoiceJob>,
+}
+
+struct VoiceArbiter {
+    state: Mutex<VoiceMailbox>,
+    wake: Condvar,
+}
+
+impl VoiceArbiter {
+    fn global() -> &'static Self {
+        static ARBITER: OnceLock<VoiceArbiter> = OnceLock::new();
+        ARBITER.get_or_init(|| {
+            let arbiter = VoiceArbiter {
+                state: Mutex::new(VoiceMailbox::default()),
+                wake: Condvar::new(),
+            };
+            let _ = std::thread::Builder::new()
+                .name("srv-announcer-voice".into())
+                .spawn(|| Self::worker_loop());
+            arbiter
+        })
+    }
+
+    fn enqueue(&self, job: QueuedVoiceJob) {
+        if let Ok(mut guard) = self.state.lock() {
+            let replace = match guard.pending.as_ref() {
+                None => true,
+                Some(cur) => job.preempt || job.priority >= cur.priority,
+            };
+            if replace {
+                guard.pending = Some(job);
+                self.wake.notify_one();
+            }
+        }
+    }
+
+    fn worker_loop() {
+        let arbiter = Self::global();
+        loop {
+            let job = {
+                let Ok(mut guard) = arbiter.state.lock() else {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
+                while guard.pending.is_none() {
+                    guard = match arbiter.wake.wait(guard) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                }
+                guard.pending.take()
+            };
+            if let Some(job) = job {
+                let _duck = crate::music::VoiceDuckGuard::acquire();
+                play_audio_file_blocking(&job.path, job.volume, job.kind);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn play_notification_sound_with(
     kind: NotificationKind,
     preset: SoundPreset,
@@ -2033,9 +2587,66 @@ pub fn play_notification_sound_with(
     let _ = play_notification_key(kind, preset.key(), volume, 0, bypass_cooldown);
 }
 
-/// Plays either an installed real game/media CESP voice pack (`pack:<id>`) or a built-in studio
+/// Plays a situational Aperture / Facility announcer cue (or studio synth fallback) through the
+/// single-lane priority voice arbiter so voice clips never overlap or drown out each other.
+/// Returns the spoken voice quote label when a voice pack clip was selected.
+pub fn play_announcer_cue(
+    cue: AnnouncerCue,
+    preset_key: &str,
+    volume: f32,
+    verbosity: AnnouncerVerbosity,
+    streak_step: u8,
+    bypass_cooldown: bool,
+) -> Option<String> {
+    if volume <= 0.01 {
+        return None;
+    }
+    if !bypass_cooldown {
+        if !verbosity.allows(cue) {
+            return None;
+        }
+        if !cue_cooldown_passed(cue) || !should_play_sound_now() {
+            return None;
+        }
+    }
+    let kind = cue.fallback_kind();
+    if let Some(pack_id) = crate::sound_packs::pack_id_from_key(preset_key) {
+        if let Some(clip) = crate::sound_packs::pick_voice_clip_for_cue(pack_id, cue) {
+            let quote = clip.label.clone();
+            VoiceArbiter::global().enqueue(QueuedVoiceJob {
+                path: clip.path,
+                volume: volume.clamp(0.0, 1.0),
+                kind,
+                priority: cue.priority(),
+                preempt: bypass_cooldown,
+            });
+            return quote;
+        }
+    }
+    // Non-voice synth presets only chime on actionable notification kinds (not ambient Boot/Spawn/Idle).
+    if !bypass_cooldown && cue.min_verbosity() > AnnouncerVerbosity::Focused {
+        return None;
+    }
+    let preset = if crate::sound_packs::pack_id_from_key(preset_key).is_some() {
+        SoundPreset::TahoeTrophy
+    } else {
+        SoundPreset::from_key(preset_key)
+    };
+    if let Some(wav_path) = cached_chime_path(kind, preset, volume, streak_step) {
+        VoiceArbiter::global().enqueue(QueuedVoiceJob {
+            path: wav_path,
+            volume: 1.0,
+            kind,
+            priority: cue.priority(),
+            preempt: bypass_cooldown,
+        });
+    }
+    None
+}
+
+/// Plays either an installed facility voice pack (`pack:<id>`) or a built-in studio
 /// synth preset with optional completion pitch-ladder (`streak_step`).
-/// Returns the spoken voice quote label (e.g. `«Чё надо, хозяин?»`) when a voice clip was selected.
+/// Returns the spoken voice quote label when a voice clip was selected.
 pub fn play_notification_key(
     kind: NotificationKind,
     preset_key: &str,
@@ -2043,37 +2654,17 @@ pub fn play_notification_key(
     streak_step: u8,
     bypass_cooldown: bool,
 ) -> Option<String> {
-    if volume <= 0.01 {
+    if !bypass_cooldown && !kind.should_play_sound() {
         return None;
     }
-    if !bypass_cooldown && (!kind.should_play_sound() || !should_play_sound_now()) {
-        return None;
-    }
-    if let Some(pack_id) = crate::sound_packs::pack_id_from_key(preset_key) {
-        if let Some(clip) = crate::sound_packs::pick_voice_clip(pack_id, kind) {
-            let path = clip.path.clone();
-            let quote = clip.label.clone();
-            let vol = volume.clamp(0.0, 1.0);
-            std::thread::spawn(move || {
-                let _duck = crate::music::VoiceDuckGuard::acquire();
-                play_audio_file_blocking(&path, vol, kind);
-            });
-            return quote;
-        }
-    }
-    let preset = if crate::sound_packs::pack_id_from_key(preset_key).is_some() {
-        SoundPreset::TahoeTrophy
-    } else {
-        SoundPreset::from_key(preset_key)
-    };
-    std::thread::spawn(move || {
-        let Some(wav_path) = cached_chime_path(kind, preset, volume, streak_step) else {
-            return;
-        };
-        let _duck = crate::music::VoiceDuckGuard::acquire();
-        play_audio_file_blocking(&wav_path, 1.0, kind);
-    });
-    None
+    play_announcer_cue(
+        AnnouncerCue::from_kind(kind),
+        preset_key,
+        volume,
+        AnnouncerVerbosity::Full,
+        streak_step,
+        bypass_cooldown,
+    )
 }
 
 fn last_audio_error_slot() -> &'static std::sync::Mutex<Option<String>> {
@@ -2098,37 +2689,123 @@ pub fn last_audio_error() -> Option<String> {
     last_audio_error_slot().lock().ok().and_then(|g| g.clone())
 }
 
-/// Decodes any supported audio file (WAV/PCM/ADPCM, MP3, OGG, FLAC, M4A/AAC) using pure-Rust
-/// Symphonia via `rodio::Decoder` and renders a clean, volume-pre-scaled 16-bit PCM WAV buffer.
+// ── Hot In-Memory Pre-Decoded PCM Clip Cache (Zero Repeat MP3/OGG Decoding) ───────────────
+
+struct DecodedPcmClip {
+    channels: u16,
+    sample_rate: u32,
+    samples: Vec<f32>,
+}
+
+struct PcmCacheEntry {
+    sig: (u128, u64),
+    clip: Arc<DecodedPcmClip>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct PcmClipCache {
+    tick: u64,
+    entries: HashMap<PathBuf, PcmCacheEntry>,
+}
+
+fn pcm_clip_cache() -> &'static Mutex<PcmClipCache> {
+    static CACHE: OnceLock<Mutex<PcmClipCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PcmClipCache::default()))
+}
+
+fn audio_file_sig(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+fn decode_pcm_cached(audio_path: &Path) -> Result<Arc<DecodedPcmClip>, String> {
+    let sig = audio_file_sig(audio_path)
+        .ok_or_else(|| format!("stat {}: file unavailable", audio_path.display()))?;
+    if let Ok(mut cache) = pcm_clip_cache().lock() {
+        cache.tick = cache.tick.wrapping_add(1);
+        let t = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(audio_path) {
+            if entry.sig == sig {
+                entry.last_used = t;
+                return Ok(entry.clip.clone());
+            }
+        }
+    }
+
+    let decoded = std::panic::catch_unwind(|| -> Result<DecodedPcmClip, String> {
+        use rodio::Source;
+        use std::io::BufReader;
+
+        let file = std::fs::File::open(audio_path)
+            .map_err(|e| format!("open {}: {e}", audio_path.display()))?;
+        let decoder = rodio::Decoder::new(BufReader::new(file))
+            .map_err(|e| format!("decode {}: {e}", audio_path.display()))?;
+
+        let channels = decoder.channels().max(1);
+        let sample_rate = decoder.sample_rate().max(8_000);
+        let max_samples = (sample_rate as usize)
+            .saturating_mul(channels as usize)
+            .saturating_mul(20);
+
+        let samples: Vec<f32> = decoder
+            .convert_samples::<f32>()
+            .take(max_samples)
+            .collect();
+        if samples.is_empty() {
+            return Err(format!("decoded 0 audio samples from {}", audio_path.display()));
+        }
+        Ok(DecodedPcmClip {
+            channels,
+            sample_rate,
+            samples,
+        })
+    })
+    .map_err(|_| format!("decoder panicked on {}", audio_path.display()))??;
+
+    let arc = Arc::new(decoded);
+    if let Ok(mut cache) = pcm_clip_cache().lock() {
+        if cache.entries.len() >= PCM_CACHE_MAX_ENTRIES {
+            if let Some(oldest_key) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                cache.entries.remove(&oldest_key);
+            }
+        }
+        cache.tick = cache.tick.wrapping_add(1);
+        let t = cache.tick;
+        cache.entries.insert(
+            audio_path.to_path_buf(),
+            PcmCacheEntry {
+                sig,
+                clip: arc.clone(),
+                last_used: t,
+            },
+        );
+    }
+    Ok(arc)
+}
+
+/// Decodes any supported audio file (WAV/PCM/ADPCM, MP3, OGG, FLAC, M4A/AAC) using our hot
+/// in-memory PCM LRU cache + Symphonia and renders a clean, volume-pre-scaled 16-bit PCM WAV buffer.
 /// Pre-scaling volume into PCM eliminates locale-dependent float CLI flags (e.g. `pw-play --volume 0.60`
 /// parsing as 0.0 under `LC_NUMERIC=ru_RU.UTF-8`) and lets simple WAV players play MP3/OGG/M4A clips.
 pub fn decode_to_scaled_wav_bytes(audio_path: &std::path::Path, volume: f32) -> Result<Vec<u8>, String> {
-    use rodio::Source;
-    use std::io::BufReader;
-
-    let file = std::fs::File::open(audio_path)
-        .map_err(|e| format!("open {}: {e}", audio_path.display()))?;
-    let decoder = rodio::Decoder::new(BufReader::new(file))
-        .map_err(|e| format!("decode {}: {e}", audio_path.display()))?;
-
-    let channels = decoder.channels().max(1);
-    let sample_rate = decoder.sample_rate().max(8_000);
+    let clip = decode_pcm_cached(audio_path)?;
+    let channels = clip.channels;
+    let sample_rate = clip.sample_rate;
     let gain = volume.clamp(0.0, 1.0);
-    // Cap at 20 seconds to protect memory against malformed/huge files.
-    let max_samples = (sample_rate as usize)
-        .saturating_mul(channels as usize)
-        .saturating_mul(20);
 
-    let mut pcm: Vec<i16> = Vec::with_capacity((sample_rate as usize).min(max_samples));
-    for sample in decoder.convert_samples::<f32>().take(max_samples) {
-        let scaled = (sample * gain).clamp(-0.98, 0.98);
-        pcm.push((scaled * i16::MAX as f32) as i16);
-    }
-    if pcm.is_empty() {
-        return Err(format!("decoded 0 audio samples from {}", audio_path.display()));
-    }
-
-    let data_bytes = (pcm.len() * 2) as u32;
+    let data_bytes = (clip.samples.len() * 2) as u32;
     let byte_rate = sample_rate * (channels as u32) * 2;
     let block_align = channels * 2;
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
@@ -2145,8 +2822,10 @@ pub fn decode_to_scaled_wav_bytes(audio_path: &std::path::Path, volume: f32) -> 
     wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
-    for s in pcm {
-        wav.extend_from_slice(&s.to_le_bytes());
+    for &sample in &clip.samples {
+        let scaled = (sample * gain).clamp(-0.98, 0.98);
+        let pcm = (scaled * i16::MAX as f32) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
     }
     Ok(wav)
 }
@@ -3076,5 +3755,79 @@ mod tests {
             peak(&full),
             peak(&half)
         );
+    }
+
+    #[test]
+    fn situational_cues_detect_approval_quota_error_streak_waiting_and_rage() {
+        let mut n = SessionNotifier::new();
+        let t0 = Instant::now();
+        let idle = make_session("s1", "api", "claude", false, false, 100, &["ready"]);
+        assert!(n.update("srv1", &[idle], t0).is_empty());
+
+        // Approval prompt routes to NeedApproval (distinct from generic NeedInput)
+        let approve = make_session(
+            "s1",
+            "api",
+            "claude",
+            true,
+            false,
+            200,
+            &["Allow this action? (y/n)"],
+        );
+        let evs = n.update("srv1", &[approve], t0 + Duration::from_secs(2));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].cue, AnnouncerCue::NeedApproval);
+
+        // Waiting untouched for 95s fires StillWaiting once, then suppresses repeats
+        let nudges = n.poll_still_waiting(t0 + Duration::from_secs(97));
+        assert_eq!(nudges.len(), 1);
+        assert_eq!(nudges[0].cue, AnnouncerCue::StillWaiting);
+        assert!(n.poll_still_waiting(t0 + Duration::from_secs(180)).is_empty());
+
+        // Rate limit / 429 routes directly to RateLimitQuota
+        let quota = make_session(
+            "s1",
+            "api",
+            "claude",
+            false,
+            false,
+            300,
+            &["HTTP 429 Too Many Requests: rate limit exceeded"],
+        );
+        let evs = n.update("srv1", &[quota], t0 + Duration::from_secs(105));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].cue, AnnouncerCue::RateLimitQuota);
+
+        // Consecutive failure within 10m escalates to ErrorStreak
+        let crash = make_session(
+            "s1",
+            "api",
+            "claude",
+            false,
+            false,
+            400,
+            &["panic: database pool exhausted"],
+        );
+        let evs = n.update("srv1", &[crash], t0 + Duration::from_secs(120));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].cue, AnnouncerCue::ErrorStreak);
+
+        // 4 rapid Ctrl+C interrupts within 20s trigger RageInput
+        assert_eq!(n.record_interrupt(t0 + Duration::from_secs(200)), None);
+        assert_eq!(n.record_interrupt(t0 + Duration::from_secs(202)), None);
+        assert_eq!(n.record_interrupt(t0 + Duration::from_secs(204)), None);
+        assert_eq!(
+            n.record_interrupt(t0 + Duration::from_secs(206)),
+            Some(AnnouncerCue::RageInput)
+        );
+        // Cooldown prevents immediate second RageInput
+        assert_eq!(n.record_interrupt(t0 + Duration::from_secs(207)), None);
+
+        // Verbosity gating respects Focused < Standard < Full
+        assert!(AnnouncerVerbosity::Focused.allows(AnnouncerCue::RateLimitQuota));
+        assert!(!AnnouncerVerbosity::Focused.allows(AnnouncerCue::Boot));
+        assert!(AnnouncerVerbosity::Standard.allows(AnnouncerCue::Boot));
+        assert!(!AnnouncerVerbosity::Standard.allows(AnnouncerCue::StillWaiting));
+        assert!(AnnouncerVerbosity::Full.allows(AnnouncerCue::StillWaiting));
     }
 }

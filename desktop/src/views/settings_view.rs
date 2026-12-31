@@ -127,11 +127,15 @@ pub enum SettingsAction {
     NotifyVolumeDelta(f32),
     NotifyVolumeReset,
     SetNotifySoundPreset(String),
+    SetAnnouncerVerbosity(String),
     SetNotifyStyle(String),
     SetUiFoley(String),
     SelectVoicePack(String),
+    UpgradeGladosPack,
     RefreshVoiceCatalog,
+    #[allow(dead_code)]
     TestNotificationSound(crate::notifications::NotificationKind),
+    TestAnnouncerCue(crate::notifications::AnnouncerCue),
     TestNotification,
     SetEditorTabSize(usize),
     TerminalScrollDelta(f32),
@@ -178,6 +182,7 @@ pub struct VoicePackViewState {
     pub installing: Option<String>,
     pub registry_loading: bool,
     pub status_note: Option<String>,
+    #[allow(dead_code)]
     pub search_query: String,
 }
 
@@ -1729,7 +1734,7 @@ fn render_notifications_pane(
     ui_state: &SettingsUiState,
     on_action: impl Fn(SettingsAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> Vec<AnyElement> {
-    use crate::notifications::{NotificationKind, SoundCategory, SoundPreset};
+    use crate::notifications::{SoundCategory, SoundPreset};
 
     let notif_disabled = !settings.notify_on_waiting;
     let sound_disabled = !settings.notify_sound;
@@ -1854,7 +1859,7 @@ fn render_notifications_pane(
     );
 
     let render_sound_group = |title: &'static str, cat: SoundCategory| -> AnyElement {
-        let presets: Vec<SoundPreset> = SoundPreset::ALL
+        let presets: Vec<SoundPreset> = SoundPreset::VISIBLE
             .iter()
             .copied()
             .filter(|p| p.category() == cat)
@@ -1994,17 +1999,213 @@ fn render_notifications_pane(
             .into_any_element()
     };
 
-    // ── Real Game & Pop-Media Voice Packs (OpenPeon CESP v1.0 · 397 packs) ──
-    let visible_voice_packs = crate::sound_packs::filter_packs(
-        &voice_state.catalog,
-        &voice_state.search_query,
-        if voice_state.search_query.trim().is_empty() {
-            16
-        } else {
-            24
-        },
+    // ── Aperture Science GLaDOS Flagship + Curated SRV Facility Announcer ──
+    let _ = voice_search_input;
+    let glados_pack = voice_state
+        .catalog
+        .iter()
+        .find(|p| p.name == crate::sound_packs::GLADOS_PACK_ID);
+    let glados_selected =
+        active_voice_pack.as_deref() == Some(crate::sound_packs::GLADOS_PACK_ID);
+    let glados_installed = voice_state
+        .installed
+        .contains(crate::sound_packs::GLADOS_PACK_ID);
+    let glados_installing =
+        voice_state.installing.as_deref() == Some(crate::sound_packs::GLADOS_PACK_ID);
+    let glados_needs_upgrade =
+        glados_installed && crate::sound_packs::glados_needs_upgrade();
+    let glados_stats = crate::sound_packs::pack_stats_in(
+        &crate::sound_packs::sound_packs_dir(),
+        crate::sound_packs::GLADOS_PACK_ID,
     );
-    let voice_pack_rows: Vec<AnyElement> = visible_voice_packs
+    let glados_badge = if glados_installing {
+        "Installing…".to_string()
+    } else if glados_needs_upgrade {
+        "Upgrade Available".to_string()
+    } else if glados_selected && glados_installed {
+        "Active · Core".to_string()
+    } else if glados_installed {
+        "Offline Ready".to_string()
+    } else {
+        "Install 166+ Lines".to_string()
+    };
+    let glados_meta = match glados_stats {
+        Some(ref st) if st.unique_clips >= 60 => format!(
+            "{} studio lines · {} SRV situations (boot, marathon, streaks, approval, 429 quota, rage ^C)",
+            st.unique_clips,
+            st.categories.min(20)
+        ),
+        Some(ref st) => format!(
+            "Legacy {} lines installed · upgrade for 166+ Portal 1/2/Co-op situational lines",
+            st.unique_clips
+        ),
+        None => glados_pack
+            .map(|p| p.subtitle())
+            .unwrap_or_else(|| "166+ studio lines across 20 SRV situations".to_string()),
+    };
+
+    let cb_glados_click = on_action.clone();
+    let cb_glados_upgrade = on_action.clone();
+    let glados_hero_card = div()
+        .id("voice-pack-glados-hero")
+        .w_full()
+        .px(theme::s(12.0))
+        .py(theme::s(10.0))
+        .rounded(theme::s(10.0))
+        .bg(if glados_selected {
+            theme::accent_tint()
+        } else {
+            theme::bg_surface()
+        })
+        .border_1()
+        .border_color(if glados_selected {
+            theme::accent_link()
+        } else if glados_installing {
+            theme::waiting()
+        } else {
+            theme::border_strong()
+        })
+        .when(!sound_disabled && !glados_installing, |el| {
+            el.tab_index(0)
+                .focus(|s| s.shadow(ui::focus_ring_shadow()))
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(if glados_selected {
+                        theme::accent_tint()
+                    } else {
+                        theme::bg_elevated()
+                    })
+                })
+                .active(|s| s.opacity(0.86))
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    if glados_needs_upgrade {
+                        cb_glados_click(SettingsAction::UpgradeGladosPack, w, cx);
+                    } else {
+                        cb_glados_click(
+                            SettingsAction::SelectVoicePack(
+                                crate::sound_packs::GLADOS_PACK_ID.to_string(),
+                            ),
+                            w,
+                            cx,
+                        );
+                    }
+                })
+        })
+        .flex()
+        .items_center()
+        .gap(theme::s(10.0))
+        .child(
+            div()
+                .w(theme::s(20.0))
+                .h(theme::s(20.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(if glados_selected {
+                    theme::accent_link()
+                } else if glados_installed {
+                    theme::ready_tint()
+                } else {
+                    theme::bg_elevated()
+                })
+                .border_1()
+                .border_color(if glados_selected {
+                    theme::accent_link()
+                } else if glados_installed {
+                    theme::ready()
+                } else {
+                    theme::border_strong()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(glados_selected, |el| {
+                    el.child(icons::icon(icons::CHECK, 11.0, theme::btn_primary_fg()))
+                })
+                .when(!glados_selected && glados_installed, |el| {
+                    el.child(icons::icon(icons::CHECK, 10.0, theme::ready()))
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::st(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::ink_bright())
+                                .child("GLaDOS · Aperture Science Core"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(theme::s(7.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(if glados_installing || glados_needs_upgrade {
+                                    theme::waiting_tint()
+                                } else if glados_selected {
+                                    theme::accent_tint()
+                                } else if glados_installed {
+                                    theme::ready_tint()
+                                } else {
+                                    theme::bg_elevated()
+                                })
+                                .text_size(theme::st(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if glados_installing || glados_needs_upgrade {
+                                    theme::waiting()
+                                } else if glados_selected {
+                                    theme::accent_link()
+                                } else if glados_installed {
+                                    theme::ready()
+                                } else {
+                                    theme::ink_secondary()
+                                })
+                                .child(SharedString::from(glados_badge)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(theme::st(11.0))
+                        .text_color(theme::ink_secondary())
+                        .child(SharedString::from(glados_meta)),
+                ),
+        )
+        .when(glados_needs_upgrade && !glados_installing, |row| {
+            row.child(ui::push_button(
+                "glados-upgrade-btn",
+                "Upgrade",
+                ButtonStyle::Prominent,
+                sound_disabled,
+                move |w, cx| cb_glados_upgrade(SettingsAction::UpgradeGladosPack, w, cx),
+            ))
+        });
+
+    let secondary_packs: Vec<&crate::sound_packs::RegistryPack> = voice_state
+        .catalog
+        .iter()
+        .filter(|p| p.name != crate::sound_packs::GLADOS_PACK_ID)
+        .collect();
+    let voice_pack_rows: Vec<AnyElement> = secondary_packs
         .chunks(2)
         .map(|pair| {
             let mut row = div().w_full().flex().gap(theme::s(6.0));
@@ -2179,7 +2380,6 @@ fn render_notifications_pane(
         .collect();
 
     let cb_refresh_packs = on_action.clone();
-    let total_catalog = voice_state.catalog.len();
     let voice_packs_section = div()
         .w_full()
         .flex()
@@ -2198,33 +2398,21 @@ fn render_notifications_pane(
                         .text_size(theme::st(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::ink_secondary())
-                        .child(SharedString::from(format!(
-                            "Game & Media Voice Packs (Warcraft III, Portal, Dota, HL2 · {total_catalog} packs)"
-                        ))),
+                        .child("SRV Facility Announcer · Aperture & Mainframe Voices"),
                 )
                 .child(ui::push_button(
                     "voice-packs-sync-btn",
                     if voice_state.registry_loading {
-                        "Syncing…"
-                    } else if total_catalog > 30 {
-                        "Refresh"
+                        "Scanning…"
                     } else {
-                        "Browse All 397"
+                        "Rescan"
                     },
                     ButtonStyle::Secondary,
                     voice_state.registry_loading,
                     move |w, cx| cb_refresh_packs(SettingsAction::RefreshVoiceCatalog, w, cx),
                 )),
         )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(theme::s(8.0))
-                .child(icons::icon(icons::SEARCH, 13.0, theme::ink_muted()))
-                .child(div().flex_1().min_w_0().child(voice_search_input.clone())),
-        )
+        .child(glados_hero_card)
         .when_some(voice_state.status_note.clone(), |col, note| {
             let is_err = note.to_ascii_lowercase().contains("failed")
                 || note.to_ascii_lowercase().contains("error");
@@ -2247,21 +2435,12 @@ fn render_notifications_pane(
                     .child(SharedString::from(format!("Audio playback issue: {err}"))),
             )
         })
-        .when(voice_pack_rows.is_empty(), |col| {
-            col.child(
-                div()
-                    .py(theme::s(8.0))
-                    .text_size(theme::st(11.5))
-                    .text_color(theme::ink_secondary())
-                    .child("No voice packs match this filter. Click \"Browse All 397\" to sync full OpenPeon catalog."),
-            )
-        })
         .children(voice_pack_rows)
         .child(
             div()
                 .text_size(theme::st(10.5))
                 .text_color(theme::ink_muted())
-                .child("1-click download & SHA-256 local cache. Drop custom .wav/.mp3/.ogg folders in ~/.config/srv/sound-packs/."),
+                .child("Shuffle-bag zero-repeat rotation · single-lane voice arbiter · drop custom folders in ~/.config/srv/sound-packs/."),
         );
 
     let sound_gallery_row = div()
@@ -2294,22 +2473,55 @@ fn render_notifications_pane(
                         .min_w_0()
                         .text_size(theme::st(11.5))
                         .text_color(theme::ink_secondary())
-                        .child("Click any voice pack or studio tone to select & preview"),
+                        .child("Click any facility voice or studio tone to select & audition"),
                 ),
         )
         .child(voice_packs_section)
         .child(render_sound_group("Apple Studio", SoundCategory::Apple))
-        .child(render_sound_group("Game Synths", SoundCategory::Game))
-        .child(render_sound_group("Classic SRV", SoundCategory::Classic))
+        .child(render_sound_group("Aperture & Lab Synths", SoundCategory::Game))
+        .child(render_sound_group("Minimal Tones", SoundCategory::Classic))
         .into_any_element();
 
-    let cb_q = on_action.clone();
-    let cb_d = on_action.clone();
-    let cb_e = on_action.clone();
     let cb_card = on_action.clone();
+    let audition_cues: &[crate::notifications::AnnouncerCue] = &[
+        crate::notifications::AnnouncerCue::Boot,
+        crate::notifications::AnnouncerCue::DoneStandard,
+        crate::notifications::AnnouncerCue::DoneMarathon,
+        crate::notifications::AnnouncerCue::DoneStreak,
+        crate::notifications::AnnouncerCue::NeedApproval,
+        crate::notifications::AnnouncerCue::RateLimitQuota,
+        crate::notifications::AnnouncerCue::ErrorStreak,
+        crate::notifications::AnnouncerCue::FleetLaunch,
+        crate::notifications::AnnouncerCue::RageInput,
+    ];
+    let mut audition_bar = div()
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .items_center()
+        .gap(theme::s(5.0));
+    for &cue in audition_cues {
+        let cb_cue = on_action.clone();
+        audition_bar = audition_bar.child(ui::push_button(
+            SharedString::from(format!("test-cue-{cue:?}")),
+            cue.label(),
+            ButtonStyle::Secondary,
+            sound_disabled,
+            move |w, cx| {
+                cb_cue(SettingsAction::TestAnnouncerCue(cue), w, cx);
+            },
+        ));
+    }
+    audition_bar = audition_bar.child(ui::push_button(
+        "settings-test-notification-btn",
+        "Test Banner",
+        ButtonStyle::Prominent,
+        notif_disabled,
+        move |w, cx| cb_card(SettingsAction::TestNotification, w, cx),
+    ));
 
     let sounds_card = ui::inset_group(
-        Some("Sounds & Tactile Foley"),
+        Some("Announcer, Sounds & Tactile Foley"),
         None,
         vec![
             ui::toggle_row(
@@ -2322,6 +2534,20 @@ fn render_notifications_pane(
                 {
                     let cb = on_action.clone();
                     move |w, cx| cb(SettingsAction::ToggleNotifySound, w, cx)
+                },
+            ),
+            ui::segmented_row(
+                "Announcer Coverage",
+                Some("Focused: core alerts · Standard: +boot, fleet, rage, offline · Full: all 20 situations + nudges"),
+                &settings.notify_announcer_verbosity,
+                &[
+                    ("Focused", "focused"),
+                    ("Standard", "standard"),
+                    ("Full Aperture", "full"),
+                ],
+                {
+                    let cb = on_action.clone();
+                    move |val, w, cx| cb(SettingsAction::SetAnnouncerVerbosity(val), w, cx)
                 },
             ),
             ui::stepper_row(
@@ -2355,62 +2581,10 @@ fn render_notifications_pane(
             ),
             sound_gallery_row,
             ui::form_row(
-                "Preview",
-                Some("Test event tones or banner"),
+                "Situations Audition",
+                Some("Hear GLaDOS react to each SRV scenario"),
                 sound_disabled && notif_disabled,
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .items_center()
-                    .gap(theme::s(6.0))
-                    .child(ui::push_button(
-                        "test-snd-question",
-                        "Question",
-                        ButtonStyle::Secondary,
-                        sound_disabled,
-                        move |w, cx| {
-                            cb_q(
-                                SettingsAction::TestNotificationSound(NotificationKind::Question),
-                                w,
-                                cx,
-                            );
-                        },
-                    ))
-                    .child(ui::push_button(
-                        "test-snd-done",
-                        "Done",
-                        ButtonStyle::Secondary,
-                        sound_disabled,
-                        move |w, cx| {
-                            cb_d(
-                                SettingsAction::TestNotificationSound(NotificationKind::Completed),
-                                w,
-                                cx,
-                            );
-                        },
-                    ))
-                    .child(ui::push_button(
-                        "test-snd-error",
-                        "Error",
-                        ButtonStyle::Secondary,
-                        sound_disabled,
-                        move |w, cx| {
-                            cb_e(
-                                SettingsAction::TestNotificationSound(NotificationKind::Stalled),
-                                w,
-                                cx,
-                            );
-                        },
-                    ))
-                    .child(ui::push_button(
-                        "settings-test-notification-btn",
-                        "Test Banner",
-                        ButtonStyle::Secondary,
-                        notif_disabled,
-                        move |w, cx| cb_card(SettingsAction::TestNotification, w, cx),
-                    ))
-                    .into_any_element(),
+                audition_bar.into_any_element(),
             ),
         ],
     );

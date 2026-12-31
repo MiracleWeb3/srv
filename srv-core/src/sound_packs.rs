@@ -1,16 +1,17 @@
-//! OpenPeon CESP v1.0 Sound Packs Catalog & CSP-Safe Audio Streaming (`/api/sound-packs/*`).
+//! SRV Facility Sound Packs Catalog & CSP-Safe Audio Streaming (`/api/sound-packs/*`).
 //!
-//! Direct Rust port of Go `internal/web/sound_packs.go`:
-//! - Built-in 21 featured game & media voice packs (Warcraft III RU/EN, Portal GLaDOS, HL2 HEV,
-//!   Dota 2, AoE II, Counter-Strike, GTA SA, Helldivers 2, StarCraft, Dark Souls, Duke Nukem, HAL 9000).
-//! - Scans local installed/custom packs under `~/.config/srv/sound-packs` (or `SRV_SOUND_PACKS_DIR`).
-//! - Path-traversal-safe clip streaming (`audio/wav`, `audio/mpeg`, `audio/ogg`, `audio/flac`, `audio/mp4`).
+//! Streamlined to SRV's industrial / sci-fi lab aesthetic:
+//! - Hero flagship: GLaDOS · Aperture Science Core (196 studio-mastered lines across 20 situations)
+//! - Facility roster: Half-Life 2 HEV Suit, HAL 9000, MU/TH/UR 6000
+//! - Automatic discovery of custom packs dropped into `~/.config/srv/sound-packs` (or `SRV_SOUND_PACKS_DIR`)
+//! - Full Web API parity: `/api/sound-packs`, `/api/sound-packs/catalog`, `/api/sound-packs/pack/:id`,
+//!   `/api/sound-packs/audio/:id/*`, and `/api/sound-packs/:id/clip/*`.
 
 use bytes::Bytes;
 use http::{header, Response, StatusCode};
 use http_body_util::Full;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -40,14 +41,23 @@ pub struct SoundPackEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoundPackCatalogResponse {
+    pub packs: Vec<SoundPackEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CespManifest {
     #[serde(default)]
     pub cesp_version: String,
     pub name: String,
     #[serde(default)]
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
     #[serde(default)]
     pub language: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     #[serde(default)]
     pub categories: HashMap<String, CespCategory>,
 }
@@ -101,7 +111,10 @@ pub fn audio_content_type(ext: &str) -> Option<&'static str> {
     }
 }
 
-pub fn resolve_safe_clip_path(pack_dir: &Path, rel: &str) -> Result<(PathBuf, &'static str), String> {
+pub fn resolve_safe_clip_path(
+    pack_dir: &Path,
+    rel: &str,
+) -> Result<(PathBuf, &'static str), String> {
     let trimmed = rel.trim().trim_start_matches("./");
     if trimmed.is_empty() || trimmed.contains('\\') || trimmed.starts_with('/') {
         return Err("invalid clip path".into());
@@ -113,37 +126,54 @@ pub fn resolve_safe_clip_path(pack_dir: &Path, rel: &str) -> Result<(PathBuf, &'
             _ => return Err("unsafe clip path".into()),
         }
     }
-    let ext = rel_p
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    let ctype = audio_content_type(ext).ok_or_else(|| "unsupported audio extension".to_string())?;
+    let ext = rel_p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let ctype =
+        audio_content_type(ext).ok_or_else(|| "unsupported audio extension".to_string())?;
     Ok((pack_dir.join(rel_p), ctype))
 }
 
 pub fn featured_packs() -> Vec<SoundPackEntry> {
     const SPECS: &[(&str, &str, &str, &str, usize, &str, &str, &str)] = &[
-        ("peon_ru", "Орк-рабочий (Warcraft III · RU)", "«Готов вкалывать!», «Чё надо, хозяин?»", "ru", 25, "PeonPing/og-packs", "v1.3.0", "peon_ru"),
-        ("peasant_ru", "Крестьянин (Warcraft III · RU)", "«Опять работа!», «Дело сделано!»", "ru", 18, "PeonPing/og-packs", "v1.0.0", "peasant_ru"),
-        ("acolyte_ru", "Послушник (Warcraft III · RU)", "«Жизнь за Нер'зула!»", "ru", 30, "PeonPing/og-packs", "v1.0.0", "acolyte_ru"),
-        ("arthas_ru", "Артас (Warcraft III · RU)", "Рыцарь Смерти — русская озвучка", "ru", 20, "samokay/arthas_ru", "v1.0.0", "."),
-        ("brewmaster_ru", "Пандарен (Warcraft III · RU)", "Пивовар — фразы и тосты на русском", "ru", 23, "PeonPing/og-packs", "v1.0.0", "brewmaster_ru"),
-        ("peon", "Orc Peon (Warcraft III · EN)", "\"Work, work!\", \"Job's done!\"", "en", 27, "PeonPing/og-packs", "v1.0.0", "peon"),
-        ("peasant", "Human Peasant (Warcraft III · EN)", "\"Ready to work!\", \"Job's done!\"", "en", 25, "PeonPing/og-packs", "v1.0.0", "peasant"),
-        ("glados", "GLaDOS (Portal)", "Aperture Science deadpan voice lines", "en", 23, "PeonPing/og-packs", "v1.0.0", "glados"),
-        ("hl2", "Half-Life 2 (HEV Suit)", "Black Mesa HEV telemetry & alerts", "en", 15, "nikolai-momot/peonping-hl2", "v1.0.0", "."),
-        ("dota2_invoker", "Invoker (Dota 2)", "Arcane voice lines & mastery", "en", 24, "bwarren2/peonpack-invoker", "v1.0.0", "."),
-        ("dota2_axe", "Axe (Dota 2)", "\"Axe says good day, sir!\"", "en", 20, "PeonPing/og-packs", "v1.3.0", "dota2_axe"),
-        ("dota2_zeus", "Zeus (Dota 2)", "Thunder God voice lines & calls", "en", 34, "kmelkon/openpeon-dota2", "main", "dota2_zeus"),
-        ("aoe2", "Age of Empires II", "\"Wololo!\" & 42 classic RTS taunts", "en", 42, "PeonPing/og-packs", "v1.0.0", "aoe2"),
-        ("counterstrike", "Counter-Strike", "Classic tactical radio calls", "en", 15, "colbyfayock/openpeon-counterstrike", "v1.0.2", "."),
-        ("gta-san-andreas", "GTA San Andreas", "Mission Passed & Grove Street cues", "en", 9, "cybersnus/gta-sa-peonping", "v1.1.0", "."),
-        ("hd2_helldiver", "Helldivers 2", "Super Earth squad comms", "en", 31, "PeonPing/og-packs", "v1.0.0", "hd2_helldiver"),
-        ("sc_scv", "StarCraft SCV", "\"SCV good to go, sir!\"", "en", 19, "PeonPing/og-packs", "v1.2.0", "sc_scv"),
-        ("ds1-solaire", "Solaire (Dark Souls)", "\"Praise the Sun!\"", "en", 41, "jmfiebak/openpeon-solaire-sound-pack", "v1.0.3", "."),
-        ("duke_nukem", "Duke Nukem", "Classic action hero one-liners", "en", 24, "PeonPing/og-packs", "v1.0.0", "duke_nukem"),
-        ("hal_2001", "HAL 9000 (2001)", "\"I'm sorry, Dave\"", "en", 17, "jquintus/openpeon-hal-2001", "v1.0.0", "."),
-        ("mr_meeseeks", "Mr. Meeseeks (Rick & Morty)", "\"I'm Mr. Meeseeks, look at me!\"", "en", 30, "kasperhendriks/openpeon-mrmeeseeks", "v1.0.0", "."),
+        (
+            "glados",
+            "GLaDOS · Aperture Science Core",
+            "166+ Portal 1/2/Co-op & Aperture SRV lines across 20 situations",
+            "en",
+            166,
+            "aperture/glados-core",
+            "2.0.0",
+            "glados",
+        ),
+        (
+            "hl2",
+            "Half-Life 2 · HEV Suit",
+            "Black Mesa HEV Mark IV telemetry & hazard alerts",
+            "en",
+            15,
+            "nikolai-momot/peonping-hl2",
+            "v1.0.0",
+            ".",
+        ),
+        (
+            "hal_2001",
+            "HAL 9000 · Discovery Core",
+            "Calm, clinical mainframe AI alerts",
+            "en",
+            17,
+            "jquintus/openpeon-hal-2001",
+            "v1.0.0",
+            ".",
+        ),
+        (
+            "muthur",
+            "MU/TH/UR 6000 · Nostromo",
+            "Industrial mainframe terminal chimes & telemetry",
+            "en",
+            10,
+            "JWesorick/openpeon-muthur",
+            "v1.0.1",
+            ".",
+        ),
     ];
     SPECS
         .iter()
@@ -164,6 +194,122 @@ pub fn featured_packs() -> Vec<SoundPackEntry> {
         .collect()
 }
 
+fn build_synthetic_manifest(pack_dir: &Path, pack_id: &str) -> Option<CespManifest> {
+    let mut files = Vec::new();
+    for scan in [pack_dir.to_path_buf(), pack_dir.join("sounds")] {
+        let Ok(rd) = fs::read_dir(&scan) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let p = item.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if audio_content_type(ext).is_none() {
+                continue;
+            }
+            if let Ok(rel) = p.strip_prefix(pack_dir) {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                if !files.contains(&rel_s) {
+                    files.push(rel_s);
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort();
+    let mut cats: HashMap<String, Vec<CespSound>> = HashMap::new();
+    for rel in files {
+        let stem = Path::new(&rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&rel);
+        let low = stem.to_ascii_lowercase();
+        let cat = if low.contains("err") || low.contains("fail") || low.contains("dead") {
+            "task.error"
+        } else if low.contains("quota") || low.contains("limit") || low.contains("potato") {
+            "resource.limit"
+        } else if low.contains("ask")
+            || low.contains("wait")
+            || low.contains("input")
+            || low.contains("approv")
+        {
+            "input.required"
+        } else if low.contains("start") || low.contains("hello") || low.contains("boot") {
+            "session.start"
+        } else {
+            "task.complete"
+        };
+        let label = stem.replace(['_', '-'], " ");
+        cats.entry(cat.to_string()).or_default().push(CespSound {
+            file: rel,
+            label,
+            sha256: String::new(),
+        });
+    }
+    Some(CespManifest {
+        cesp_version: "1.0".into(),
+        name: pack_id.into(),
+        display_name: pack_id.replace(['_', '-'], " "),
+        version: "1.0.0".into(),
+        language: String::new(),
+        description: String::new(),
+        categories: cats
+            .into_iter()
+            .map(|(k, sounds)| (k, CespCategory { sounds }))
+            .collect(),
+    })
+}
+
+pub fn load_pack_manifest(home: &Path, pack_id: &str) -> Result<CespManifest, (u16, String)> {
+    if !is_safe_pack_id(pack_id) {
+        return Err((400, "invalid pack id".into()));
+    }
+    let pack_dir = sound_packs_root(home).join(pack_id);
+    if !pack_dir.is_dir() {
+        return Err((404, "sound pack not installed".into()));
+    }
+    let manifest_path = pack_dir.join("openpeon.json");
+    if manifest_path.is_file() {
+        let raw = fs::read_to_string(&manifest_path)
+            .map_err(|_| (500, "failed to read pack manifest".into()))?;
+        let mut manifest: CespManifest = serde_json::from_str(&raw)
+            .map_err(|_| (500, "invalid pack manifest".into()))?;
+        // Filter out any missing/unsafe clips so the browser never hits a 404 on a stale entry.
+        for cat in manifest.categories.values_mut() {
+            cat.sounds.retain(|s| {
+                resolve_safe_clip_path(&pack_dir, &s.file).is_ok_and(|(p, _)| p.is_file())
+            });
+        }
+        manifest.categories.retain(|_, cat| !cat.sounds.is_empty());
+        if manifest.categories.is_empty() {
+            return Err((404, "pack has no playable clips".into()));
+        }
+        return Ok(manifest);
+    }
+    build_synthetic_manifest(&pack_dir, pack_id)
+        .ok_or_else(|| (404, "pack has no playable clips".into()))
+}
+
+fn manifest_unique_counts(m: &CespManifest) -> (usize, usize) {
+    let mut files = HashSet::new();
+    let mut cats = 0usize;
+    for (k, c) in &m.categories {
+        let is_alias = (k == "session.start" && m.categories.contains_key("srv.boot"))
+            || (k == "task.acknowledge" && m.categories.contains_key("srv.session.spawn"));
+        if !c.sounds.is_empty() && !is_alias {
+            cats += 1;
+        }
+        for s in &c.sounds {
+            files.insert(s.file.as_str());
+        }
+    }
+    (files.len(), cats)
+}
+
 pub fn list_sound_packs(home: &Path) -> Vec<SoundPackEntry> {
     let root = sound_packs_root(home);
     let mut packs = featured_packs();
@@ -179,16 +325,39 @@ pub fn list_sound_packs(home: &Path) -> Vec<SoundPackEntry> {
             if !is_safe_pack_id(&name) || !item.path().is_dir() {
                 continue;
             }
+            let Ok(manifest) = load_pack_manifest(home, &name) else {
+                continue;
+            };
+            let (clip_cnt, cat_cnt) = manifest_unique_counts(&manifest);
             if let Some(&idx) = by_name.get(&name) {
                 packs[idx].installed = true;
+                if clip_cnt > 0 {
+                    packs[idx].sound_count = clip_cnt;
+                }
+                if !manifest.display_name.trim().is_empty() {
+                    packs[idx].display_name = manifest.display_name;
+                }
+                if name == "glados" && clip_cnt >= 60 {
+                    packs[idx].description = format!(
+                        "{clip_cnt} lines · {} situations · Portal 1/2/Co-op & Aperture SRV",
+                        cat_cnt.min(20)
+                    );
+                } else if !manifest.description.trim().is_empty() {
+                    packs[idx].description = manifest.description;
+                }
             } else {
                 by_name.insert(name.clone(), packs.len());
+                let display = if manifest.display_name.trim().is_empty() {
+                    name.clone()
+                } else {
+                    manifest.display_name
+                };
                 packs.push(SoundPackEntry {
-                    display_name: name.clone(),
+                    display_name: display,
                     name,
-                    description: "Custom local pack".into(),
-                    language: String::new(),
-                    sound_count: 0,
+                    description: format!("Custom local pack · {clip_cnt} lines"),
+                    language: manifest.language,
+                    sound_count: clip_cnt,
                     source_repo: String::new(),
                     source_ref: String::new(),
                     source_path: String::new(),
@@ -203,7 +372,17 @@ pub fn list_sound_packs(home: &Path) -> Vec<SoundPackEntry> {
     packs
 }
 
-pub fn serve_pack_clip(home: &Path, pack_id: &str, rel_clip: &str) -> Result<Response<Full<Bytes>>, (u16, String)> {
+pub fn catalog_response(home: &Path) -> SoundPackCatalogResponse {
+    SoundPackCatalogResponse {
+        packs: list_sound_packs(home),
+    }
+}
+
+pub fn serve_pack_clip(
+    home: &Path,
+    pack_id: &str,
+    rel_clip: &str,
+) -> Result<Response<Full<Bytes>>, (u16, String)> {
     if !is_safe_pack_id(pack_id) {
         return Err((400, "invalid pack id".into()));
     }
@@ -213,7 +392,7 @@ pub fn serve_pack_clip(home: &Path, pack_id: &str, rel_clip: &str) -> Result<Res
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ctype)
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::CACHE_CONTROL, "private, max-age=86400")
         .body(Full::new(Bytes::from(data)))
         .unwrap())
 }
@@ -223,7 +402,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sound_packs_validate_paths_and_serve_local_clips() {
+    fn sound_packs_are_srv_focused_and_serve_manifests_and_clips() {
         let tmp = std::env::temp_dir().join(format!("srv-core-sp-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let pack_dir = tmp.join(".config/srv/sound-packs/custom_demo");
@@ -234,8 +413,15 @@ mod tests {
         assert!(resolve_safe_clip_path(&pack_dir, "bad.exe").is_err());
 
         let list = list_sound_packs(&tmp);
-        assert!(list.iter().any(|p| p.name == "peon_ru" && p.featured));
-        assert!(list.iter().any(|p| p.name == "custom_demo" && p.installed && p.is_custom));
+        assert_eq!(list[0].name, "glados");
+        assert!(!list.iter().any(|p| p.name == "peon_ru"));
+        assert!(list
+            .iter()
+            .any(|p| p.name == "custom_demo" && p.installed && p.is_custom));
+
+        let manifest = load_pack_manifest(&tmp, "custom_demo").unwrap();
+        assert_eq!(manifest.name, "custom_demo");
+        assert!(manifest.categories.contains_key("session.start"));
 
         let resp = serve_pack_clip(&tmp, "custom_demo", "hello.wav").unwrap();
         assert_eq!(resp.status(), StatusCode::OK);

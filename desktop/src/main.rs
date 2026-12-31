@@ -5,6 +5,7 @@
 
 mod client;
 mod config;
+mod glados_catalog;
 mod icons;
 mod motion;
 mod music;

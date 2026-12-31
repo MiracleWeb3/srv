@@ -284,43 +284,46 @@ function notice(message) {
   toastTimer = setTimeout(() => { $('notice').textContent = ''; }, 3400);
 }
 
-// ── Apple × Game Liquid Sound Engine (OpenPeon Voice Packs + WebAudio) & Trophy Banner ──
+// ── Apple × Aperture Liquid Sound Engine (GLaDOS Situational Core + WebAudio) & Trophy Banner ──
 const WEB_SOUND_PACKS = [
   { id: 'tahoe-trophy', label: 'Tahoe Trophy',  sub: 'Apple Liquid Glass × PS5 bloom', cat: 'Apple Studio' },
   { id: 'glass',        label: 'Glass',         sub: 'macOS crystal shimmer',          cat: 'Apple Studio' },
   { id: 'marimba',      label: 'Marimba',       sub: 'Warm wooden mallet',             cat: 'Apple Studio' },
   { id: 'tri-tone',     label: 'Tri-Tone',      sub: 'Crisp three-note chime',         cat: 'Apple Studio' },
   { id: 'airy-tap',     label: 'Airy Tap',      sub: 'Soft focus tap',                 cat: 'Apple Studio' },
-  { id: 'cyberpunk',    label: 'Cyberpunk',     sub: 'Neon synth arpeggio',            cat: 'Game Synths' },
-  { id: 'half-life',    label: 'Half-Life HEV', sub: 'HEV suit telemetry',             cat: 'Game Synths' },
-  { id: 'portal',       label: 'Portal',        sub: 'Aperture lab ping',              cat: 'Game Synths' },
-  { id: 'ps-trophy',    label: 'PS Trophy',     sub: 'Major-7th achievement',          cat: 'Game Synths' },
-  { id: 'minecraft-xp', label: 'Minecraft XP',  sub: 'Crystal orb cascade',            cat: 'Game Synths' },
-  { id: 'zelda-rpg',    label: 'Zelda / RPG',   sub: 'Quest clear fanfare',            cat: 'Game Synths' },
-  { id: 'pip-boy',      label: 'Pip-Boy',       sub: 'CRT click & tube chime',         cat: 'Game Synths' },
-  { id: 'retro',        label: 'Arcade 8-Bit',  sub: 'Classic chiptune',               cat: 'Classic' }
+  { id: 'portal',       label: 'Portal',        sub: 'Aperture lab ping',              cat: 'Aperture & Lab' },
+  { id: 'half-life',    label: 'Half-Life HEV', sub: 'HEV suit telemetry',             cat: 'Aperture & Lab' },
+  { id: 'cyberpunk',    label: 'Cyberpunk',     sub: 'Neon synth arpeggio',            cat: 'Aperture & Lab' },
+  { id: 'pip-boy',      label: 'Pip-Boy',       sub: 'CRT click & tube chime',         cat: 'Aperture & Lab' }
 ];
 
 const FEATURED_VOICE_PACKS = [
-  { name: 'peon_ru', display_name: 'Орк-рабочий (Warcraft III · RU)', description: '«Готов вкалывать!», «Чё надо, хозяин?»', language: 'ru' },
-  { name: 'peasant_ru', display_name: 'Крестьянин (Warcraft III · RU)', description: '«Опять работа!», «Дело сделано!»', language: 'ru' },
-  { name: 'acolyte_ru', display_name: 'Послушник (Warcraft III · RU)', description: '«Жизнь за Нер\'зула!»', language: 'ru' },
-  { name: 'arthas_ru', display_name: 'Артас (Warcraft III · RU)', description: 'Рыцарь Смерти — русская озвучка', language: 'ru' },
-  { name: 'peon', display_name: 'Orc Peon (Warcraft III · EN)', description: '"Work, work!", "Job\'s done!"', language: 'en' },
-  { name: 'glados', display_name: 'GLaDOS (Portal)', description: 'Aperture Science deadpan voice lines', language: 'en' },
-  { name: 'hl2', display_name: 'Half-Life 2 (HEV Suit)', description: 'Black Mesa HEV telemetry & alerts', language: 'en' },
-  { name: 'dota2_invoker', display_name: 'Invoker (Dota 2)', description: 'Arcane voice lines & mastery', language: 'en' },
-  { name: 'dota2_axe', display_name: 'Axe (Dota 2)', description: '"Axe says good day, sir!"', language: 'en' },
-  { name: 'dota2_zeus', display_name: 'Zeus (Dota 2)', description: 'Thunder God voice lines & calls', language: 'en' },
-  { name: 'aoe2', display_name: 'Age of Empires II', description: '"Wololo!" & 42 classic RTS taunts', language: 'en' },
-  { name: 'counterstrike', display_name: 'Counter-Strike', description: 'Classic tactical radio calls', language: 'en' },
-  { name: 'gta-san-andreas', display_name: 'GTA San Andreas', description: 'Mission Passed & Grove Street cues', language: 'en' },
-  { name: 'hd2_helldiver', display_name: 'Helldivers 2', description: 'Super Earth squad comms', language: 'en' },
-  { name: 'sc_scv', display_name: 'StarCraft SCV', description: '"SCV good to go, sir!"', language: 'en' },
-  { name: 'ds1-solaire', display_name: 'Solaire (Dark Souls)', description: '"Praise the Sun!"', language: 'en' },
-  { name: 'hal_2001', display_name: 'HAL 9000 (2001)', description: '"I\'m sorry, Dave"', language: 'en' },
-  { name: 'mr_meeseeks', display_name: 'Mr. Meeseeks (Rick & Morty)', description: '"I\'m Mr. Meeseeks, look at me!"', language: 'en' }
+  { name: 'glados',   display_name: 'GLaDOS · Aperture Science Core', description: '166+ Portal 1/2/Co-op & Aperture SRV lines across 20 situations', language: 'en' },
+  { name: 'hl2',      display_name: 'Half-Life 2 · HEV Suit',         description: 'Black Mesa HEV Mark IV telemetry & hazard alerts', language: 'en' },
+  { name: 'hal_2001', display_name: 'HAL 9000 · Discovery Core',      description: 'Calm, clinical mainframe AI alerts', language: 'en' },
+  { name: 'muthur',   display_name: 'MU/TH/UR 6000 · Nostromo',       description: 'Industrial mainframe terminal chimes & telemetry', language: 'en' }
 ];
+
+const VOICE_CUE_CATEGORIES = {
+  boot:          ['srv.boot', 'session.start'],
+  boot_night:    ['srv.boot.night', 'srv.boot', 'session.start'],
+  idle_return:   ['srv.idle.return', 'srv.boot', 'session.start'],
+  spawn:         ['srv.session.spawn', 'task.acknowledge', 'session.start'],
+  fleet:         ['srv.fleet.launch', 'srv.session.spawn', 'session.start'],
+  done_quick:    ['srv.done.quick', 'task.complete', 'task.acknowledge'],
+  completed:     ['task.complete', 'srv.done.quick', 'task.acknowledge'],
+  done_marathon: ['srv.done.marathon', 'task.complete'],
+  done_streak:   ['srv.done.streak', 'srv.done.marathon', 'task.complete'],
+  question:      ['input.required', 'srv.approval', 'session.start'],
+  approval:      ['srv.approval', 'input.required'],
+  waiting_nudge: ['srv.waiting.nudge', 'input.required'],
+  quota:         ['resource.limit', 'task.error'],
+  error:         ['task.error', 'resource.limit'],
+  error_streak:  ['srv.error.streak', 'task.error', 'user.spam'],
+  exited:        ['srv.session.exited', 'task.error'],
+  rage:          ['user.spam', 'srv.error.streak', 'task.error'],
+  update_ready:  ['srv.update.ready', 'task.complete', 'session.start']
+};
 
 let webAudioCtx = null;
 let notifBannerTimer = null;
@@ -328,7 +331,7 @@ let notifBannerHover = false;
 let notifBannerTouchY = null;
 let voiceCatalogCache = null;
 const voiceManifestCache = new Map();
-const voiceLastPlayed = new Map();
+const voiceShuffleBags = new Map();
 let webCompletionStreak = 0;
 let webLastCompletionAt = 0;
 let activeVoiceAudio = null;
@@ -402,13 +405,9 @@ async function loadVoiceManifest(packId) {
   return null;
 }
 
-function pickVoiceClipFromManifest(packId, manifest, kind) {
+function pickVoiceClipFromManifest(packId, manifest, cueOrKind) {
   if (!manifest?.categories) return null;
-  const order = kind === 'question'
-    ? ['input.required', 'session.start', 'task.acknowledge']
-    : kind === 'error'
-      ? ['task.error', 'resource.limit', 'user.spam']
-      : ['task.complete', 'task.acknowledge', 'session.start'];
+  const order = VOICE_CUE_CATEGORIES[cueOrKind] || VOICE_CUE_CATEGORIES.completed;
   let chosenCat = null;
   let sounds = [];
   for (const cat of order) {
@@ -429,18 +428,40 @@ function pickVoiceClipFromManifest(packId, manifest, kind) {
     }
   }
   if (!sounds.length) return null;
-  const histKey = packId + ':' + (chosenCat || 'any');
-  const prev = voiceLastPlayed.get(histKey);
-  const pool = sounds.length > 1 ? sounds.filter(s => s.file !== prev) : sounds;
-  const pick = (pool.length ? pool : sounds)[Math.floor(Math.random() * (pool.length ? pool.length : sounds.length))];
-  voiceLastPlayed.set(histKey, pick.file);
-  return pick;
+  // True Fisher-Yates shuffle-bag deck: exhausts every clip in the category before repeating.
+  const bagKey = packId + ':' + (chosenCat || 'any');
+  let bag = voiceShuffleBags.get(bagKey);
+  if (!bag) {
+    bag = { deck: [], lastFile: null };
+    voiceShuffleBags.set(bagKey, bag);
+  }
+  const validFiles = new Set(sounds.map(s => s.file));
+  bag.deck = bag.deck.filter(f => validFiles.has(f));
+  if (!bag.deck.length) {
+    const fresh = sounds.map(s => s.file);
+    for (let i = fresh.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [fresh[i], fresh[j]] = [fresh[j], fresh[i]];
+    }
+    if (fresh.length > 1 && fresh[fresh.length - 1] === bag.lastFile) {
+      [fresh[0], fresh[fresh.length - 1]] = [fresh[fresh.length - 1], fresh[0]];
+    }
+    bag.deck = fresh;
+  }
+  const chosenFile = bag.deck.pop();
+  bag.lastFile = chosenFile;
+  return sounds.find(s => s.file === chosenFile) || sounds[0];
 }
 
-async function playVoicePackClip(packId, kind = 'completed') {
+async function playVoicePackClip(packId, cueOrKind = 'completed') {
+  const fallbackKind = (cueOrKind === 'question' || cueOrKind === 'approval' || cueOrKind === 'waiting_nudge')
+    ? 'question'
+    : (cueOrKind === 'error' || cueOrKind === 'error_streak' || cueOrKind === 'quota' || cueOrKind === 'exited' || cueOrKind === 'rage')
+      ? 'error'
+      : 'completed';
   try {
     const manifest = await loadVoiceManifest(packId);
-    const clip = pickVoiceClipFromManifest(packId, manifest, kind);
+    const clip = pickVoiceClipFromManifest(packId, manifest, cueOrKind);
     if (!clip?.file) return null;
     const rel = String(clip.file).split('/').map(encodeURIComponent).join('/');
     const audioUrl = new URL(apiPrefix() + 'sound-packs/audio/' + encodeURIComponent(packId) + '/' + rel, base).toString();
@@ -450,18 +471,18 @@ async function playVoicePackClip(packId, kind = 'completed') {
     const audio = new Audio(audioUrl);
     audio.volume = 0.88;
     activeVoiceAudio = audio;
-    audio.play().catch(() => playWebSound(kind, 'tahoe-trophy'));
+    audio.play().catch(() => playWebSound(fallbackKind, 'tahoe-trophy'));
     return clip.label || null;
   } catch {
-    playWebSound(kind, 'tahoe-trophy');
+    playWebSound(fallbackKind, 'tahoe-trophy');
     return null;
   }
 }
 
 // Each voice: [startSec, durSec, freqStart, freqEnd, gain, waveType]
 function webSoundNotes(preset, kind) {
-  const q = kind === 'question';
-  const e = kind === 'error';
+  const q = kind === 'question' || kind === 'approval' || kind === 'waiting_nudge';
+  const e = kind === 'error' || kind === 'error_streak' || kind === 'quota' || kind === 'exited' || kind === 'rage';
   switch (preset) {
     case 'tahoe-trophy':
       return q ? [[0, .20, 440, 440, .14, 'triangle'], [0, .16, 784, 880, .22, 'sine'], [.085, .30, 1318.5, 1318.5, .24, 'sine'], [.11, .34, 1760, 1760, .14, 'sine']]
@@ -658,6 +679,24 @@ function markSessionUserInput(id) {
   if (tr) tr.lastUserInputAt = Date.now();
 }
 
+function classifyWebVoiceCue(session, kind, elapsedSecs, streak) {
+  const preview = String(session?.preview || '').toLowerCase();
+  if (kind === 'question') {
+    if (/(approv|permission|allow|confirm|proceed\?|sudo|password|подтверд|разреш)/.test(preview)) {
+      return 'approval';
+    }
+    return 'question';
+  }
+  if (kind === 'error') {
+    if (/(rate limit|quota|429|overloaded|too many requests)/.test(preview)) return 'quota';
+    return 'error';
+  }
+  if (streak >= 3) return 'done_streak';
+  if (elapsedSecs >= 120) return 'done_marathon';
+  if (elapsedSecs > 0 && elapsedSecs < 20) return 'done_quick';
+  return 'completed';
+}
+
 function triggerSessionAlert(session, kind, elapsedSecs = 0) {
   if (!session || session.worker) return;
   if (session.shell || String(session.agent || '').toLowerCase() === 'shell') return;
@@ -679,7 +718,8 @@ function triggerSessionAlert(session, kind, elapsedSecs = 0) {
   if (prefs('vibrate', false) && (now - webLastSoundAt < 100 || !webNotifySoundEnabled())) {
     navigator.vibrate?.(kind === 'question' ? [18, 35, 24] : kind === 'error' ? [45, 35, 45] : 38);
   }
-  const playPromise = canPlayAudio ? playWebSound(kind, null, streakStep) : Promise.resolve(null);
+  const voiceCue = classifyWebVoiceCue(session, kind, elapsedSecs, streak);
+  const playPromise = canPlayAudio ? playWebSound(voiceCue, null, streakStep) : Promise.resolve(null);
   if (prefs('notifyBanner', true)) {
     Promise.resolve(playPromise).then(quote => {
       showNotifBanner({ session, kind, voiceQuote: quote || '', elapsedSecs, streak });
@@ -3370,70 +3410,44 @@ function settings(opts = {}) {
 
   let soundPackRow = null;
   let bannerStyleRow = null;
-  let voiceSearchQuery = '';
   const openSoundPackPicker = () => {
     const groups = [];
     const curPack = prefs('soundPreset', 'tahoe-trophy');
     const catalog = Array.isArray(voiceCatalogCache) && voiceCatalogCache.length ? voiceCatalogCache : FEATURED_VOICE_PACKS;
-    const q = voiceSearchQuery.trim().toLowerCase();
-    const filteredVoice = q
-      ? catalog.filter(p => {
-          const hay = [p.name, p.display_name, p.description, p.language, ...(p.tags || [])].join(' ').toLowerCase();
-          return q.split(/\s+/).every(t => hay.includes(t));
-        }).slice(0, 24)
-      : catalog.slice(0, 16);
 
-    const searchInput = el('input', {
-      type: 'search',
-      className: 'voice-pack-search',
-      value: voiceSearchQuery,
-      placeholder: `Search ${catalog.length} voice packs (warcraft, peon, glados, dota, ru…)`,
-      oninput: e => {
-        voiceSearchQuery = e.target.value;
-        openSoundPackPicker();
-        requestAnimationFrame(() => {
-          const inp = dialog.querySelector('.voice-pack-search');
-          if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
-        });
-      }
-    });
-    const voiceRows = [
-      el('div', { className: 'voice-pack-search-row' }, searchInput),
-      ...filteredVoice.map(p => {
-        const key = 'pack:' + p.name;
-        const selected = curPack === key;
-        const langTag = p.language ? String(p.language).toUpperCase() : '';
-        const statusTag = selected ? 'Active' : (p.installed ? 'Ready' : (langTag || 'Install'));
-        const rowEl = makeSheetRow(
-          selected ? 'check' : 'bell',
-          p.display_name || p.name,
-          async () => {
-            save('soundPreset', key);
-            const hintEl = soundPackRow?.querySelector('.sheet-row-hint');
-            if (hintEl) hintEl.textContent = p.display_name || p.name;
-            notice('Loading ' + (p.display_name || p.name) + '…');
-            const quote = await playVoicePackClip(p.name, 'completed');
-            if (quote) notice((p.display_name || p.name) + ': “' + quote + '”');
-            openSoundPackPicker();
-          },
-          { hint: statusTag, selected, chevron: false }
-        );
-        if (p.description) {
-          const lbl = rowEl.querySelector('.sheet-row-label');
-          if (lbl) {
-            const stack = el('span', { className: 'sheet-row-stack' },
-              el('span', { className: 'sheet-row-title' }, p.display_name || p.name),
-              el('span', { className: 'sheet-row-sub' }, p.description)
-            );
-            lbl.replaceWith(stack);
-          }
+    const voiceRows = catalog.map(p => {
+      const key = 'pack:' + p.name;
+      const selected = curPack === key;
+      const statusTag = selected ? 'Active' : (p.installed ? (p.sound_count ? `${p.sound_count} lines` : 'Ready') : 'Install');
+      const rowEl = makeSheetRow(
+        selected ? 'check' : 'bell',
+        p.display_name || p.name,
+        async () => {
+          save('soundPreset', key);
+          const hintEl = soundPackRow?.querySelector('.sheet-row-hint');
+          if (hintEl) hintEl.textContent = p.display_name || p.name;
+          notice('Loading ' + (p.display_name || p.name) + '…');
+          const quote = await playVoicePackClip(p.name, 'boot');
+          if (quote) notice((p.display_name || p.name) + ': “' + quote + '”');
+          openSoundPackPicker();
+        },
+        { hint: statusTag, selected, chevron: false }
+      );
+      if (p.description) {
+        const lbl = rowEl.querySelector('.sheet-row-label');
+        if (lbl) {
+          const stack = el('span', { className: 'sheet-row-stack' },
+            el('span', { className: 'sheet-row-title' }, p.display_name || p.name),
+            el('span', { className: 'sheet-row-sub' }, p.description)
+          );
+          lbl.replaceWith(stack);
         }
-        return rowEl;
-      })
-    ];
-    groups.push(makeSheetGroup(`Game & Media Voice Packs (${catalog.length})`, voiceRows));
+      }
+      return rowEl;
+    });
+    groups.push(makeSheetGroup('SRV Facility Announcer', voiceRows));
 
-    for (const cat of ['Apple Studio', 'Game Synths', 'Classic']) {
+    for (const cat of ['Apple Studio', 'Aperture & Lab']) {
       const catRows = WEB_SOUND_PACKS.filter(p => p.cat === cat).map(p =>
         makeSheetRow(
           p.id === curPack ? 'check' : 'bell',
@@ -3450,12 +3464,20 @@ function settings(opts = {}) {
       );
       groups.push(makeSheetGroup(cat, catRows));
     }
-    groups.push(makeSheetGroup('Audition', [
-      makeSheetRow('bell', 'Preview Question', () => playWebSound('question')),
-      makeSheetRow('check', 'Preview Done', () => playWebSound('completed')),
+    const auditionCue = async (cue, label) => {
+      const quote = await playWebSound(cue);
+      if (quote) notice(`${label}: “${quote}”`);
+    };
+    groups.push(makeSheetGroup('Situations Audition', [
+      makeSheetRow('bell', 'Preview Boot', () => auditionCue('boot', 'Boot')),
+      makeSheetRow('check', 'Preview Done', () => auditionCue('completed', 'Done')),
+      makeSheetRow('bolt', 'Preview Marathon', () => auditionCue('done_marathon', 'Marathon')),
+      makeSheetRow('bell', 'Preview Approval', () => auditionCue('approval', 'Approval')),
+      makeSheetRow('bell', 'Preview Quota / 429', () => auditionCue('quota', 'Quota')),
+      makeSheetRow('bell', 'Preview Error Streak', () => auditionCue('error_streak', 'Error Streak')),
       makeSheetRow('bolt', 'Test Liquid Trophy Banner', async () => {
         dialog.close();
-        const quote = webNotifySoundEnabled() ? await playWebSound('question') : null;
+        const quote = webNotifySoundEnabled() ? await playWebSound('approval') : null;
         showNotifBanner({
           kind: 'question',
           agent: current()?.agent || 'claude',
@@ -3469,7 +3491,7 @@ function settings(opts = {}) {
     pane('Alert Sound', groups, 'sound-packs');
     if (!voiceCatalogCache) {
       fetchVoiceCatalog(false).then(list => {
-        if (list.length > FEATURED_VOICE_PACKS.length && dialog.open && dialog.dataset.pane === 'sound-packs') {
+        if (Array.isArray(list) && list.length && dialog.open && dialog.dataset.pane === 'sound-packs') {
           openSoundPackPicker();
         }
       });

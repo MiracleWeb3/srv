@@ -687,6 +687,13 @@ impl GatewayState {
                 return Some(b.clone());
             }
         }
+        // Serve shared Aperture/facility sound packs from owner_upstream so all authenticated
+        // web/mobile viewers can stream the server's installed GLaDOS pack seamlessly.
+        if route == "sound-packs" || route.starts_with("sound-packs/") {
+            if let Some(o) = &self.cfg.owner_upstream {
+                return Some(o.clone());
+            }
+        }
         match viewer {
             Viewer::RootOwner { .. } | Viewer::FullAccessGrant { .. } => self
                 .cfg
@@ -1305,6 +1312,48 @@ pub async fn handle_request(
             return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
         }
         return Ok(json_resp(StatusCode::OK, &read_system_stats_cached()));
+    }
+
+    // 6a. Direct CSP-safe Aperture/Facility sound-pack serving (zero upstream hop & works across
+    // gateway-only reloads without restarting PTY workers; falls through to upstream when missing).
+    if method == Method::GET && (route == "sound-packs" || route.starts_with("sound-packs/")) {
+        let gw_home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let sp_parts: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
+        match sp_parts.as_slice() {
+            ["sound-packs"] => {
+                return Ok(json_resp(
+                    StatusCode::OK,
+                    &crate::sound_packs::list_sound_packs(&gw_home),
+                ));
+            }
+            ["sound-packs", "catalog"] => {
+                return Ok(json_resp(
+                    StatusCode::OK,
+                    &crate::sound_packs::catalog_response(&gw_home),
+                ));
+            }
+            ["sound-packs", "pack", pack_id] => {
+                if let Ok(manifest) = crate::sound_packs::load_pack_manifest(&gw_home, pack_id) {
+                    return Ok(json_resp(StatusCode::OK, &manifest));
+                }
+            }
+            ["sound-packs", "audio", pack_id, rest @ ..] if !rest.is_empty() => {
+                let rel = rest.join("/");
+                if let Ok(resp) = crate::sound_packs::serve_pack_clip(&gw_home, pack_id, &rel) {
+                    return Ok(add_security_headers(resp));
+                }
+            }
+            ["sound-packs", pack_id, "clip", rest @ ..] if !rest.is_empty() => {
+                let rel = rest.join("/");
+                if let Ok(resp) = crate::sound_packs::serve_pack_clip(&gw_home, pack_id, &rel) {
+                    return Ok(add_security_headers(resp));
+                }
+            }
+            _ => {}
+        }
     }
 
     // 6b. Live RFC 6455 `/api/events` WebSocket push with instant grant/device live retirement!

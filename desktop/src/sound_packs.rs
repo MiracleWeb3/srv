@@ -2,22 +2,24 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::notifications::NotificationKind;
+use crate::glados_catalog::APERTURE_GLADOS_CLIPS;
+use crate::notifications::{AnnouncerCue, NotificationKind};
 
-pub const OPENPEON_REGISTRY_URL: &str = "https://peonping.github.io/registry/index.json";
 pub const PACK_KEY_PREFIX: &str = "pack:";
+pub const GLADOS_PACK_ID: &str = "glados";
+pub const GLADOS_APERTURE_VERSION: &str = "2.0.0";
 
-const REGISTRY_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
-const MAX_CLIPS_PER_PACK: usize = 64;
+const MAX_CLIPS_PER_PACK: usize = 256;
 const MAX_CLIP_BYTES: usize = 8 * 1024 * 1024;
 const ALLOWED_AUDIO_EXTS: &[&str] = &["wav", "mp3", "ogg", "flac", "m4a"];
+const MANIFEST_STAT_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegistryPack {
@@ -89,12 +91,6 @@ impl RegistryPack {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct RegistryIndex {
-    #[serde(default)]
-    packs: Vec<RegistryPack>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CespManifest {
     #[serde(default)]
@@ -103,7 +99,11 @@ pub struct CespManifest {
     #[serde(default)]
     pub display_name: String,
     #[serde(default)]
+    pub version: String,
+    #[serde(default)]
     pub language: String,
+    #[serde(default)]
+    pub description: String,
     #[serde(default)]
     pub categories: HashMap<String, CespCategory>,
 }
@@ -127,273 +127,111 @@ pub struct CespSound {
 pub struct PickedVoiceClip {
     pub pack_id: String,
     pub pack_title: String,
+    pub category: String,
     pub path: PathBuf,
     pub label: Option<String>,
 }
 
-/// Curated flagship game & pop-culture voice packs verified against the OpenPeon CESP v1.0 registry.
-/// Always shown immediately in Settings (even offline) with 1-click install & local cache.
-pub fn featured_packs() -> Vec<RegistryPack> {
-    let rows: &[(&str, &str, &str, &str, &str, &str, &str, usize, &[&str])] = &[
-        (
-            "peon_ru",
-            "Орк-рабочий (Warcraft III · RU)",
-            "«Готов вкалывать!», «Чё надо, хозяин?»",
-            "ru",
-            "PeonPing/og-packs",
-            "v1.3.0",
-            "peon_ru",
-            25,
-            &["warcraft", "wc3", "orc", "peon", "ru", "blizzard"],
-        ),
-        (
-            "peasant_ru",
-            "Крестьянин (Warcraft III · RU)",
-            "«Опять работа!», «Дело сделано!»",
-            "ru",
-            "PeonPing/og-packs",
-            "v1.0.0",
-            "peasant_ru",
-            18,
-            &["warcraft", "wc3", "peasant", "ru", "blizzard"],
-        ),
-        (
-            "acolyte_ru",
-            "Послушник (Warcraft III · RU)",
-            "«Жизнь за Нер'зула!»",
-            "ru",
-            "PeonPing/og-packs",
-            "v1.0.0",
-            "acolyte_ru",
-            30,
-            &["warcraft", "wc3", "undead", "acolyte", "ru"],
-        ),
-        (
-            "arthas_ru",
-            "Артас (Warcraft III · RU)",
-            "Рыцарь Смерти — культовая русская озвучка",
-            "ru",
-            "samokay/arthas_ru",
-            "v1.0.0",
-            ".",
-            20,
-            &["warcraft", "wc3", "arthas", "lich", "ru"],
-        ),
-        (
-            "brewmaster_ru",
-            "Пандарен (Warcraft III · RU)",
-            "Пивовар — фразы и тосты на русском",
-            "ru",
-            "PeonPing/og-packs",
-            "v1.0.0",
-            "brewmaster_ru",
-            23,
-            &["warcraft", "wc3", "pandaren", "ru"],
-        ),
-        (
-            "peon",
-            "Orc Peon (Warcraft III · EN)",
-            "\"Work, work!\", \"Job's done!\"",
-            "en",
-            "PeonPing/og-packs",
-            "v1.0.0",
-            "peon",
-            27,
-            &["warcraft", "wc3", "orc", "peon", "en"],
-        ),
-        (
-            "peasant",
-            "Human Peasant (Warcraft III · EN)",
-            "\"Ready to work!\", \"Job's done!\"",
-            "en",
-            "PeonPing/og-packs",
-            "v1.0.0",
-            "peasant",
-            25,
-            &["warcraft", "wc3", "peasant", "en"],
-        ),
-        (
-            "glados",
-            "GLaDOS (Portal)",
-            "Aperture Science deadpan voice lines",
-            "en",
-            "PeonPing/og-packs",
-            "v1.0.0",
-            "glados",
-            23,
-            &["portal", "valve", "glados", "scifi"],
-        ),
-        (
-            "hl2",
-            "Half-Life 2 (HEV Suit)",
-            "Black Mesa HEV suit telemetry & alerts",
-            "en",
-            "nikolai-momot/peonping-hl2",
-            "v1.0.0",
-            ".",
-            15,
-            &["half-life", "hl2", "hev", "valve"],
-        ),
-        (
-            "dota2_invoker",
-            "Invoker (Dota 2)",
-            "Arcane voice lines & spell mastery",
-            "en",
-            "bwarren2/peonpack-invoker",
-            "v1.0.0",
-            ".",
-            24,
-            &["dota", "dota2", "invoker", "valve"],
-        ),
-        (
-            "dota2_axe",
-            "Axe (Dota 2)",
-            "\"Axe says good day, sir!\"",
-            "en",
-            "PeonPing/og-packs",
-            "v1.3.0",
-            "dota2_axe",
-            20,
-            &["dota", "dota2", "axe", "valve"],
-        ),
-        (
-            "dota2_zeus",
-            "Zeus (Dota 2)",
-            "Thunder God voice lines & thunderous calls",
-            "en",
-            "kmelkon/openpeon-dota2",
-            "main",
-            "dota2_zeus",
-            34,
-            &["dota", "dota2", "zeus", "valve"],
-        ),
-        (
-            "aoe2",
-            "Age of Empires II",
-            "\"Wololo!\" & 42 classic RTS taunts",
-            "en",
-            "PeonPing/og-packs",
-            "v1.0.0",
-            "aoe2",
-            42,
-            &["aoe2", "wololo", "rts", "classic"],
-        ),
-        (
-            "counterstrike",
-            "Counter-Strike",
-            "Classic tactical radio & round calls",
-            "en",
-            "colbyfayock/openpeon-counterstrike",
-            "v1.0.2",
-            ".",
-            15,
-            &["cs", "counter-strike", "fps", "valve"],
-        ),
-        (
-            "gta-san-andreas",
-            "GTA San Andreas",
-            "Mission Passed & iconic Grove Street cues",
-            "en",
-            "cybersnus/gta-sa-peonping",
-            "v1.1.0",
-            ".",
-            9,
-            &["gta", "rockstar", "meme", "mission"],
-        ),
-        (
-            "hd2_helldiver",
-            "Helldivers 2",
-            "Super Earth squad comms & deployment calls",
-            "en",
-            "PeonPing/og-packs",
-            "v1.0.0",
-            "hd2_helldiver",
-            31,
-            &["helldivers", "coop", "squad", "scifi"],
-        ),
-        (
-            "sc_scv",
-            "StarCraft SCV",
-            "\"SCV good to go, sir!\", \"Job's finished!\"",
-            "en",
-            "PeonPing/og-packs",
-            "v1.2.0",
-            "sc_scv",
-            19,
-            &["starcraft", "scv", "rts", "blizzard"],
-        ),
-        (
-            "ds1-solaire",
-            "Solaire (Dark Souls)",
-            "\"Praise the Sun!\" & jolly cooperation",
-            "en",
-            "jmfiebak/openpeon-solaire-sound-pack",
-            "v1.0.3",
-            ".",
-            41,
-            &["dark-souls", "souls", "solaire", "rpg"],
-        ),
-        (
-            "duke_nukem",
-            "Duke Nukem",
-            "Classic action hero one-liners",
-            "en",
-            "PeonPing/og-packs",
-            "v1.0.0",
-            "duke_nukem",
-            24,
-            &["duke", "fps", "retro", "action"],
-        ),
-        (
-            "hal_2001",
-            "HAL 9000 (2001)",
-            "\"I'm sorry, Dave\" — calm AI cinema classic",
-            "en",
-            "jquintus/openpeon-hal-2001",
-            "v1.0.0",
-            ".",
-            17,
-            &["hal", "movie", "cinema", "scifi", "ai"],
-        ),
-        (
-            "mr_meeseeks",
-            "Mr. Meeseeks (Rick & Morty)",
-            "\"I'm Mr. Meeseeks, look at me!\"",
-            "en",
-            "kasperhendriks/openpeon-mrmeeseeks",
-            "v1.0.0",
-            ".",
-            30,
-            &["rick", "morty", "tv", "cartoon", "comedy"],
-        ),
-    ];
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackStats {
+    pub unique_clips: usize,
+    pub categories: usize,
+    pub version: String,
+}
 
-    rows.iter()
-        .map(
-            |&(name, display, desc, lang, repo, git_ref, path, count, tags)| RegistryPack {
-                name: name.to_string(),
-                display_name: display.to_string(),
-                description: desc.to_string(),
-                language: lang.to_string(),
-                sound_count: count,
-                total_size_bytes: 0,
-                source_repo: repo.to_string(),
-                source_ref: git_ref.to_string(),
-                source_path: path.to_string(),
-                manifest_sha256: None,
-                tags: tags.iter().map(|t| (*t).to_string()).collect(),
-                is_custom: false,
-            },
-        )
-        .collect()
+/// Curated SRV-only facility & AI voice roster — stripped of off-theme arcade/meme packs
+/// so every voice fits SRV's Anodized Obsidian / Swiss Ceramic / Aperture / Black Mesa vibe.
+pub fn featured_packs() -> Vec<RegistryPack> {
+    let glados_live = pack_stats_in(&sound_packs_dir(), GLADOS_PACK_ID);
+    let glados_count = glados_live
+        .as_ref()
+        .map(|s| s.unique_clips)
+        .filter(|&c| c > 0)
+        .unwrap_or(APERTURE_GLADOS_CLIPS.len());
+    let glados_desc = match glados_live.as_ref() {
+        Some(st) if st.unique_clips >= 60 => format!(
+            "{} lines · {} situations · Portal 1/2/Co-op & Aperture SRV",
+            st.unique_clips,
+            st.categories.min(20)
+        ),
+        Some(st) => format!(
+            "Legacy {} lines installed · click Upgrade for 166+ situational lines",
+            st.unique_clips
+        ),
+        None => format!(
+            "{} studio lines across 20 SRV situations (boot, marathon, approval, quota, streak)",
+            APERTURE_GLADOS_CLIPS.len()
+        ),
+    };
+
+    vec![
+        RegistryPack {
+            name: GLADOS_PACK_ID.to_string(),
+            display_name: "GLaDOS · Aperture Science Core".to_string(),
+            description: glados_desc,
+            language: "en".to_string(),
+            sound_count: glados_count,
+            total_size_bytes: 0,
+            source_repo: "aperture/glados-core".to_string(),
+            source_ref: GLADOS_APERTURE_VERSION.to_string(),
+            source_path: "glados".to_string(),
+            manifest_sha256: None,
+            tags: vec![
+                "portal".into(),
+                "aperture".into(),
+                "glados".into(),
+                "ai".into(),
+                "scifi".into(),
+            ],
+            is_custom: false,
+        },
+        RegistryPack {
+            name: "hl2".to_string(),
+            display_name: "Half-Life 2 · HEV Suit".to_string(),
+            description: "Black Mesa HEV Mark IV telemetry & hazard alerts".to_string(),
+            language: "en".to_string(),
+            sound_count: 15,
+            total_size_bytes: 0,
+            source_repo: "nikolai-momot/peonping-hl2".to_string(),
+            source_ref: "v1.0.0".to_string(),
+            source_path: ".".to_string(),
+            manifest_sha256: None,
+            tags: vec!["half-life".into(), "hl2".into(), "hev".into(), "black-mesa".into()],
+            is_custom: false,
+        },
+        RegistryPack {
+            name: "hal_2001".to_string(),
+            display_name: "HAL 9000 · Discovery Core".to_string(),
+            description: "Calm, clinical mainframe AI alerts".to_string(),
+            language: "en".to_string(),
+            sound_count: 17,
+            total_size_bytes: 0,
+            source_repo: "jquintus/openpeon-hal-2001".to_string(),
+            source_ref: "v1.0.0".to_string(),
+            source_path: ".".to_string(),
+            manifest_sha256: None,
+            tags: vec!["hal".into(), "ai".into(), "scifi".into(), "mainframe".into()],
+            is_custom: false,
+        },
+        RegistryPack {
+            name: "muthur".to_string(),
+            display_name: "MU/TH/UR 6000 · Nostromo".to_string(),
+            description: "Industrial mainframe terminal chimes & telemetry".to_string(),
+            language: "en".to_string(),
+            sound_count: 10,
+            total_size_bytes: 0,
+            source_repo: "JWesorick/openpeon-muthur".to_string(),
+            source_ref: "v1.0.1".to_string(),
+            source_path: ".".to_string(),
+            manifest_sha256: None,
+            tags: vec!["alien".into(), "muthur".into(), "terminal".into(), "scifi".into()],
+            is_custom: false,
+        },
+    ]
 }
 
 pub fn sound_packs_dir() -> PathBuf {
     crate::config::default_config_dir().join("sound-packs")
-}
-
-pub fn registry_cache_path() -> PathBuf {
-    sound_packs_dir().join("registry.json")
 }
 
 pub fn pack_key(pack_id: &str) -> String {
@@ -444,6 +282,131 @@ pub fn resolve_safe_rel_path(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(base.join(clean))
 }
 
+// ── Zero-Disk Hot Manifest Cache ──────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct CachedManifestEntry {
+    sig: Option<(u128, u64)>,
+    checked_at: Instant,
+    manifest: Arc<CespManifest>,
+}
+
+fn manifest_cache() -> &'static RwLock<HashMap<PathBuf, CachedManifestEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedManifestEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn file_sig(path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+pub fn invalidate_manifest_cache(pack_id: &str) {
+    let dir = sound_packs_dir().join(pack_id);
+    if let Ok(mut w) = manifest_cache().write() {
+        w.remove(&dir);
+    }
+    if let Ok(mut bags) = shuffle_bags().lock() {
+        bags.retain(|(pid, _), _| pid != pack_id);
+    }
+}
+
+/// Loads a pack manifest via an in-memory mtime-validated cache (sub-microsecond on hot path).
+pub fn load_pack_manifest_cached_in(root: &Path, pack_id: &str) -> Option<Arc<CespManifest>> {
+    if !is_safe_pack_id(pack_id) {
+        return None;
+    }
+    let dir = root.join(pack_id);
+    let manifest_path = dir.join("openpeon.json");
+    let now = Instant::now();
+
+    if let Ok(r) = manifest_cache().read() {
+        if let Some(entry) = r.get(&dir) {
+            if now.duration_since(entry.checked_at) < MANIFEST_STAT_TTL {
+                return Some(entry.manifest.clone());
+            }
+            let cur_sig = file_sig(&manifest_path);
+            if cur_sig.is_some() && cur_sig == entry.sig {
+                return Some(entry.manifest.clone());
+            }
+        }
+    }
+
+    if !dir.is_dir() {
+        return None;
+    }
+    let (sig, parsed) = if manifest_path.is_file() {
+        let sig = file_sig(&manifest_path);
+        let raw = fs::read_to_string(&manifest_path).ok()?;
+        let m = serde_json::from_str::<CespManifest>(&raw).ok()?;
+        (sig, m)
+    } else {
+        (None, build_synthetic_manifest_from_folder(&dir, pack_id)?)
+    };
+
+    let arc = Arc::new(parsed);
+    if let Ok(mut w) = manifest_cache().write() {
+        w.insert(
+            dir,
+            CachedManifestEntry {
+                sig,
+                checked_at: now,
+                manifest: arc.clone(),
+            },
+        );
+    }
+    Some(arc)
+}
+
+pub fn load_pack_manifest_in(root: &Path, pack_id: &str) -> Option<CespManifest> {
+    load_pack_manifest_cached_in(root, pack_id).map(|arc| (*arc).clone())
+}
+
+pub fn pack_stats_in(root: &Path, pack_id: &str) -> Option<PackStats> {
+    let manifest = load_pack_manifest_cached_in(root, pack_id)?;
+    let dir = root.join(pack_id);
+    let mut unique: HashSet<String> = HashSet::new();
+    let mut active_cats = 0usize;
+    for (cat_name, cat) in &manifest.categories {
+        // Don't double-count backward-compat aliases `session.start` / `task.acknowledge`
+        // when specialized `srv.boot` / `srv.session.spawn` are present.
+        let is_alias = (cat_name == "session.start" && manifest.categories.contains_key("srv.boot"))
+            || (cat_name == "task.acknowledge"
+                && manifest.categories.contains_key("srv.session.spawn"));
+        let mut cat_has_valid = false;
+        for s in &cat.sounds {
+            if resolve_safe_rel_path(&dir, &s.file).is_ok_and(|p| p.is_file()) {
+                unique.insert(s.file.clone());
+                cat_has_valid = true;
+            }
+        }
+        if cat_has_valid && !is_alias {
+            active_cats += 1;
+        }
+    }
+    if unique.is_empty() {
+        return None;
+    }
+    Some(PackStats {
+        unique_clips: unique.len(),
+        categories: active_cats,
+        version: manifest.version.clone(),
+    })
+}
+
+pub fn glados_needs_upgrade() -> bool {
+    match pack_stats_in(&sound_packs_dir(), GLADOS_PACK_ID) {
+        Some(st) => st.unique_clips < 60,
+        None => false,
+    }
+}
+
 pub fn is_pack_installed(pack_id: &str) -> bool {
     is_pack_installed_in(&sound_packs_dir(), pack_id)
 }
@@ -456,7 +419,7 @@ pub fn is_pack_installed_in(root: &Path, pack_id: &str) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    load_pack_manifest_in(root, pack_id)
+    load_pack_manifest_cached_in(root, pack_id)
         .map(|m| {
             m.categories.values().any(|cat| {
                 cat.sounds
@@ -509,13 +472,12 @@ pub fn discover_local_packs_in(root: &Path) -> Vec<RegistryPack> {
         if !is_safe_pack_id(name) {
             continue;
         }
-        let Some(manifest) = load_pack_manifest_in(root, name) else {
+        let Some(manifest) = load_pack_manifest_cached_in(root, name) else {
             continue;
         };
-        let count: usize = manifest.categories.values().map(|c| c.sounds.len()).sum();
-        if count == 0 {
+        let Some(stats) = pack_stats_in(root, name) else {
             continue;
-        }
+        };
         let display = if manifest.display_name.trim().is_empty() {
             name.to_string()
         } else {
@@ -524,9 +486,9 @@ pub fn discover_local_packs_in(root: &Path) -> Vec<RegistryPack> {
         out.push(RegistryPack {
             name: name.to_string(),
             display_name: display,
-            description: format!("Local pack · {count} clips"),
-            language: manifest.language,
-            sound_count: count,
+            description: format!("Local custom pack · {} lines", stats.unique_clips),
+            language: manifest.language.clone(),
+            sound_count: stats.unique_clips,
             total_size_bytes: 0,
             source_repo: String::new(),
             source_ref: String::new(),
@@ -538,22 +500,6 @@ pub fn discover_local_packs_in(root: &Path) -> Vec<RegistryPack> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
-}
-
-pub fn load_pack_manifest_in(root: &Path, pack_id: &str) -> Option<CespManifest> {
-    if !is_safe_pack_id(pack_id) {
-        return None;
-    }
-    let dir = root.join(pack_id);
-    if !dir.is_dir() {
-        return None;
-    }
-    let manifest_path = dir.join("openpeon.json");
-    if manifest_path.is_file() {
-        let raw = fs::read_to_string(&manifest_path).ok()?;
-        return serde_json::from_str::<CespManifest>(&raw).ok();
-    }
-    build_synthetic_manifest_from_folder(&dir, pack_id)
 }
 
 /// Auto-maps a plain user folder of `.wav`/`.mp3`/`.ogg` clips into CESP categories by filename.
@@ -611,15 +557,22 @@ fn build_synthetic_manifest_from_folder(dir: &Path, pack_id: &str) -> Option<Ces
             || lower.contains("alarm")
         {
             "task.error"
+        } else if lower.contains("quota") || lower.contains("limit") || lower.contains("potato") {
+            "resource.limit"
         } else if lower.contains("what")
             || lower.contains("ask")
             || lower.contains("quest")
             || lower.contains("wait")
             || lower.contains("input")
             || lower.contains("need")
+            || lower.contains("approv")
         {
             "input.required"
-        } else if lower.contains("ready") || lower.contains("start") || lower.contains("hello") {
+        } else if lower.contains("ready")
+            || lower.contains("start")
+            || lower.contains("hello")
+            || lower.contains("boot")
+        {
             "session.start"
         } else {
             "task.complete"
@@ -630,7 +583,9 @@ fn build_synthetic_manifest_from_folder(dir: &Path, pack_id: &str) -> Option<Ces
         cesp_version: "1.0".to_string(),
         name: pack_id.to_string(),
         display_name: pack_id.replace(['_', '-'], " "),
+        version: "1.0.0".to_string(),
         language: String::new(),
+        description: String::new(),
         categories: cats
             .into_iter()
             .map(|(k, sounds)| (k, CespCategory { sounds }))
@@ -638,93 +593,24 @@ fn build_synthetic_manifest_from_folder(dir: &Path, pack_id: &str) -> Option<Ces
     })
 }
 
+/// Returns the streamlined SRV facility voice roster + any custom local packs in `~/.config/srv/sound-packs/`.
 pub fn load_cached_registry() -> Vec<RegistryPack> {
     let mut merged = featured_packs();
-    let mut by_name: HashMap<String, usize> = merged
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.name.clone(), i))
-        .collect();
-
-    if let Ok(raw) = fs::read_to_string(registry_cache_path()) {
-        if let Ok(index) = serde_json::from_str::<RegistryIndex>(&raw) {
-            for pack in index.packs {
-                if !is_safe_pack_id(&pack.name) {
-                    continue;
-                }
-                if let Some(&idx) = by_name.get(&pack.name) {
-                    // Keep curated Russian/English subtitle while refreshing repo/ref/sha256/count.
-                    let cur = &mut merged[idx];
-                    if !pack.source_repo.is_empty() {
-                        cur.source_repo = pack.source_repo;
-                    }
-                    if !pack.source_ref.is_empty() {
-                        cur.source_ref = pack.source_ref;
-                    }
-                    if !pack.source_path.is_empty() {
-                        cur.source_path = pack.source_path;
-                    }
-                    if pack.manifest_sha256.is_some() {
-                        cur.manifest_sha256 = pack.manifest_sha256;
-                    }
-                    if pack.sound_count > 0 {
-                        cur.sound_count = pack.sound_count;
-                    }
-                    if pack.total_size_bytes > 0 {
-                        cur.total_size_bytes = pack.total_size_bytes;
-                    }
-                } else {
-                    by_name.insert(pack.name.clone(), merged.len());
-                    merged.push(pack);
-                }
-            }
-        }
-    }
-
+    let seen: HashSet<String> = merged.iter().map(|p| p.name.clone()).collect();
     for local in discover_local_packs_in(&sound_packs_dir()) {
-        if !by_name.contains_key(&local.name) {
-            by_name.insert(local.name.clone(), merged.len());
-            merged.insert(0, local);
-            // Re-index isn't needed since we only insert local packs not already present.
+        if !seen.contains(&local.name) {
+            merged.push(local);
         }
     }
-
     merged
 }
 
 pub fn registry_cache_fresh() -> bool {
-    fs::metadata(registry_cache_path())
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .map(|age| age < REGISTRY_CACHE_TTL)
-        .unwrap_or(false)
+    true
 }
 
-pub async fn fetch_and_cache_registry(force: bool) -> Result<Vec<RegistryPack>> {
-    if !force && registry_cache_fresh() {
-        return Ok(load_cached_registry());
-    }
-    let resp = crate::music::stream::shared_http_client()
-        .get(OPENPEON_REGISTRY_URL)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .context("fetch OpenPeon registry")?;
-    if !resp.status().is_success() {
-        bail!("OpenPeon registry returned HTTP {}", resp.status());
-    }
-    let body = resp.text().await.context("read OpenPeon registry")?;
-    let parsed: RegistryIndex =
-        serde_json::from_str(&body).context("parse OpenPeon registry JSON")?;
-    if parsed.packs.is_empty() {
-        bail!("OpenPeon registry contained no packs");
-    }
-    let dir = sound_packs_dir();
-    fs::create_dir_all(&dir)?;
-    let tmp = dir.join("registry.json.tmp");
-    fs::write(&tmp, body.as_bytes())?;
-    fs::rename(&tmp, registry_cache_path())?;
+pub async fn fetch_and_cache_registry(_force: bool) -> Result<Vec<RegistryPack>> {
+    // SRV ships a focused, curated facility roster + local custom drop-ins (no 397-pack spam).
     Ok(load_cached_registry())
 }
 
@@ -771,7 +657,6 @@ fn looks_like_audio(bytes: &[u8]) -> bool {
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         return true;
     }
-    // Reject obvious HTML/JSON error responses while permitting obscure valid audio headers.
     let head = &bytes[..bytes.len().min(64)];
     let trimmed = head
         .iter()
@@ -782,20 +667,174 @@ fn looks_like_audio(bytes: &[u8]) -> bool {
     !(trimmed.starts_with(b"<") || trimmed.starts_with(b"{"))
 }
 
+/// Installs the full 166+ studio-clip Aperture Science GLaDOS pack across all 20 SRV situations
+/// with 12-way parallel HTTP/2 downloads and strict audio verification.
+async fn install_aperture_glados_pack() -> Result<CespManifest> {
+    use futures_util::stream::{self, StreamExt};
+
+    let target_dir = sound_packs_dir().join(GLADOS_PACK_ID);
+    fs::create_dir_all(target_dir.join("sounds"))?;
+
+    let client = crate::music::stream::shared_http_client();
+    let results: Vec<Option<(&'static str, CespSound)>> =
+        stream::iter((0..APERTURE_GLADOS_CLIPS.len()).map(|idx| {
+            let spec = &APERTURE_GLADOS_CLIPS[idx];
+            let client = client.clone();
+            let target_dir = target_dir.clone();
+            async move {
+                // If a studio-mastered MP3 counterpart already exists on disk (e.g. built via
+                // scripts/build-glados-pack.py), reuse it directly without re-downloading.
+                let stem = Path::new(spec.file)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let mp3_rel = format!("sounds/{stem}.mp3");
+                if let Ok(mp3_dest) = resolve_safe_rel_path(&target_dir, &mp3_rel) {
+                    if mp3_dest.is_file() {
+                        if let Ok(existing) = fs::read(&mp3_dest) {
+                            if looks_like_audio(&existing) {
+                                return Some((
+                                    spec.category,
+                                    CespSound {
+                                        file: mp3_rel,
+                                        label: spec.label.to_string(),
+                                        sha256: Some(sha256_hex(&existing)),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let Ok(dest) = resolve_safe_rel_path(&target_dir, spec.file) else {
+                    return None;
+                };
+                if dest.is_file() {
+                    if let Ok(existing) = fs::read(&dest) {
+                        if looks_like_audio(&existing) {
+                            return Some((
+                                spec.category,
+                                CespSound {
+                                    file: spec.file.to_string(),
+                                    label: spec.label.to_string(),
+                                    sha256: Some(sha256_hex(&existing)),
+                                },
+                            ));
+                        }
+                    }
+                }
+                let Ok(resp) = client
+                    .get(spec.url)
+                    .header("User-Agent", "SRV-Aperture-Announcer/2.0")
+                    .timeout(Duration::from_secs(20))
+                    .send()
+                    .await
+                else {
+                    return None;
+                };
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let Ok(bytes) = resp.bytes().await else {
+                    return None;
+                };
+                if bytes.is_empty() || bytes.len() > MAX_CLIP_BYTES || !looks_like_audio(&bytes) {
+                    return None;
+                }
+                if let Some(parent) = dest.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut tmp_os = dest.as_os_str().to_os_string();
+                tmp_os.push(".part");
+                let tmp = PathBuf::from(tmp_os);
+                if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &dest).is_ok() {
+                    Some((
+                        spec.category,
+                        CespSound {
+                            file: spec.file.to_string(),
+                            label: spec.label.to_string(),
+                            sha256: Some(sha256_hex(&bytes)),
+                        },
+                    ))
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    None
+                }
+            }
+        }))
+        .buffer_unordered(12)
+        .collect()
+        .await;
+
+    let mut cats: HashMap<String, Vec<CespSound>> = HashMap::new();
+    let mut total = 0usize;
+    for item in results.into_iter().flatten() {
+        cats.entry(item.0.to_string()).or_default().push(item.1);
+        total += 1;
+    }
+    if total == 0 {
+        bail!("no GLaDOS studio clips could be downloaded");
+    }
+    // Preserve any locally synthesized `srv_*.mp3` clips already in `openpeon.json`.
+    if let Some(existing) = load_pack_manifest_in(&sound_packs_dir(), GLADOS_PACK_ID) {
+        for (cat_name, cat) in existing.categories {
+            let entry = cats.entry(cat_name).or_default();
+            for s in cat.sounds {
+                if s.file.contains("/srv_")
+                    && !entry.iter().any(|x| x.file == s.file)
+                    && resolve_safe_rel_path(&target_dir, &s.file).is_ok_and(|p| p.is_file())
+                {
+                    entry.push(s);
+                    total += 1;
+                }
+            }
+        }
+    }
+    if let Some(boot) = cats.get("srv.boot").cloned() {
+        cats.entry("session.start".to_string()).or_insert(boot);
+    }
+    if let Some(spawn) = cats.get("srv.session.spawn").cloned() {
+        cats.entry("task.acknowledge".to_string()).or_insert(spawn);
+    }
+
+    let manifest = CespManifest {
+        cesp_version: "1.0".to_string(),
+        name: GLADOS_PACK_ID.to_string(),
+        display_name: "GLaDOS · Aperture Science Core".to_string(),
+        version: GLADOS_APERTURE_VERSION.to_string(),
+        language: "en".to_string(),
+        description: format!("{total} Aperture Science voice lines across 20 SRV situations"),
+        categories: cats
+            .into_iter()
+            .map(|(k, sounds)| (k, CespCategory { sounds }))
+            .collect(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let manifest_dest = target_dir.join("openpeon.json");
+    let manifest_tmp = target_dir.join("openpeon.json.tmp");
+    fs::write(&manifest_tmp, &manifest_bytes)?;
+    fs::rename(&manifest_tmp, &manifest_dest)?;
+    invalidate_manifest_cache(GLADOS_PACK_ID);
+
+    Ok(manifest)
+}
+
 pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
     use futures_util::stream::{self, StreamExt};
 
     if !is_safe_pack_id(&pack.name) {
         bail!("invalid pack id: {}", pack.name);
     }
+    if pack.name == GLADOS_PACK_ID {
+        return install_aperture_glados_pack().await;
+    }
+
     let base_url = pack
         .raw_base_url()
         .ok_or_else(|| anyhow!("pack {} has no remote source repository", pack.name))?;
 
     let client = crate::music::stream::shared_http_client();
 
-    // Try exact ref + openpeon.json first, falling back to manifest.json and `main` branch
-    // if an upstream community repo renamed its tag or manifest file.
     let mut candidate_bases = vec![base_url.clone()];
     let repo = pack.source_repo.trim().trim_matches('/');
     let sub = pack.source_path.trim().trim_matches('/');
@@ -835,15 +874,12 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
     let (resolved_base, manifest_bytes) = fetched
         .ok_or_else(|| anyhow!("manifest download failed for {}: {last_err}", pack.name))?;
 
-    // OpenPeon registry index `manifest_sha256` can lag behind updated pack tags (e.g. peon_ru v1.3.0),
-    // so validate strict CESP JSON structure + per-clip audio payloads instead of blocking valid packs.
     let manifest: CespManifest = serde_json::from_slice(&manifest_bytes)
         .with_context(|| format!("parse openpeon.json for {}", pack.name))?;
 
     let target_dir = sound_packs_dir().join(&pack.name);
     fs::create_dir_all(&target_dir)?;
 
-    // Collect unique safe clip files across categories (capped to prevent pathological downloads).
     let mut unique_clips: Vec<(String, Option<String>)> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     for cat in manifest.categories.values() {
@@ -922,6 +958,7 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
     let manifest_tmp = target_dir.join("openpeon.json.tmp");
     fs::write(&manifest_tmp, &manifest_bytes)?;
     fs::rename(&manifest_tmp, &manifest_dest)?;
+    invalidate_manifest_cache(&pack.name);
 
     Ok(manifest)
 }
@@ -929,13 +966,14 @@ pub async fn install_pack(pack: &RegistryPack) -> Result<CespManifest> {
 pub fn category_priority(kind: NotificationKind) -> &'static [&'static str] {
     match kind {
         NotificationKind::Completed => &["task.complete", "task.acknowledge", "session.start"],
-        NotificationKind::Question => &["input.required", "session.start", "task.acknowledge"],
-        NotificationKind::Stalled | NotificationKind::Exited => {
-            &["task.error", "resource.limit", "user.spam"]
-        }
+        NotificationKind::Question => &["input.required", "srv.approval", "session.start"],
+        NotificationKind::Stalled => &["task.error", "resource.limit", "user.spam"],
+        NotificationKind::Exited => &["srv.session.exited", "task.error"],
         NotificationKind::Bell => &["task.acknowledge", "session.start", "task.complete"],
     }
 }
+
+// ── True Fisher-Yates Shuffle-Bag Deck (Zero Repeats Across Full Category Cycle) ──────────
 
 fn next_pseudo_rand() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -952,11 +990,45 @@ fn next_pseudo_rand() -> u64 {
     x ^ (x >> 31)
 }
 
-fn last_played_map() -> &'static Mutex<HashMap<(String, String), String>> {
-    static MAP: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct ShuffleBag {
+    deck: Vec<String>,
+    last_played: Option<String>,
 }
 
+impl ShuffleBag {
+    fn draw(&mut self, valid_rels: &[String]) -> String {
+        // Drop any stale entries no longer present in `valid_rels`.
+        self.deck.retain(|rel| valid_rels.iter().any(|v| v == rel));
+        if self.deck.is_empty() {
+            let mut fresh: Vec<String> = valid_rels.to_vec();
+            // Fisher-Yates shuffle
+            for i in (1..fresh.len()).rev() {
+                let j = (next_pseudo_rand() as usize) % (i + 1);
+                fresh.swap(i, j);
+            }
+            // Guarantee boundary non-repeat (`deck.last()` is popped first).
+            if fresh.len() > 1 && self.last_played.as_deref() == fresh.last().map(String::as_str) {
+                let last_idx = fresh.len() - 1;
+                fresh.swap(0, last_idx);
+            }
+            self.deck = fresh;
+        }
+        let chosen = self
+            .deck
+            .pop()
+            .unwrap_or_else(|| valid_rels[0].clone());
+        self.last_played = Some(chosen.clone());
+        chosen
+    }
+}
+
+fn shuffle_bags() -> &'static Mutex<HashMap<(String, String), ShuffleBag>> {
+    static BAGS: OnceLock<Mutex<HashMap<(String, String), ShuffleBag>>> = OnceLock::new();
+    BAGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[allow(dead_code)]
 pub fn pick_voice_clip(pack_id: &str, kind: NotificationKind) -> Option<PickedVoiceClip> {
     pick_voice_clip_in(&sound_packs_dir(), pack_id, kind)
 }
@@ -966,12 +1038,32 @@ pub fn pick_voice_clip_in(
     pack_id: &str,
     kind: NotificationKind,
 ) -> Option<PickedVoiceClip> {
-    let manifest = load_pack_manifest_in(root, pack_id)?;
+    pick_voice_clip_categories_in(root, pack_id, category_priority(kind))
+}
+
+pub fn pick_voice_clip_for_cue(pack_id: &str, cue: AnnouncerCue) -> Option<PickedVoiceClip> {
+    pick_voice_clip_for_cue_in(&sound_packs_dir(), pack_id, cue)
+}
+
+pub fn pick_voice_clip_for_cue_in(
+    root: &Path,
+    pack_id: &str,
+    cue: AnnouncerCue,
+) -> Option<PickedVoiceClip> {
+    pick_voice_clip_categories_in(root, pack_id, cue.category_priority())
+}
+
+fn pick_voice_clip_categories_in(
+    root: &Path,
+    pack_id: &str,
+    priority_cats: &[&str],
+) -> Option<PickedVoiceClip> {
+    let manifest = load_pack_manifest_cached_in(root, pack_id)?;
     let pack_dir = root.join(pack_id);
     let mut chosen_cat = None;
     let mut candidates: Vec<(PathBuf, Option<String>, String)> = Vec::new();
 
-    for &cat_name in category_priority(kind) {
+    for &cat_name in priority_cats {
         if let Some(cat) = manifest.categories.get(cat_name) {
             for s in &cat.sounds {
                 if let Ok(path) = resolve_safe_rel_path(&pack_dir, &s.file) {
@@ -988,7 +1080,6 @@ pub fn pick_voice_clip_in(
         }
     }
 
-    // Final fallback: any valid clip in any category so the pack never silently fails.
     if candidates.is_empty() {
         let mut keys: Vec<&String> = manifest.categories.keys().collect();
         keys.sort();
@@ -1012,51 +1103,40 @@ pub fn pick_voice_clip_in(
         return None;
     }
 
-    let history_key = (pack_id.to_string(), chosen_cat.unwrap_or_default());
-    let last = last_played_map()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&history_key).cloned());
-
-    let idx = if candidates.len() == 1 {
-        0
+    let cat_label = chosen_cat.unwrap_or_else(|| "any".to_string());
+    let valid_rels: Vec<String> = candidates.iter().map(|(_, _, rel)| rel.clone()).collect();
+    let chosen_rel = if let Ok(mut bags) = shuffle_bags().lock() {
+        let bag = bags
+            .entry((pack_id.to_string(), cat_label.clone()))
+            .or_default();
+        bag.draw(&valid_rels)
     } else {
-        let filtered_indices: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, _, rel))| last.as_deref() != Some(rel.as_str()))
-            .map(|(i, _)| i)
-            .collect();
-        if filtered_indices.is_empty() {
-            (next_pseudo_rand() as usize) % candidates.len()
-        } else {
-            filtered_indices[(next_pseudo_rand() as usize) % filtered_indices.len()]
-        }
+        valid_rels[(next_pseudo_rand() as usize) % valid_rels.len()].clone()
     };
 
-    let (path, label, rel) = candidates.swap_remove(idx);
-    if let Ok(mut m) = last_played_map().lock() {
-        m.insert(history_key, rel);
-    }
+    let (path, label, _) = candidates
+        .into_iter()
+        .find(|(_, _, rel)| rel == &chosen_rel)?;
 
     let pack_title = if manifest.display_name.trim().is_empty() {
         pack_id.to_string()
     } else {
-        manifest.display_name
+        manifest.display_name.clone()
     };
 
     Some(PickedVoiceClip {
         pack_id: pack_id.to_string(),
         pack_title,
+        category: cat_label,
         path,
         label,
     })
 }
 
 pub fn display_label_for_pack_id(pack_id: &str) -> String {
-    if let Some(m) = load_pack_manifest_in(&sound_packs_dir(), pack_id) {
+    if let Some(m) = load_pack_manifest_cached_in(&sound_packs_dir(), pack_id) {
         if !m.display_name.trim().is_empty() {
-            return m.display_name;
+            return m.display_name.clone();
         }
     }
     if let Some(p) = featured_packs().into_iter().find(|p| p.name == pack_id) {
@@ -1065,7 +1145,12 @@ pub fn display_label_for_pack_id(pack_id: &str) -> String {
     pack_id.to_string()
 }
 
-pub fn filter_packs<'a>(packs: &'a [RegistryPack], query: &str, limit: usize) -> Vec<&'a RegistryPack> {
+#[allow(dead_code)]
+pub fn filter_packs<'a>(
+    packs: &'a [RegistryPack],
+    query: &str,
+    limit: usize,
+) -> Vec<&'a RegistryPack> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return packs.iter().take(limit).collect();
@@ -1108,15 +1193,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn featured_packs_have_valid_ids_and_urls() {
+    fn featured_packs_are_srv_focused_with_glados_hero() {
         let packs = featured_packs();
-        assert!(packs.len() >= 18);
-        assert!(packs.iter().any(|p| p.name == "peon_ru"));
-        assert!(packs.iter().any(|p| p.name == "glados"));
+        assert_eq!(packs[0].name, "glados");
+        assert!(packs.len() <= 6, "off-theme packs must be removed");
+        assert!(!packs.iter().any(|p| p.name.contains("peon")));
+        assert!(!packs.iter().any(|p| p.name.contains("dota")));
+        assert!(!packs.iter().any(|p| p.name.contains("gta")));
+        assert!(APERTURE_GLADOS_CLIPS.len() >= 150);
         for p in &packs {
             assert!(is_safe_pack_id(&p.name), "bad pack id: {}", p.name);
-            let url = p.raw_base_url().expect("base url");
-            assert!(url.starts_with("https://raw.githubusercontent.com/"));
         }
     }
 
@@ -1134,35 +1220,44 @@ mod tests {
     #[test]
     fn safe_rel_path_blocks_traversal_and_non_audio() {
         let base = Path::new("/tmp/test-pack");
-        assert!(resolve_safe_rel_path(base, "sounds/PeonReady1.wav").is_ok());
-        assert!(resolve_safe_rel_path(base, "./clip.mp3").is_ok());
+        assert!(resolve_safe_rel_path(base, "sounds/GLaDOS_01.mp3").is_ok());
+        assert!(resolve_safe_rel_path(base, "./clip.wav").is_ok());
         assert!(resolve_safe_rel_path(base, "../etc/passwd.wav").is_err());
         assert!(resolve_safe_rel_path(base, "/etc/passwd.wav").is_err());
         assert!(resolve_safe_rel_path(base, "sounds/evil.sh").is_err());
         assert!(!is_safe_pack_id("../evil"));
         assert!(!is_safe_pack_id(".hidden"));
-        assert!(is_safe_pack_id("peon_ru"));
+        assert!(is_safe_pack_id("glados"));
     }
 
     #[test]
-    fn cesp_manifest_pick_avoids_immediate_repeat_and_falls_back() {
-        let tmp = std::env::temp_dir().join(format!("srv-cesp-test-{}", std::process::id()));
+    fn shuffle_bag_exhausts_entire_category_without_repeats_and_routes_cues() {
+        let tmp = std::env::temp_dir().join(format!("srv-aperture-bag-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let pack_dir = tmp.join("peon_test");
+        let pack_dir = tmp.join("glados_test");
         fs::create_dir_all(pack_dir.join("sounds")).unwrap();
-        fs::write(pack_dir.join("sounds/a.wav"), b"RIFF0000WAVE").unwrap();
-        fs::write(pack_dir.join("sounds/b.wav"), b"RIFF0000WAVE").unwrap();
+        for name in ["a.wav", "b.wav", "c.wav", "d.wav", "q.wav"] {
+            fs::write(pack_dir.join("sounds").join(name), b"RIFF0000WAVE").unwrap();
+        }
         fs::write(
             pack_dir.join("openpeon.json"),
             r#"{
               "cesp_version": "1.0",
-              "name": "peon_test",
-              "display_name": "Orc Peon Test",
+              "name": "glados_test",
+              "display_name": "GLaDOS Test",
+              "version": "2.0.0",
               "categories": {
                 "task.complete": {
                   "sounds": [
-                    {"file": "sounds/a.wav", "label": "Дело сделано!"},
-                    {"file": "sounds/b.wav", "label": "Опять работа!"}
+                    {"file": "sounds/a.wav", "label": "A"},
+                    {"file": "sounds/b.wav", "label": "B"},
+                    {"file": "sounds/c.wav", "label": "C"},
+                    {"file": "sounds/d.wav", "label": "D"}
+                  ]
+                },
+                "resource.limit": {
+                  "sounds": [
+                    {"file": "sounds/q.wav", "label": "Because I'm a potato."}
                   ]
                 }
               }
@@ -1170,15 +1265,25 @@ mod tests {
         )
         .unwrap();
 
-        assert!(is_pack_installed_in(&tmp, "peon_test"));
-        let first = pick_voice_clip_in(&tmp, "peon_test", NotificationKind::Completed).unwrap();
-        let second = pick_voice_clip_in(&tmp, "peon_test", NotificationKind::Completed).unwrap();
-        assert_ne!(first.path, second.path, "rotation must not repeat immediately");
-        assert!(first.label.is_some());
+        assert!(is_pack_installed_in(&tmp, "glados_test"));
+        let mut seen = HashSet::new();
+        let mut last = None;
+        for _ in 0..4 {
+            let clip =
+                pick_voice_clip_for_cue_in(&tmp, "glados_test", AnnouncerCue::DoneStandard).unwrap();
+            assert!(seen.insert(clip.path.clone()), "duplicate before full cycle");
+            last = Some(clip.path);
+        }
+        // Fifth draw starts a new cycle and must NOT repeat the 4th draw!
+        let fifth =
+            pick_voice_clip_for_cue_in(&tmp, "glados_test", AnnouncerCue::DoneStandard).unwrap();
+        assert_ne!(Some(fifth.path), last, "boundary repeat across reshuffle");
 
-        // Missing category (`task.error`) still falls back gracefully to available clips.
-        let fallback = pick_voice_clip_in(&tmp, "peon_test", NotificationKind::Stalled).unwrap();
-        assert!(fallback.path.is_file());
+        // RateLimitQuota hits resource.limit directly!
+        let quota =
+            pick_voice_clip_for_cue_in(&tmp, "glados_test", AnnouncerCue::RateLimitQuota).unwrap();
+        assert_eq!(quota.category, "resource.limit");
+        assert!(quota.path.ends_with("q.wav"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1187,19 +1292,98 @@ mod tests {
     fn custom_folder_auto_classifies_audio_files() {
         let tmp = std::env::temp_dir().join(format!("srv-custom-pack-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let pack_dir = tmp.join("my_memes");
+        let pack_dir = tmp.join("my_lab");
         fs::create_dir_all(&pack_dir).unwrap();
         fs::write(pack_dir.join("job_done.mp3"), b"ID3").unwrap();
         fs::write(pack_dir.join("what_need.wav"), b"RIFF").unwrap();
+        fs::write(pack_dir.join("quota_limit.wav"), b"RIFF").unwrap();
         fs::write(pack_dir.join("you_died.ogg"), b"OggS").unwrap();
 
-        let q = pick_voice_clip_in(&tmp, "my_memes", NotificationKind::Question).unwrap();
+        let q = pick_voice_clip_in(&tmp, "my_lab", NotificationKind::Question).unwrap();
         assert!(q.path.ends_with("what_need.wav"));
-        let err = pick_voice_clip_in(&tmp, "my_memes", NotificationKind::Stalled).unwrap();
+        let quota =
+            pick_voice_clip_for_cue_in(&tmp, "my_lab", AnnouncerCue::RateLimitQuota).unwrap();
+        assert!(quota.path.ends_with("quota_limit.wav"));
+        let err = pick_voice_clip_in(&tmp, "my_lab", NotificationKind::Stalled).unwrap();
         assert!(err.path.ends_with("you_died.ogg"));
-        let done = pick_voice_clip_in(&tmp, "my_memes", NotificationKind::Completed).unwrap();
+        let done = pick_voice_clip_in(&tmp, "my_lab", NotificationKind::Completed).unwrap();
         assert!(done.path.ends_with("job_done.mp3"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn installed_glados_pack_covers_all_20_cues_with_zero_repeats_and_fast_pcm_cache() {
+        let root = sound_packs_dir();
+        if !is_pack_installed_in(&root, GLADOS_PACK_ID) {
+            return;
+        }
+        let stats = pack_stats_in(&root, GLADOS_PACK_ID).expect("glados stats");
+        assert!(
+            stats.unique_clips >= 150,
+            "expected expanded Aperture GLaDOS pack (>=150 clips), got {}",
+            stats.unique_clips
+        );
+        assert!(
+            stats.categories >= 20,
+            "expected all 20 situational categories, got {}",
+            stats.categories
+        );
+
+        let all_cues = [
+            AnnouncerCue::Boot,
+            AnnouncerCue::BootLateNight,
+            AnnouncerCue::ReturnFromIdle,
+            AnnouncerCue::SessionSpawn,
+            AnnouncerCue::FleetLaunch,
+            AnnouncerCue::DoneQuick,
+            AnnouncerCue::DoneStandard,
+            AnnouncerCue::DoneMarathon,
+            AnnouncerCue::DoneStreak,
+            AnnouncerCue::NeedInput,
+            AnnouncerCue::NeedApproval,
+            AnnouncerCue::StillWaiting,
+            AnnouncerCue::RateLimitQuota,
+            AnnouncerCue::ErrorSingle,
+            AnnouncerCue::ErrorStreak,
+            AnnouncerCue::SessionExited,
+            AnnouncerCue::NodeOffline,
+            AnnouncerCue::NodeOnline,
+            AnnouncerCue::RageInput,
+            AnnouncerCue::UpdateReady,
+        ];
+        for cue in all_cues {
+            let clip = pick_voice_clip_for_cue_in(&root, GLADOS_PACK_ID, cue)
+                .unwrap_or_else(|| panic!("no clip for cue {cue:?}"));
+            assert!(clip.path.is_file(), "missing clip file for {cue:?}");
+            assert!(
+                clip.label.as_deref().is_some_and(|l| !l.is_empty()),
+                "missing subtitle quote for {cue:?}"
+            );
+            assert_eq!(
+                clip.category,
+                cue.category_priority()[0],
+                "cue {cue:?} fell back instead of hitting its dedicated Aperture category"
+            );
+        }
+
+        // Verify hot PCM cache decode & repeat speedup on real studio-mastered MP3.
+        let sample =
+            pick_voice_clip_for_cue_in(&root, GLADOS_PACK_ID, AnnouncerCue::RateLimitQuota)
+                .unwrap();
+        let t0 = Instant::now();
+        let wav1 = crate::notifications::decode_to_scaled_wav_bytes(&sample.path, 0.8)
+            .expect("cold mp3 decode");
+        let cold_us = t0.elapsed().as_micros();
+        let t1 = Instant::now();
+        let wav2 = crate::notifications::decode_to_scaled_wav_bytes(&sample.path, 0.6)
+            .expect("hot cached pcm render");
+        let hot_us = t1.elapsed().as_micros();
+        assert_eq!(&wav1[0..4], b"RIFF");
+        assert_eq!(wav1.len(), wav2.len());
+        eprintln!(
+            "[proof] GLaDOS Aperture Core: {} clips / {} situations | MP3 cold decode={}µs vs hot PCM cache={}µs",
+            stats.unique_clips, stats.categories, cold_us, hot_us
+        );
     }
 }

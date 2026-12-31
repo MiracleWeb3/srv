@@ -1960,11 +1960,7 @@ impl Workspace {
         });
         let ws_voice_change = cx.entity().clone();
         let settings_voice_search_input = cx.new(|cx| {
-            TextInput::new(
-                "Search 397 voice packs (warcraft, peon, glados, dota, gta, ru…)",
-                cx,
-            )
-            .on_change(move |_, _, cx| {
+            TextInput::new("Filter facility voices…", cx).on_change(move |_, _, cx| {
                 ws_voice_change.update(cx, |_, cx| {
                     cx.notify();
                     cx.refresh_windows();
@@ -2859,6 +2855,25 @@ impl Workspace {
             })
             .collect();
 
+        // Detect multi-agent fleet launch when >= 2 brand-new live sessions appear simultaneously.
+        if was_online == Some(true) {
+            if let Some(prev_list) = self.sessions_by_server.get(ev_host) {
+                let prev_ids: HashSet<&str> = prev_list.iter().map(|s| s.id.as_str()).collect();
+                let new_live_agents = list
+                    .iter()
+                    .filter(|s| {
+                        !s.exited
+                            && !s.shell
+                            && !s.agent.eq_ignore_ascii_case("shell")
+                            && !prev_ids.contains(s.id.as_str())
+                    })
+                    .count();
+                if new_live_agents >= 2 {
+                    self.play_situational_cue(notifications::AnnouncerCue::FleetLaunch);
+                }
+            }
+        }
+
         // Detect question/approval, exit, and work activity across all sessions.
         let notif_events =
             self.session_notifier
@@ -2971,7 +2986,10 @@ impl Workspace {
                         NodeEvent::Connected => {
                             ws.last_events_rx_by_server
                                 .insert(ev_host.clone(), std::time::Instant::now());
-                            ws.online_map.insert(ev_host.clone(), true);
+                            let prev_online = ws.online_map.insert(ev_host.clone(), true);
+                            if prev_online == Some(false) {
+                                ws.play_situational_cue(notifications::AnnouncerCue::NodeOnline);
+                            }
                             ws.refresh_access_requests(ev_host.clone(), cx);
                             if ws.settings.show_files_in_explorer
                                 && (ws.file_tree.server_host == ev_host
@@ -2987,7 +3005,10 @@ impl Workspace {
                             return;
                         }
                         NodeEvent::Disconnected(_) => {
-                            ws.online_map.insert(ev_host.clone(), false);
+                            let prev_online = ws.online_map.insert(ev_host.clone(), false);
+                            if prev_online == Some(true) {
+                                ws.play_situational_cue(notifications::AnnouncerCue::NodeOffline);
+                            }
                         }
                         NodeEvent::Sessions(list) => {
                             ws.last_events_rx_by_server
@@ -3155,8 +3176,23 @@ impl Workspace {
                 let check_ext_update = ticks % 3 == 0;
                 let refresh_file_tree = ticks % 4 == 0;
                 let alive = this.update(cx, |ws, cx| {
-                    let done = ws.session_notifier.poll_completed(std::time::Instant::now());
+                    let now = std::time::Instant::now();
+                    // One-shot Aperture boot greeting ~1.5s after launch when a facility voice is active.
+                    if ticks == 1 && ws.settings.active_voice_pack_id().is_some() {
+                        ws.play_situational_cue(notifications::boot_cue_for_now());
+                    }
+                    let mut done = ws.session_notifier.poll_completed(now);
+                    // Batch-coalesce simultaneous completions into one DoneStreak voice cue.
+                    if done.len() >= 2 {
+                        for nev in &mut done {
+                            nev.cue = notifications::AnnouncerCue::DoneStreak;
+                        }
+                    }
                     for nev in done {
+                        ws.emit_session_notification(&nev, cx);
+                    }
+                    let nudges = ws.session_notifier.poll_still_waiting(now);
+                    for nev in nudges {
                         ws.emit_session_notification(&nev, cx);
                     }
                     if refresh_file_tree {
@@ -3181,20 +3217,20 @@ impl Workspace {
                             };
                             if ws.external_update_prompted.as_deref() != Some(newer_ver.as_str()) {
                                 ws.external_update_prompted = Some(newer_ver.clone());
-                                if ws.settings.notify_sound {
-                                    notifications::play_notification_sound_with(
-                                        NotificationKind::Completed,
-                                        ws.settings.sound_preset(),
-                                        ws.settings.notify_sound_volume,
-                                        false,
-                                    );
-                                }
-                                ws.push_toast_inner(
+                                let quote = ws.play_situational_cue(
+                                    notifications::AnnouncerCue::UpdateReady,
+                                );
+                                ws.push_toast_rich(
                                     ToastTone::Success,
                                     None,
                                     format!("v{newer_ver}"),
                                     format!("SRV v{newer_ver} ready to restart"),
                                     Some("Click to restart into the installed release".into()),
+                                    None,
+                                    quote,
+                                    NotificationTier::Major,
+                                    false,
+                                    0,
                                     None,
                                     true,
                                     12000,
@@ -3234,13 +3270,27 @@ impl Workspace {
         self.ensure_workspace_motion_ticker(cx);
     }
 
+    fn play_situational_cue(&self, cue: notifications::AnnouncerCue) -> Option<String> {
+        if !self.settings.notify_sound || self.settings.notify_sound_volume <= 0.01 {
+            return None;
+        }
+        notifications::play_announcer_cue(
+            cue,
+            &self.settings.notify_sound_preset,
+            self.settings.notify_sound_volume,
+            self.settings.announcer_verbosity(),
+            0,
+            false,
+        )
+    }
+
     fn sync_voice_catalog(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.voice_registry_loading {
             return;
         }
         self.voice_registry_loading = true;
         if force {
-            self.voice_pack_status = Some("Syncing OpenPeon voice pack registry…".to_string());
+            self.voice_pack_status = Some("Rescanning facility voice packs…".to_string());
         }
         cx.notify();
         cx.refresh_windows();
@@ -3258,18 +3308,18 @@ impl Workspace {
                         ws.voice_pack_catalog = catalog;
                         if force {
                             ws.voice_pack_status =
-                                Some(format!("Catalog ready: {count} voice packs available"));
+                                Some(format!("Facility roster ready: {count} voice packs"));
                         }
                     }
                     Ok(Err(e)) => {
                         if force {
                             ws.voice_pack_status =
-                                Some(format!("Catalog sync unavailable ({e}); showing cached packs"));
+                                Some(format!("Voice scan unavailable ({e})"));
                         }
                     }
                     Err(e) => {
                         if force {
-                            ws.voice_pack_status = Some(format!("Catalog task failed: {e}"));
+                            ws.voice_pack_status = Some(format!("Voice scan failed: {e}"));
                         }
                     }
                 }
@@ -3280,18 +3330,19 @@ impl Workspace {
         .detach();
     }
 
-    fn select_or_install_voice_pack(&mut self, pack_id: String, cx: &mut Context<Self>) {
+    fn select_or_install_voice_pack(&mut self, pack_id: String, force_reinstall: bool, cx: &mut Context<Self>) {
         if !crate::sound_packs::is_safe_pack_id(&pack_id) {
             return;
         }
-        if crate::sound_packs::is_pack_installed(&pack_id) {
+        if !force_reinstall && crate::sound_packs::is_pack_installed(&pack_id) {
             self.voice_packs_installed.insert(pack_id.clone());
             self.settings.notify_sound_preset = crate::sound_packs::pack_key(&pack_id);
             self.save_and_apply_settings(cx);
-            let quote = notifications::play_notification_key(
-                NotificationKind::Completed,
+            let quote = notifications::play_announcer_cue(
+                notifications::AnnouncerCue::Boot,
                 &self.settings.notify_sound_preset,
                 self.settings.notify_sound_volume.max(0.25),
+                notifications::AnnouncerVerbosity::Full,
                 0,
                 true,
             );
@@ -3313,14 +3364,18 @@ impl Workspace {
             .find(|p| p.name == pack_id)
             .cloned()
         else {
-            self.voice_pack_status = Some(format!("Pack {pack_id} not found in catalog"));
+            self.voice_pack_status = Some(format!("Pack {pack_id} not found in roster"));
             cx.notify();
             cx.refresh_windows();
             return;
         };
         let label = pack.title().to_string();
         self.voice_pack_installing = Some(pack_id.clone());
-        self.voice_pack_status = Some(format!("Downloading {label}…"));
+        self.voice_pack_status = Some(if pack_id == crate::sound_packs::GLADOS_PACK_ID {
+            format!("Installing {label} (166+ Portal 1/2/Co-op studio clips)…")
+        } else {
+            format!("Downloading {label}…")
+        });
         cx.notify();
         cx.refresh_windows();
 
@@ -3334,12 +3389,14 @@ impl Workspace {
                 match res {
                     Ok(Ok(_manifest)) => {
                         ws.voice_packs_installed.insert(pack_id.clone());
+                        ws.voice_pack_catalog = crate::sound_packs::load_cached_registry();
                         ws.settings.notify_sound_preset = crate::sound_packs::pack_key(&pack_id);
                         ws.save_and_apply_settings(cx);
-                        let quote = notifications::play_notification_key(
-                            NotificationKind::Completed,
+                        let quote = notifications::play_announcer_cue(
+                            notifications::AnnouncerCue::Boot,
                             &ws.settings.notify_sound_preset,
                             ws.settings.notify_sound_volume.max(0.25),
+                            notifications::AnnouncerVerbosity::Full,
                             0,
                             true,
                         );
@@ -3350,9 +3407,9 @@ impl Workspace {
                         ws.push_toast_rich(
                             ToastTone::Success,
                             Some("claude".to_string()),
-                            "Voice Pack Ready".to_string(),
+                            "Announcer Ready".to_string(),
                             label.clone(),
-                            Some("Cached offline · random non-repeating voice lines".to_string()),
+                            Some("Cached offline · shuffle-bag zero-repeat · 20 SRV situations".to_string()),
                             None,
                             quote,
                             NotificationTier::Major,
@@ -3412,13 +3469,21 @@ impl Workspace {
         };
         let streak_step = streak.saturating_sub(1).min(4);
 
+        // Promote sustained completion streaks (>= 3 in 3m) to the dedicated DoneStreak cue.
+        let cue = if matches!(ev.kind, NotificationKind::Completed) && streak >= 3 {
+            notifications::AnnouncerCue::DoneStreak
+        } else {
+            ev.cue
+        };
+
         // Only important events (Question, Completed, Stalled/Exited) play audible chimes / voice lines;
         // intermediate checkpoints (`Bell`) stay visual-only.
         let voice_quote = if sound && important {
-            notifications::play_notification_key(
-                ev.kind,
+            notifications::play_announcer_cue(
+                cue,
                 &self.settings.notify_sound_preset,
                 self.settings.notify_sound_volume,
+                self.settings.announcer_verbosity(),
                 streak_step,
                 false,
             )
@@ -6601,6 +6666,11 @@ impl Workspace {
                     true,
                 );
             }
+            SettingsAction::SetAnnouncerVerbosity(val) => {
+                self.settings.notify_announcer_verbosity = val;
+                self.settings.clamp();
+                self.play_foley(FoleyEvent::RingTick);
+            }
             SettingsAction::SetNotifyStyle(style) => {
                 self.settings.notify_style = style;
                 self.settings.clamp();
@@ -6612,7 +6682,15 @@ impl Workspace {
                 self.play_foley(FoleyEvent::DetentSnap);
             }
             SettingsAction::SelectVoicePack(pack_id) => {
-                self.select_or_install_voice_pack(pack_id, cx);
+                self.select_or_install_voice_pack(pack_id, false, cx);
+                return;
+            }
+            SettingsAction::UpgradeGladosPack => {
+                self.select_or_install_voice_pack(
+                    crate::sound_packs::GLADOS_PACK_ID.to_string(),
+                    true,
+                    cx,
+                );
                 return;
             }
             SettingsAction::RefreshVoiceCatalog => {
@@ -6633,6 +6711,24 @@ impl Workspace {
                     cx.notify();
                     cx.refresh_windows();
                 }
+                return;
+            }
+            SettingsAction::TestAnnouncerCue(cue) => {
+                let quote = notifications::play_announcer_cue(
+                    cue,
+                    &self.settings.notify_sound_preset,
+                    self.settings.notify_sound_volume.max(0.25),
+                    notifications::AnnouncerVerbosity::Full,
+                    0,
+                    true,
+                );
+                let lbl = self.settings.sound_display_label();
+                self.voice_pack_status = Some(match quote {
+                    Some(q) => format!("{lbl} [{}]: “{q}”", cue.label()),
+                    None => format!("{lbl} [{}] previewed", cue.label()),
+                });
+                cx.notify();
+                cx.refresh_windows();
                 return;
             }
             SettingsAction::TestNotification => {
@@ -7653,14 +7749,26 @@ impl Workspace {
                 });
             });
             let h_input = host_for_cbs.clone();
+            let ws_interrupt = ws_input.clone();
             p.set_on_user_input(move |input_sid, submitted, cx| {
                 ws_input.update(cx, |ws, _| {
-                    ws.session_notifier.record_user_input(
+                    if let Some(idle_cue) = ws.session_notifier.record_user_input(
                         &h_input,
                         &input_sid,
                         submitted,
                         std::time::Instant::now(),
-                    );
+                    ) {
+                        ws.play_situational_cue(idle_cue);
+                    }
+                });
+            });
+            p.set_on_interrupt(move |cx| {
+                ws_interrupt.update(cx, |ws, _| {
+                    if let Some(rage_cue) =
+                        ws.session_notifier.record_interrupt(std::time::Instant::now())
+                    {
+                        ws.play_situational_cue(rage_cue);
+                    }
                 });
             });
             let h_hint = host_for_cbs;
@@ -11821,7 +11929,14 @@ impl Workspace {
                                 entry.push(sess.clone());
                             }
                             ws.new_session_modal.open = false;
+                            let is_ai_agent =
+                                !sess.shell && !sess.agent.eq_ignore_ascii_case("shell");
                             ws.open_session_tab(&host, sess, false, cx);
+                            if is_ai_agent {
+                                ws.play_situational_cue(
+                                    notifications::AnnouncerCue::SessionSpawn,
+                                );
+                            }
                             if let Some(pane) = ws.active_pane() {
                                 let fh = pane.read(cx).focus_handle.clone();
                                 let _ = win_handle.update(cx, |_, window, _| {
@@ -13269,12 +13384,18 @@ impl Workspace {
                 let p = pane.read(cx);
                 (p.server_host.clone(), p.session.id.clone())
             };
-            self.session_notifier.record_user_input(
-                &host,
-                &sid,
-                cmd != "^C",
-                std::time::Instant::now(),
-            );
+            let now = std::time::Instant::now();
+            if let Some(idle_cue) =
+                self.session_notifier
+                    .record_user_input(&host, &sid, cmd != "^C", now)
+            {
+                self.play_situational_cue(idle_cue);
+            }
+            if cmd == "^C" {
+                if let Some(rage_cue) = self.session_notifier.record_interrupt(now) {
+                    self.play_situational_cue(rage_cue);
+                }
+            }
             pane.update(cx, |p, _| {
                 if cmd == "^C" {
                     p.send_raw_bytes(vec![0x03]);

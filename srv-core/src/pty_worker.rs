@@ -22,7 +22,7 @@ use crate::files::{build_merkle_manifest, surgical_replace, ShardedHashCache};
 use crate::grants::{now_unix, random_hex, resolve_allowed_path, valid_worker_id};
 use crate::proc_stats::read_system_stats_cached;
 use crate::real_vt::{build_real_wire_frame, RealStreamClientState, RealVt};
-use crate::sound_packs::{list_sound_packs, serve_pack_clip};
+use crate::sound_packs::{catalog_response, list_sound_packs, load_pack_manifest, serve_pack_clip};
 use crate::transfer::{
     serve_file_download, UploadCommitReq, UploadInitReq, UploadManager,
 };
@@ -1019,6 +1019,32 @@ pub async fn handle_worker_request_with_peer(
         }
         (Method::GET, ["sound-packs"]) => {
             return Ok(json_resp(StatusCode::OK, &list_sound_packs(&hub.home)));
+        }
+        (Method::GET, ["sound-packs", "catalog"]) => {
+            return Ok(json_resp(StatusCode::OK, &catalog_response(&hub.home)));
+        }
+        (Method::GET, ["sound-packs", "pack", pack_id]) => {
+            match load_pack_manifest(&hub.home, pack_id) {
+                Ok(manifest) => return Ok(json_resp(StatusCode::OK, &manifest)),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::NOT_FOUND),
+                        &m,
+                    ))
+                }
+            }
+        }
+        (Method::GET, ["sound-packs", "audio", pack_id, rest @ ..]) if !rest.is_empty() => {
+            let rel = rest.join("/");
+            match serve_pack_clip(&hub.home, pack_id, &rel) {
+                Ok(resp) => return Ok(resp),
+                Err((c, m)) => {
+                    return Ok(err_resp(
+                        StatusCode::from_u16(c).unwrap_or(StatusCode::NOT_FOUND),
+                        &m,
+                    ))
+                }
+            }
         }
         (Method::GET, ["sound-packs", pack_id, "clip", rest @ ..]) if !rest.is_empty() => {
             let rel = rest.join("/");
