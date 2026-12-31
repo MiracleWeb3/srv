@@ -1481,6 +1481,12 @@ pub fn pick_voice_clip_for_cue_in(
     pack_id: &str,
     cue: AnnouncerCue,
 ) -> Option<PickedVoiceClip> {
+    let spice = cue.spice_categories();
+    if !spice.is_empty() && (next_pseudo_rand() % 100) < 12 {
+        if let Some(clip) = pick_voice_clip_pooled_in(root, pack_id, spice, &[]) {
+            return Some(clip);
+        }
+    }
     pick_voice_clip_pooled_in(root, pack_id, cue.diversity_pool(), cue.category_priority())
 }
 
@@ -1888,11 +1894,23 @@ mod tests {
                 "missing subtitle quote for {cue:?}"
             );
             assert!(
-                cue.diversity_pool().contains(&clip.category.as_str()),
-                "cue {cue:?} picked unexpected category '{}' outside pool {:?}",
+                cue.diversity_pool().contains(&clip.category.as_str())
+                    || cue.spice_categories().contains(&clip.category.as_str()),
+                "cue {cue:?} picked unexpected category '{}' outside pool {:?} / spice {:?}",
                 clip.category,
-                cue.diversity_pool()
+                cue.diversity_pool(),
+                cue.spice_categories()
             );
+        }
+
+        // Targeted cues like NodeOffline & NodeOnline MUST stay 100% strictly on-topic (zero dilution).
+        for _ in 0..12 {
+            let off = pick_voice_clip_for_cue_in(&root, GLADOS_PACK_ID, AnnouncerCue::NodeOffline)
+                .unwrap();
+            assert_eq!(off.category, "srv.node.offline");
+            let on = pick_voice_clip_for_cue_in(&root, GLADOS_PACK_ID, AnnouncerCue::NodeOnline)
+                .unwrap();
+            assert_eq!(on.category, "srv.node.online");
         }
 
         // Proof of massive real-world variety: 40 consecutive NeedInput + 40 DoneStandard + 20 ErrorSingle

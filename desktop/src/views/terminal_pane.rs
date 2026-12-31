@@ -247,6 +247,8 @@ pub struct TerminalPane {
     on_interrupt: Option<Rc<dyn Fn(&mut App)>>,
     on_close_tab: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_bg_activity: Option<Rc<dyn Fn(&mut App)>>,
+    on_toast: Option<Rc<dyn Fn(String, bool, &mut App)>>,
+    on_connection_change: Option<Rc<dyn Fn(bool, &mut App)>>,
     saw_initial_frame: bool,
     ever_had_frame: bool,
     stream_gen: u64,
@@ -369,6 +371,8 @@ impl TerminalPane {
             on_interrupt: None,
             on_close_tab: None,
             on_bg_activity: None,
+            on_toast: None,
+            on_connection_change: None,
             saw_initial_frame: false,
             ever_had_frame: false,
             stream_gen: 0,
@@ -558,6 +562,14 @@ impl TerminalPane {
 
     pub fn set_on_bg_activity(&mut self, cb: impl Fn(&mut App) + 'static) {
         self.on_bg_activity = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_toast(&mut self, cb: impl Fn(String, bool, &mut App) + 'static) {
+        self.on_toast = Some(Rc::new(cb));
+    }
+
+    pub fn set_on_connection_change(&mut self, cb: impl Fn(bool, &mut App) + 'static) {
+        self.on_connection_change = Some(Rc::new(cb));
     }
 
     fn notify_user_input(&self, submitted: bool, cx: &mut App) {
@@ -832,6 +844,7 @@ impl TerminalPane {
                 let mut pending_hint: Option<(String, Option<usize>, Rc<dyn Fn(String, Option<usize>, &mut App)>)> = None;
                 let mut pending_alert: Option<(String, Option<String>, Rc<dyn Fn(String, Option<String>, &mut App)>)> = None;
                 let mut pending_bg_activity: Option<Rc<dyn Fn(&mut App)>> = None;
+                let mut pending_conn_change: Option<(bool, Rc<dyn Fn(bool, &mut App)>)> = None;
                 let mut stale_stream = false;
                 let alive = this.update(cx, |pane, cx| {
                     if pane.stream_gen != gen {
@@ -845,6 +858,7 @@ impl TerminalPane {
                     for ev in batch {
                         match ev {
                             TerminalStreamEvent::Connected => {
+                                let was_reconnecting = pane.ever_had_frame && pane.reconnect_attempt > 0;
                                 if !pane.connected || pane.disconnect_reason.is_some() {
                                     dirty = true;
                                 }
@@ -852,6 +866,11 @@ impl TerminalPane {
                                 pane.saw_initial_frame = false;
                                 pane.disconnect_reason = None;
                                 pane.reconnect_attempt = 0;
+                                if was_reconnecting {
+                                    if let Some(ref cb) = pane.on_connection_change {
+                                        pending_conn_change = Some((true, cb.clone()));
+                                    }
+                                }
                                 if pane
                                     .status_toast
                                     .as_ref()
@@ -933,7 +952,13 @@ impl TerminalPane {
                                 }
                                 pane.connected = false;
                                 if !pane.exited {
+                                    let prev_attempt = pane.reconnect_attempt;
                                     pane.reconnect_attempt = pane.reconnect_attempt.saturating_add(1);
+                                    if pane.ever_had_frame && prev_attempt == 0 {
+                                        if let Some(ref cb) = pane.on_connection_change {
+                                            pending_conn_change = Some((false, cb.clone()));
+                                        }
+                                    }
                                     if reason != "reconnecting" {
                                         pane.disconnect_reason = Some(reason);
                                     }
@@ -995,6 +1020,9 @@ impl TerminalPane {
                 if stale_stream {
                     break;
                 }
+                if let Some((online, cb)) = pending_conn_change {
+                    let _ = cx.update(|cx| cb(online, cx));
+                }
                 if let Some(cb) = pending_bg_activity {
                     let _ = cx.update(|app| cb(app));
                 }
@@ -1049,6 +1077,12 @@ impl TerminalPane {
     }
 
     pub fn set_toast(&mut self, msg: String, is_err: bool, cx: &mut Context<Self>) {
+        // Forward into the single unified top-center iOS notification stack when hosted in Workspace
+        // so terminal toasts never appear in a separate top-right corner.
+        if let Some(cb) = self.on_toast.clone() {
+            cb(msg, is_err, cx);
+            return;
+        }
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
         self.status_toast = Some((msg, is_err, seq, false));

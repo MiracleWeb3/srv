@@ -3846,6 +3846,7 @@ impl Workspace {
             // User disabled floating desktop overlay / OS push — keep quiet when unfocused.
         } else if notification_overlay::supports_system_overlay() {
             self.toast_seq = self.toast_seq.wrapping_add(1);
+            let dedup_key = Some(infer_toast_dedup_key(tone, &label, target.as_ref()));
             let card = ToastCardData {
                 id: self.toast_seq,
                 tone,
@@ -3862,6 +3863,7 @@ impl Workspace {
                 exiting: false,
                 target_session: target,
                 restart_on_click: false,
+                dedup_key,
             };
             self.push_system_overlay_card(
                 card,
@@ -7061,6 +7063,7 @@ impl Workspace {
                         exiting: false,
                         target_session: None,
                         restart_on_click: false,
+                        dedup_key: Some("notify-preview".into()),
                     };
                     self.push_system_overlay_card(card, None, self.settings.notify_sound, cx);
                 } else {
@@ -8052,6 +8055,8 @@ impl Workspace {
                     }
                 });
             });
+            let ws_toast = ws_interrupt.clone();
+            let ws_conn = ws_interrupt.clone();
             p.set_on_interrupt(move |cx| {
                 ws_interrupt.update(cx, |ws, _| {
                     if let Some(rage_cue) =
@@ -8059,6 +8064,21 @@ impl Workspace {
                     {
                         ws.play_situational_cue(rage_cue);
                     }
+                });
+            });
+            p.set_on_toast(move |msg, is_err, cx| {
+                ws_toast.update(cx, |ws, cx| {
+                    ws.show_toast(msg, is_err, cx);
+                });
+            });
+            p.set_on_connection_change(move |online, cx| {
+                ws_conn.update(cx, |ws, _| {
+                    let cue = if online {
+                        notifications::AnnouncerCue::NodeOnline
+                    } else {
+                        notifications::AnnouncerCue::NodeOffline
+                    };
+                    ws.play_situational_cue(cue);
                 });
             });
             let h_hint = host_for_cbs;
@@ -9373,26 +9393,29 @@ impl Workspace {
     ) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let id = self.toast_seq;
-        self.toasts.push(ToastCardData {
-            id,
-            tone,
-            agent,
-            eyebrow,
-            title,
-            detail,
-            elapsed_secs,
-            voice_quote,
-            tier,
-            is_question,
-            streak,
-            ttl_ms,
-            exiting: false,
-            target_session,
-            restart_on_click,
-        });
-        while self.toasts.len() > 4 {
-            self.toasts.remove(0);
-        }
+        let dedup_key = Some(infer_toast_dedup_key(tone, &title, target_session.as_ref()));
+        upsert_toast_card(
+            &mut self.toasts,
+            ToastCardData {
+                id,
+                tone,
+                agent,
+                eyebrow,
+                title,
+                detail,
+                elapsed_secs,
+                voice_quote,
+                tier,
+                is_question,
+                streak,
+                ttl_ms,
+                exiting: false,
+                target_session,
+                restart_on_click,
+                dedup_key,
+            },
+            2,
+        );
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -13291,34 +13314,28 @@ impl Workspace {
             format!("Terminating {n} sessions in 5s…")
         };
         let gen = self.pending_kill_batch_gen;
-        let surface_bg = if theme::is_light_theme() {
-            theme::bg_surface()
-        } else {
-            theme::bg_elevated()
-        };
         let bar = ui::maybe_animate(
             div()
-                .max_w(theme::s(440.0))
-                .rounded(theme::s(10.0))
-                .bg(surface_bg)
+                .max_w(theme::s(456.0))
+                .rounded_full()
+                .bg(theme::glass_surface())
                 .border_1()
-                .border_color(theme::border_strong())
+                .border_color(theme::glass_rim())
                 .shadow(ui::elevation_popover())
                 .overflow_hidden()
-                .px(theme::s(12.0))
-                .py(theme::s(8.0))
+                .pl(theme::s(9.0))
+                .pr(theme::s(8.0))
+                .py(theme::s(6.5))
                 .flex()
                 .items_center()
-                .gap(theme::s(9.5))
+                .gap(theme::s(9.0))
                 .child(
                     div()
-                        .w(theme::s(24.0))
-                        .h(theme::s(24.0))
-                        .rounded(theme::s(6.5))
+                        .w(theme::s(26.0))
+                        .h(theme::s(26.0))
+                        .rounded_full()
                         .flex_shrink_0()
-                        .bg(theme::bg_surface())
-                        .border_1()
-                        .border_color(theme::border_subtle())
+                        .bg(theme::danger_tint())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -13329,7 +13346,7 @@ impl Workspace {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(theme::st(12.0))
+                        .text_size(theme::st(12.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::ink_bright())
                         .child(SharedString::from(label)),
@@ -13338,9 +13355,9 @@ impl Workspace {
                     div()
                         .id("pending-kill-undo")
                         .flex_shrink_0()
-                        .px(theme::s(10.0))
-                        .h(theme::s(23.0))
-                        .rounded(theme::s(6.0))
+                        .px(theme::s(12.0))
+                        .h(theme::s(25.0))
+                        .rounded_full()
                         .bg(theme::accent())
                         .hover(|b| b.opacity(0.9))
                         .active(|b| b.opacity(0.75))
@@ -13348,7 +13365,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(theme::st(11.0))
+                        .text_size(theme::st(11.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(gpui::rgb(0xffffff))
                         .on_click(cx.listener(|ws, _, w, cx| {
@@ -13361,9 +13378,9 @@ impl Workspace {
                     div()
                         .id("pending-kill-now")
                         .flex_shrink_0()
-                        .px(theme::s(8.0))
-                        .h(theme::s(23.0))
-                        .rounded(theme::s(6.0))
+                        .px(theme::s(10.0))
+                        .h(theme::s(25.0))
+                        .rounded_full()
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_subtle())
@@ -13373,7 +13390,7 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(theme::st(11.0))
+                        .text_size(theme::st(11.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::danger())
                         .on_click(cx.listener(|ws, _, _, cx| {
@@ -22369,37 +22386,35 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_global_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.toasts.is_empty() {
+    /// Single unified iPhone-style top-center notification & Dynamic Island stack.
+    /// Every in-app alert, terminal toast, agent update, and live HUD pill originates here —
+    /// zero split corners across top-right / bottom-right / top-center.
+    fn render_global_toast(
+        &self,
+        dynamic_island_el: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if dynamic_island_el.is_none() && self.toasts.is_empty() {
             return None;
         }
-        let toast_bottom = if !cfg!(target_os = "macos")
-            && self.transfers_open
-            && !self.transfers.is_empty()
-        {
-            let popover_h = (52.0 + self.transfers.len() as f32 * 74.0).min(324.0);
-            30.0 + popover_h + 12.0
-        } else {
-            36.0
-        };
         let ws_ent = cx.entity().downgrade();
         let notify_style = self.settings.notification_style();
-        let total_toasts = self.toasts.len();
         Some(
             div()
                 .id("global-toast-stack")
                 .absolute()
-                .bottom(theme::s(toast_bottom))
-                .right(theme::s(16.0))
+                .top(theme::s(44.0))
+                .left_0()
+                .right_0()
                 .flex()
                 .flex_col()
-                .items_end()
-                .gap(theme::s(5.0))
-                .children(self.toasts.iter().enumerate().map(|(idx, t)| {
+                .items_center()
+                .gap(theme::s(6.0))
+                .when_some(dynamic_island_el, |col, isl| col.child(isl))
+                .children(self.toasts.iter().rev().map(|t| {
                     let id = t.id;
                     let target = t.target_session.clone();
                     let restart_on_click = t.restart_on_click;
-                    let compact_stack = total_toasts > 1 && idx + 1 < total_toasts;
                     let ws_h = ws_ent.clone();
                     let ws_c = ws_ent.clone();
                     let ws_d = ws_ent.clone();
@@ -22407,7 +22422,7 @@ impl Workspace {
                         t,
                         "toast",
                         notify_style,
-                        compact_stack,
+                        false,
                         move |_, _, cx| {
                             if let Some(ent) = ws_h.upgrade() {
                                 ent.update(cx, |_, cx| cx.notify());
@@ -22586,11 +22601,6 @@ impl Workspace {
         let mut fill_tint = accent_col;
         fill_tint.a = 0.22;
 
-        let hud_bg = if theme::is_light_theme() {
-            theme::bg_surface()
-        } else {
-            theme::bg_elevated()
-        };
         let capsule = match payload {
             IslandKind::Transfer {
                 label,
@@ -22601,19 +22611,20 @@ impl Workspace {
                 .id("dynamic-island-xfer")
                 .relative()
                 .overflow_hidden()
-                .h(theme::s(30.0))
-                .max_w(theme::s(340.0))
-                .px(theme::s(10.0))
-                .rounded(theme::s(10.0))
-                .bg(hud_bg)
+                .h(theme::s(32.0))
+                .max_w(theme::s(356.0))
+                .px(theme::s(13.0))
+                .rounded_full()
+                .bg(theme::glass_surface())
                 .border_1()
-                .border_color(theme::border_strong())
+                .border_color(theme::glass_rim())
                 .shadow(ui::elevation_popover())
+                .occlude()
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::bg_surface()))
+                .hover(|s| s.bg(theme::bg_elevated()))
                 .flex()
                 .items_center()
-                .gap(theme::s(7.5))
+                .gap(theme::s(8.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|ws, _, _, cx| {
@@ -22627,8 +22638,8 @@ impl Workspace {
                 )
                 .child(
                     div()
-                        .w(theme::s(6.0))
-                        .h(theme::s(6.0))
+                        .w(theme::s(6.5))
+                        .h(theme::s(6.5))
                         .rounded_full()
                         .flex_shrink_0()
                         .bg(accent_col),
@@ -22636,9 +22647,9 @@ impl Workspace {
                 .child(
                     div()
                         .min_w_0()
-                        .max_w(theme::s(140.0))
+                        .max_w(theme::s(145.0))
                         .truncate()
-                        .text_size(theme::st(11.5))
+                        .text_size(theme::st(12.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::ink_bright())
                         .child(SharedString::from(label)),
@@ -22666,19 +22677,20 @@ impl Workspace {
                 .id("dynamic-island-update")
                 .relative()
                 .overflow_hidden()
-                .h(theme::s(30.0))
-                .max_w(theme::s(320.0))
-                .px(theme::s(10.0))
-                .rounded(theme::s(10.0))
-                .bg(hud_bg)
+                .h(theme::s(32.0))
+                .max_w(theme::s(340.0))
+                .px(theme::s(13.0))
+                .rounded_full()
+                .bg(theme::glass_surface())
                 .border_1()
-                .border_color(theme::border_strong())
+                .border_color(theme::glass_rim())
                 .shadow(ui::elevation_popover())
+                .occlude()
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::bg_surface()))
+                .hover(|s| s.bg(theme::bg_elevated()))
                 .flex()
                 .items_center()
-                .gap(theme::s(7.5))
+                .gap(theme::s(8.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ws, _, _, cx| {
@@ -22696,14 +22708,14 @@ impl Workspace {
                     } else {
                         icons::CLOUD_DOWNLOAD
                     },
-                    12.5,
+                    13.0,
                     accent_col,
                 ))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(theme::st(11.5))
+                        .text_size(theme::st(12.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::ink_bright())
                         .child(SharedString::from(label)),
@@ -22722,20 +22734,21 @@ impl Workspace {
                     .id("dynamic-island-wait")
                     .relative()
                     .overflow_hidden()
-                    .h(theme::s(30.0))
-                    .max_w(theme::s(336.0))
-                    .pl(theme::s(10.0))
-                    .pr(theme::s(6.0))
-                    .rounded(theme::s(10.0))
-                    .bg(hud_bg)
+                    .h(theme::s(32.0))
+                    .max_w(theme::s(356.0))
+                    .pl(theme::s(12.0))
+                    .pr(theme::s(6.5))
+                    .rounded_full()
+                    .bg(theme::glass_surface())
                     .border_1()
-                    .border_color(theme::border_strong())
+                    .border_color(theme::glass_rim())
                     .shadow(ui::elevation_popover())
+                    .occlude()
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::bg_surface()))
+                    .hover(|s| s.bg(theme::bg_elevated()))
                     .flex()
                     .items_center()
-                    .gap(theme::s(7.5))
+                    .gap(theme::s(8.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |ws, _, w, cx| {
@@ -22743,21 +22756,13 @@ impl Workspace {
                             ws.jump_to_notification_session(&h_jump, &s_jump, w, cx);
                         }),
                     )
-                    .child(
-                        div()
-                            .w(theme::s(6.0))
-                            .h(theme::s(6.0))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(accent_col),
-                    )
-                    .child(icons::icon(icons::agent_icon(&agent), 12.5, agent_fg))
+                    .child(icons::icon(icons::agent_icon(&agent), 13.5, agent_fg))
                     .child(
                         div()
                             .min_w_0()
-                            .max_w(theme::s(150.0))
+                            .max_w(theme::s(155.0))
                             .truncate()
-                            .text_size(theme::st(11.5))
+                            .text_size(theme::st(12.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::ink_bright())
                             .child(SharedString::from(title)),
@@ -22766,37 +22771,37 @@ impl Workspace {
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(10.0))
-                            .text_color(theme::ink_muted())
+                            .text_size(theme::st(10.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::waiting())
                             .child("waiting"),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(theme::s(7.0))
+                            .px(theme::s(8.5))
                             .py(px(1.5))
-                            .rounded(theme::s(5.0))
+                            .rounded_full()
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::border_subtle())
-                            .text_size(theme::st(10.0))
+                            .text_size(theme::st(10.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::ink_primary())
+                            .text_color(theme::ink_bright())
                             .child("Open"),
                     )
                     .child(
                         div()
                             .id("dynamic-island-dismiss")
-                            .w(theme::s(18.0))
-                            .h(theme::s(18.0))
-                            .rounded(theme::s(4.0))
+                            .w(theme::s(20.0))
+                            .h(theme::s(20.0))
+                            .rounded_full()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .opacity(0.6)
+                            .opacity(0.55)
                             .hover(|s| s.bg(theme::bg_surface()).opacity(1.0))
                             .cursor_pointer()
                             .on_mouse_down(
@@ -22812,19 +22817,10 @@ impl Workspace {
             }
         };
 
-        let slide_y = px(theme::sf((1.0 - spring_v) * -8.0));
-        // Anchor quietly at top-center (never colliding with active terminal prompts or bottom status bars).
-        Some(
-            div()
-                .absolute()
-                .top(theme::s(8.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(capsule.mt(slide_y).opacity(spring_v))
-                .into_any_element(),
-        )
+        let slide_y = px(theme::sf((1.0 - spring_v) * -10.0));
+        // Returned as a bare iOS Dynamic Island capsule so `render_global_toast` stacks it
+        // cleanly above push banners inside ONE unified top-center container.
+        Some(capsule.mt(slide_y).opacity(spring_v).into_any_element())
     }
 
     fn count_waiting_sessions(&self) -> usize {
@@ -24974,7 +24970,6 @@ impl Render for Workspace {
                         .flex_col()
                         .overflow_hidden()
                         .child(blocks_area)
-                        .when_some(dynamic_island_el, |el, isl| el.child(isl))
                         .when_some(pending_kill_bar_el, |el, bar| el.child(bar)),
                 )
                 .when(comp_v > 0.02, |col| {
@@ -25202,7 +25197,7 @@ impl Render for Workspace {
         let superroot_approval_modal = self.render_superroot_approval_modal(cx);
         let user_approval_waiting_modal = self.render_user_approval_waiting_modal(cx);
 
-        let global_toast_el = self.render_global_toast(cx);
+        let global_toast_el = self.render_global_toast(dynamic_island_el, cx);
 
         let settings_popup_el = if self.settings_ui_state.popup_menu.open {
             let e_sh = ws_entity.clone();
@@ -27754,7 +27749,6 @@ impl Render for CodeWindow {
         });
 
         let cw_notify_style = self.ws.read(cx).settings.notification_style();
-        let cw_toast_total = toasts_snap.len();
         let toast_el = if toasts_snap.is_empty() {
             None
         } else {
@@ -27763,15 +27757,15 @@ impl Render for CodeWindow {
                 div()
                     .id("cw-toast-stack")
                     .absolute()
-                    .bottom(theme::s(32.0))
-                    .right(theme::s(16.0))
+                    .top(theme::s(42.0))
+                    .left_0()
+                    .right_0()
                     .flex()
                     .flex_col()
-                    .items_end()
-                    .gap(theme::s(5.0))
-                    .children(toasts_snap.into_iter().enumerate().map(|(idx, t)| {
+                    .items_center()
+                    .gap(theme::s(6.0))
+                    .children(toasts_snap.into_iter().rev().map(|t| {
                         let id = t.id;
-                        let compact = cw_toast_total > 1 && idx + 1 < cw_toast_total;
                         let w0 = ws_weak.clone();
                         let w1 = ws_weak.clone();
                         let w2 = ws_weak.clone();
@@ -27779,7 +27773,7 @@ impl Render for CodeWindow {
                             &t,
                             "cw-toast",
                             cw_notify_style,
-                            compact,
+                            false,
                             move |_, _, cx| {
                                 if let Some(ent) = w0.upgrade() {
                                     ent.update(cx, |_, cx| cx.notify());
@@ -27838,6 +27832,64 @@ impl Render for CodeWindow {
 /// Apple HIG `alerts.md`: destructive confirmations must NEVER auto-confirm on Return.
 pub(crate) fn confirm_modal_should_accept_enter(modal: Option<&ConfirmModal>) -> bool {
     modal.is_some_and(|m| !m.danger)
+}
+
+/// Derives a semantic deduplication key so transient status updates (e.g. "Checking for SRV
+/// updates…" -> "SRV is up to date", or "Uploading screenshot…" -> "Screenshot pasted") replace
+/// their predecessor in-place instead of stacking duplicate banners.
+fn infer_toast_dedup_key(
+    tone: ToastTone,
+    title: &str,
+    target_session: Option<&(String, String)>,
+) -> String {
+    if let Some((host, sid)) = target_session {
+        return format!("sess:{host}:{sid}");
+    }
+    let lo = title.trim().to_ascii_lowercase();
+    if lo.contains("srv update")
+        || lo.contains("srv is up to date")
+        || lo.contains("ready to restart")
+        || lo.contains("update check")
+        || lo.contains("updating srv")
+        || lo.contains("downloading update")
+        || lo.contains("verifying update")
+    {
+        return "srv-update".to_string();
+    }
+    if lo.contains("screenshot") || lo.contains("clipboard image") || lo.contains("pasted image") {
+        return "clip-upload".to_string();
+    }
+    if lo.starts_with("copied") {
+        return "clipboard-copy".to_string();
+    }
+    if lo.contains("announcer") || lo.contains("voice pack") {
+        return "voice-pack".to_string();
+    }
+    if lo.contains("connection")
+        || lo.contains("reconnected")
+        || lo.contains("disconnected")
+        || lo.contains("offline")
+    {
+        return "net-status".to_string();
+    }
+    format!("msg:{tone:?}:{lo}")
+}
+
+/// Inserts a toast card while replacing any matching `dedup_key` entry in-place and capping
+/// the visible stack to `max_visible` items so alerts never stack into clutter.
+fn upsert_toast_card(toasts: &mut Vec<ToastCardData>, card: ToastCardData, max_visible: usize) {
+    if let Some(ref key) = card.dedup_key {
+        if let Some(pos) = toasts
+            .iter()
+            .position(|t| t.dedup_key.as_deref() == Some(key.as_str()))
+        {
+            toasts.remove(pos);
+        }
+    }
+    toasts.push(card);
+    while toasts.len() > max_visible.max(1) {
+        toasts.remove(0);
+    }
 }
 
 pub(crate) fn next_modal_focus_index(cur: Option<usize>, len: usize, reverse: bool) -> usize {
@@ -30123,5 +30175,75 @@ mod tests {
             match_palette_kill_query("убить all", &sessions, &statuses).expect("all");
         assert_eq!(lbl_all, "all sessions");
         assert_eq!(m_all.len(), 4);
+    }
+
+    #[test]
+    fn toast_dedup_replaces_stale_update_and_upload_banners_in_place() {
+        let mk = |id: u64, tone: ToastTone, title: &str, sess: Option<(&str, &str)>| {
+            let target = sess.map(|(h, s)| (h.to_string(), s.to_string()));
+            let key = Some(infer_toast_dedup_key(tone, title, target.as_ref()));
+            ToastCardData {
+                id,
+                tone,
+                agent: None,
+                eyebrow: "now".into(),
+                title: title.into(),
+                detail: None,
+                elapsed_secs: None,
+                voice_quote: None,
+                tier: NotificationTier::Standard,
+                is_question: false,
+                streak: 0,
+                ttl_ms: 3000,
+                exiting: false,
+                target_session: target,
+                restart_on_click: false,
+                dedup_key: key,
+            }
+        };
+
+        let mut stack = Vec::new();
+        upsert_toast_card(
+            &mut stack,
+            mk(1, ToastTone::Success, "Checking for SRV updates…", None),
+            2,
+        );
+        upsert_toast_card(
+            &mut stack,
+            mk(2, ToastTone::Success, "SRV is up to date (v0.9.50)", None),
+            2,
+        );
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].id, 2);
+        assert_eq!(stack[0].title, "SRV is up to date (v0.9.50)");
+
+        // Screenshot upload progress morphs in-place into final paste confirmation.
+        upsert_toast_card(
+            &mut stack,
+            mk(3, ToastTone::Info, "Uploading screenshot…", None),
+            2,
+        );
+        upsert_toast_card(
+            &mut stack,
+            mk(4, ToastTone::Success, "Screenshot pasted (120 KB)", None),
+            2,
+        );
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack[1].id, 4);
+
+        // Same-session alert replaces earlier card for that session; cap stays <= 2.
+        upsert_toast_card(
+            &mut stack,
+            mk(5, ToastTone::Attention, "codex asking", Some(("srv1", "s1"))),
+            2,
+        );
+        upsert_toast_card(
+            &mut stack,
+            mk(6, ToastTone::Success, "codex finished", Some(("srv1", "s1"))),
+            2,
+        );
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack[1].id, 6);
+        assert_eq!(stack[1].title, "codex finished");
     }
 }

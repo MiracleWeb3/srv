@@ -115,52 +115,53 @@ impl AnnouncerCue {
         }
     }
 
-    /// Semantically compatible category pools merged into one shuffle-bag so rich packs
-    /// (like GLaDOS v3.0.0) rotate across 80-160+ lines per event instead of getting trapped
-    /// inside a single 10-clip bucket, while small CESP packs stay cleanly isolated.
+    /// Strictly on-topic primary category pools merged into one shuffle-bag so every event
+    /// always speaks situationally accurate lines (e.g. `NodeOffline` only uses connection-drop
+    /// lines, never unrelated errors or sarcasm).
     pub fn diversity_pool(self) -> &'static [&'static str] {
         match self {
-            Self::Boot => &["srv.boot", "srv.idle.return", "srv.session.spawn"],
+            Self::Boot => &["srv.boot"],
             Self::BootLateNight => &["srv.boot.night", "srv.boot"],
-            Self::ReturnFromIdle => &["srv.idle.return", "srv.boot", "srv.sarcasm"],
-            Self::SessionSpawn => &["srv.session.spawn", "srv.boot", "srv.sarcasm"],
-            Self::FleetLaunch => &["srv.fleet.launch", "srv.session.spawn", "srv.sarcasm"],
-            Self::DoneQuick => &["srv.done.quick", "task.complete", "srv.sarcasm"],
+            Self::ReturnFromIdle => &["srv.idle.return"],
+            Self::SessionSpawn => &["srv.session.spawn"],
+            Self::FleetLaunch => &["srv.fleet.launch", "srv.session.spawn"],
+            Self::DoneQuick => &["srv.done.quick", "task.complete"],
             Self::DoneStandard => &[
                 "task.complete",
                 "srv.done.quick",
                 "srv.done.marathon",
                 "srv.done.streak",
-                "srv.sarcasm",
             ],
-            Self::DoneMarathon => &[
-                "srv.done.marathon",
-                "task.complete",
-                "srv.done.streak",
-                "srv.sarcasm",
-            ],
-            Self::DoneStreak => &[
-                "srv.done.streak",
-                "task.complete",
-                "srv.done.marathon",
-                "srv.sarcasm",
-            ],
-            Self::NeedInput => &[
-                "input.required",
-                "srv.approval",
-                "srv.waiting.nudge",
-                "srv.sarcasm",
-            ],
-            Self::NeedApproval => &["srv.approval", "input.required", "srv.sarcasm"],
-            Self::StillWaiting => &["srv.waiting.nudge", "input.required", "srv.sarcasm"],
+            Self::DoneMarathon => &["srv.done.marathon", "task.complete", "srv.done.streak"],
+            Self::DoneStreak => &["srv.done.streak", "srv.done.marathon", "task.complete"],
+            Self::NeedInput => &["input.required", "srv.approval", "srv.waiting.nudge"],
+            Self::NeedApproval => &["srv.approval", "input.required"],
+            Self::StillWaiting => &["srv.waiting.nudge"],
             Self::RateLimitQuota => &["resource.limit"],
-            Self::ErrorSingle => &["task.error", "srv.error.streak", "srv.sarcasm"],
-            Self::ErrorStreak => &["srv.error.streak", "task.error", "user.spam", "srv.sarcasm"],
-            Self::SessionExited => &["srv.session.exited", "srv.sarcasm"],
-            Self::NodeOffline => &["srv.node.offline", "task.error"],
-            Self::NodeOnline => &["srv.node.online", "srv.boot"],
-            Self::RageInput => &["user.spam", "srv.error.streak"],
-            Self::UpdateReady => &["srv.update.ready", "srv.boot"],
+            Self::ErrorSingle => &["task.error", "srv.error.streak"],
+            Self::ErrorStreak => &["srv.error.streak", "task.error"],
+            Self::SessionExited => &["srv.session.exited"],
+            Self::NodeOffline => &["srv.node.offline"],
+            Self::NodeOnline => &["srv.node.online"],
+            Self::RageInput => &["user.spam"],
+            Self::UpdateReady => &["srv.update.ready"],
+        }
+    }
+
+    /// Optional low-probability (~12%) wildcard spice categories permitted ONLY on broad
+    /// completion/error cues. Specific situational cues (`NodeOffline`, `NodeOnline`,
+    /// `UpdateReady`, `RateLimitQuota`, `NeedApproval`, `StillWaiting`, etc.) return `&[]`
+    /// so they stay 100% strictly on-topic.
+    pub fn spice_categories(self) -> &'static [&'static str] {
+        match self {
+            Self::DoneStandard
+            | Self::DoneQuick
+            | Self::DoneMarathon
+            | Self::DoneStreak
+            | Self::ErrorSingle
+            | Self::ErrorStreak
+            | Self::ReturnFromIdle => &["srv.sarcasm"],
+            _ => &[],
         }
     }
 
@@ -223,17 +224,17 @@ impl AnnouncerCue {
             | Self::RateLimitQuota
             | Self::ErrorSingle
             | Self::ErrorStreak
-            | Self::SessionExited => AnnouncerVerbosity::Focused,
+            | Self::SessionExited
+            | Self::NodeOffline
+            | Self::NodeOnline => AnnouncerVerbosity::Focused,
             Self::Boot
             | Self::BootLateNight
             | Self::FleetLaunch
-            | Self::NodeOffline
             | Self::RageInput
             | Self::UpdateReady => AnnouncerVerbosity::Standard,
-            Self::ReturnFromIdle
-            | Self::SessionSpawn
-            | Self::StillWaiting
-            | Self::NodeOnline => AnnouncerVerbosity::Full,
+            Self::ReturnFromIdle | Self::SessionSpawn | Self::StillWaiting => {
+                AnnouncerVerbosity::Full
+            }
         }
     }
 

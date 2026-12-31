@@ -107,34 +107,34 @@ fn render_extra_badge(extra: usize) -> AnyElement {
         .into_any_element()
 }
 
-/// Crisp 26×26 architectural icon tile — zero oversized squircle chrome or protruding corner pips.
+/// iOS 18 32×32 continuous squircle icon tile — single crisp icon, zero double-icon clutter.
 fn render_notification_avatar(
     agent: Option<&str>,
     _tone: ToastTone,
     tone_color: Rgba,
-    _badge_bg: Rgba,
+    badge_bg: Rgba,
     icon_svg: &'static str,
     _ring_bg: Rgba,
 ) -> AnyElement {
     let agent_clean = agent.map(str::trim).filter(|a| !a.is_empty());
-    let (svg, fg) = if let Some(agent_id) = agent_clean {
+    let (svg, fg, tile_bg) = if let Some(agent_id) = agent_clean {
         let (_, brand_fg) = theme::agent_semantic_colors(agent_id);
-        (icons::agent_icon(agent_id), brand_fg)
+        (icons::agent_icon(agent_id), brand_fg, theme::bg_surface())
     } else {
-        (icon_svg, tone_color)
+        (icon_svg, tone_color, badge_bg)
     };
     div()
-        .w(theme::s(26.0))
-        .h(theme::s(26.0))
-        .rounded(theme::s(6.5))
+        .w(theme::s(32.0))
+        .h(theme::s(32.0))
+        .rounded(theme::s(9.0))
         .flex_shrink_0()
-        .bg(theme::bg_surface())
+        .bg(tile_bg)
         .border_1()
         .border_color(theme::border_subtle())
         .flex()
         .items_center()
         .justify_center()
-        .child(icons::icon(svg, 13.5, fg))
+        .child(icons::icon(svg, 15.0, fg))
         .into_any_element()
 }
 
@@ -184,6 +184,8 @@ pub struct ToastCardData {
     pub exiting: bool,
     pub target_session: Option<(String, String)>,
     pub restart_on_click: bool,
+    /// Optional semantic key used to replace stale/duplicate banners in-place (e.g. `"srv-update"`).
+    pub dedup_key: Option<String>,
 }
 
 pub fn tier_for_notification(
@@ -200,7 +202,7 @@ pub fn tier_for_notification(
     NotificationTier::Standard
 }
 
-/// Clean, slim single-row feed chip for `CompactFeed` mode and secondary stacked alerts.
+/// Clean single-row iOS glass capsule used ONLY when the user explicitly selects `CompactFeed`.
 fn render_compact_feed_chip(
     t: &ToastCardData,
     id_prefix: &str,
@@ -211,8 +213,8 @@ fn render_compact_feed_chip(
     let id = t.id;
     let exiting = t.exiting;
     let hovered = is_toast_hovered(id);
-    let (tone_color, _, icon_svg, card_bg, border_color) = tone_tokens(t.tone);
-    let title_text = truncate_chars(&t.title, 32);
+    let (tone_color, badge_bg, icon_svg, _, _) = tone_tokens(t.tone);
+    let title_text = truncate_chars(&t.title, 34);
     let meta_short = t
         .elapsed_secs
         .filter(|&s| s >= 10)
@@ -222,23 +224,27 @@ fn render_compact_feed_chip(
             (!e.is_empty()).then(|| truncate_chars(e, 16))
         });
     let agent_clean = t.agent.as_deref().map(str::trim).filter(|a| !a.is_empty());
-    let (svg, fg) = if let Some(agent_id) = agent_clean {
-        (icons::agent_icon(agent_id), theme::agent_semantic_colors(agent_id).1)
+    let (svg, fg, tile_bg) = if let Some(agent_id) = agent_clean {
+        (
+            icons::agent_icon(agent_id),
+            theme::agent_semantic_colors(agent_id).1,
+            theme::bg_surface(),
+        )
     } else {
-        (icon_svg, tone_color)
+        (icon_svg, tone_color, badge_bg)
     };
 
     let chip = div()
         .id(SharedString::from(format!("{id_prefix}-feed-{id}")))
-        .max_w(theme::s(336.0))
-        .rounded(theme::s(10.0))
+        .max_w(theme::s(356.0))
+        .rounded_full()
         .overflow_hidden()
-        .bg(card_bg)
+        .bg(theme::glass_surface())
         .border_1()
         .border_color(if hovered {
             theme::ink_muted()
         } else {
-            border_color
+            theme::glass_rim()
         })
         .shadow(crate::views::ui::elevation_popover())
         .cursor_pointer()
@@ -261,26 +267,30 @@ fn render_compact_feed_chip(
             div()
                 .flex_1()
                 .min_w_0()
-                .px(theme::s(10.0))
-                .py(theme::s(7.0))
+                .pl(theme::s(7.0))
+                .pr(theme::s(8.0))
+                .py(theme::s(6.0))
                 .flex()
                 .items_center()
-                .gap(theme::s(7.5))
+                .gap(theme::s(8.0))
                 .child(
                     div()
-                        .w(theme::s(6.0))
-                        .h(theme::s(6.0))
+                        .w(theme::s(22.0))
+                        .h(theme::s(22.0))
                         .rounded_full()
                         .flex_shrink_0()
-                        .bg(tone_color),
+                        .bg(tile_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon(svg, 11.5, fg)),
                 )
-                .child(icons::icon(svg, 12.5, fg))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(theme::st(12.0))
+                        .text_size(theme::st(12.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::ink_bright())
                         .child(SharedString::from(title_text)),
@@ -290,8 +300,7 @@ fn render_compact_feed_chip(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(10.0))
+                            .text_size(theme::st(10.5))
                             .text_color(theme::ink_muted())
                             .child(SharedString::from(m)),
                     )
@@ -299,14 +308,14 @@ fn render_compact_feed_chip(
                 .child(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-feed-x-{id}")))
-                        .w(theme::s(18.0))
-                        .h(theme::s(18.0))
-                        .rounded(theme::s(4.0))
+                        .w(theme::s(20.0))
+                        .h(theme::s(20.0))
+                        .rounded_full()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .opacity(if hovered { 0.9 } else { 0.45 })
+                        .opacity(if hovered { 0.92 } else { 0.36 })
                         .hover(|s| s.bg(theme::bg_surface()).opacity(1.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, window, cx| {
@@ -328,15 +337,14 @@ fn render_compact_feed_chip(
         chip.with_animation(
             SharedString::from(format!("{id_prefix}-feed-out-{id}")),
             Animation::new(Duration::from_millis(140)).with_easing(theme::ease_out_cubic),
-            |c, d| c.opacity(1.0 - d).mr(px(theme::sf(-d * 12.0))),
+            |c, d| c.opacity(1.0 - d).mt(px(theme::sf(-d * 10.0))),
         )
         .into_any_element()
     } else {
         chip.with_animation(
             SharedString::from(format!("{id_prefix}-feed-in-{id}")),
-            Animation::new(Duration::from_millis(180))
-                .with_easing(theme::ease_spring_critically_damped),
-            |c, d| c.opacity(d).mr(px(theme::sf((1.0 - d) * -12.0))),
+            Animation::new(Duration::from_millis(200)).with_easing(theme::ease_apple_spring),
+            |c, d| c.opacity(d).mt(px(theme::sf((1.0 - d) * -12.0))),
         )
         .into_any_element()
     }
@@ -386,32 +394,27 @@ pub fn render_toast_card(
     )
 }
 
-/// Renders an in-app notification banner in the chosen Apple × Game presentation style:
-/// - `LiquidTrophy`: Apple Liquid Glass concentric capsule with GPU specular sheen sweep,
-///   live Codec equalizer bars for `Question`, compact elapsed-time & streak pills for `Major`
-///   completions, spoken voice-pack quote line, and compact Kill-Feed stacking for older items.
-/// - `CompactFeed`: ultra-slim 1-row Apple Glass Kill-Feed chips for high-concurrency multi-agent work.
-/// - `ClassicApple`: quiet macOS Communication Notification banner.
+/// Renders a unified iOS 18 push notification banner (`rounded(18)`, 32×32 continuous squircle
+/// icon tile, single icon, calm frosted glass surface + rim, top-down spring drop-in).
+/// Every card in the stack keeps the exact same visual grammar — no mismatched chip morphing.
 pub fn render_toast_card_styled(
     t: &ToastCardData,
     id_prefix: &str,
     style: NotificationStyle,
-    compact_stack_item: bool,
+    _compact_stack_item: bool,
     on_hover: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    if matches!(style, NotificationStyle::CompactFeed)
-        || (matches!(style, NotificationStyle::LiquidTrophy) && compact_stack_item)
-    {
+    if matches!(style, NotificationStyle::CompactFeed) {
         return render_compact_feed_chip(t, id_prefix, on_hover, on_click, on_dismiss);
     }
 
     let id = t.id;
     let exiting = t.exiting;
     let hovered = is_toast_hovered(id);
-    let (tone_color, badge_bg, icon_svg, card_bg, base_border) = tone_tokens(t.tone);
-    let title_text = truncate_chars(&t.title, 36);
+    let (tone_color, badge_bg, icon_svg, card_bg, _) = tone_tokens(t.tone);
+    let title_text = truncate_chars(&t.title, 38);
     let meta_text = t.eyebrow.trim();
     let elapsed_str = t
         .elapsed_secs
@@ -429,7 +432,7 @@ pub fn render_toast_card_styled(
     let detail_limit = if matches!(t.tone, ToastTone::Error) {
         160
     } else {
-        96
+        104
     };
     let detail_text = t
         .detail
@@ -442,7 +445,8 @@ pub fn render_toast_card_styled(
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty())
-        .map(|q| format!("“{}”", truncate_chars(q, 54)));
+        .map(|q| format!("“{}”", truncate_chars(q, 58)));
+    let is_single_line = detail_text.is_none() && quote_text.is_none();
     let action_hint = if t.restart_on_click {
         Some("Restart")
     } else if t.target_session.is_some() {
@@ -454,15 +458,15 @@ pub fn render_toast_card_styled(
     let card = div()
         .id(SharedString::from(format!("{id_prefix}-card-{id}")))
         .relative()
-        .w(theme::s(336.0))
-        .rounded(theme::s(10.0))
+        .w(theme::s(356.0))
+        .rounded(theme::s(18.0))
         .overflow_hidden()
-        .bg(card_bg)
+        .bg(theme::glass_surface())
         .border_1()
         .border_color(if hovered {
             theme::ink_muted()
         } else {
-            base_border
+            theme::glass_rim()
         })
         .shadow(crate::views::ui::elevation_popover())
         .cursor_pointer()
@@ -486,11 +490,12 @@ pub fn render_toast_card_styled(
             div()
                 .flex_1()
                 .min_w_0()
-                .px(theme::s(12.0))
-                .py(theme::s(10.0))
+                .px(theme::s(13.0))
+                .py(theme::s(10.5))
                 .flex()
-                .items_start()
-                .gap(theme::s(10.0))
+                .when(is_single_line, |el| el.items_center())
+                .when(!is_single_line, |el| el.items_start())
+                .gap(theme::s(11.0))
                 .child(render_notification_avatar(
                     t.agent.as_deref(),
                     t.tone,
@@ -505,7 +510,7 @@ pub fn render_toast_card_styled(
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(theme::s(2.5))
+                        .gap(theme::s(2.0))
                         .child(
                             div()
                                 .w_full()
@@ -517,7 +522,7 @@ pub fn render_toast_card_styled(
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(theme::st(12.5))
+                                        .text_size(theme::st(13.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(if matches!(t.tone, ToastTone::Error) {
                                             theme::danger_ink()
@@ -539,19 +544,18 @@ pub fn render_toast_card_styled(
                                                 .flex_shrink_0()
                                                 .whitespace_nowrap()
                                                 .when(is_act, |el| {
-                                                    el.px(theme::s(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(theme::s(4.0))
+                                                    el.px(theme::s(8.0))
+                                                        .py(px(1.5))
+                                                        .rounded_full()
                                                         .bg(theme::bg_surface())
                                                         .border_1()
                                                         .border_color(theme::border_subtle())
                                                         .text_color(theme::ink_bright())
                                                 })
                                                 .when(!is_act, |el| {
-                                                    el.font_family(theme::mono_font_family())
-                                                        .text_color(theme::ink_muted())
+                                                    el.text_color(theme::ink_muted())
                                                 })
-                                                .text_size(theme::st(10.0))
+                                                .text_size(theme::st(10.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .child(SharedString::from(m)),
                                         )
@@ -560,14 +564,14 @@ pub fn render_toast_card_styled(
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("{id_prefix}-x-{id}")))
-                                        .w(theme::s(18.0))
-                                        .h(theme::s(18.0))
-                                        .rounded(theme::s(4.0))
+                                        .w(theme::s(20.0))
+                                        .h(theme::s(20.0))
+                                        .rounded_full()
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .opacity(if hovered { 0.9 } else { 0.42 })
+                                        .opacity(if hovered { 0.92 } else { 0.34 })
                                         .hover(|s| s.bg(theme::bg_surface()).opacity(1.0))
                                         .active(|s| s.opacity(0.75))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -589,8 +593,8 @@ pub fn render_toast_card_styled(
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .text_size(theme::st(11.5))
-                                    .line_height(theme::st(15.5))
+                                    .text_size(theme::st(12.0))
+                                    .line_height(theme::st(16.0))
                                     .text_color(theme::ink_secondary())
                                     .overflow_hidden()
                                     .child(SharedString::from(d)),
@@ -600,7 +604,7 @@ pub fn render_toast_card_styled(
                             col.child(
                                 div()
                                     .truncate()
-                                    .text_size(theme::st(10.5))
+                                    .text_size(theme::st(11.0))
                                     .text_color(if detail_text.is_some() {
                                         theme::ink_muted()
                                     } else {
@@ -624,22 +628,21 @@ pub fn render_toast_card_styled(
         card.with_animation(
             SharedString::from(format!("{id_prefix}-out-{id}")),
             Animation::new(Duration::from_millis(145)).with_easing(theme::ease_out_cubic),
-            |c, d| c.opacity(1.0 - d).mr(px(theme::sf(-d * 14.0))),
+            |c, d| c.opacity(1.0 - d).mt(px(theme::sf(-d * 10.0))),
         )
         .into_any_element()
     } else {
         card.with_animation(
             SharedString::from(format!("{id_prefix}-in-{id}")),
-            Animation::new(Duration::from_millis(195))
-                .with_easing(theme::ease_spring_critically_damped),
-            |c, d| c.opacity(d).mr(px(theme::sf((1.0 - d) * -14.0))),
+            Animation::new(Duration::from_millis(215)).with_easing(theme::ease_apple_spring),
+            |c, d| c.opacity(d).mt(px(theme::sf((1.0 - d) * -14.0))),
         )
         .into_any_element()
     }
 }
 
-pub const OVERLAY_CARD_W: f32 = 336.0;
-pub const OVERLAY_CARD_H: f32 = 74.0;
+pub const OVERLAY_CARD_W: f32 = 356.0;
+pub const OVERLAY_CARD_H: f32 = 76.0;
 
 pub fn overlay_logical_size(card_count: usize) -> (gpui::Pixels, gpui::Pixels) {
     let n = card_count.clamp(1, 2) as f32;
@@ -798,11 +801,11 @@ fn render_overlay_card_row(
                 .child(
                     div()
                         .id(SharedString::from(format!("sys-toast-x-{id}")))
-                        .w(theme::s(18.0))
-                        .h(theme::s(18.0))
-                        .rounded(theme::s(4.0))
+                        .w(theme::s(20.0))
+                        .h(theme::s(20.0))
+                        .rounded_full()
                         .flex_shrink_0()
-                        .opacity(if is_hovered { 0.9 } else { 0.42 })
+                        .opacity(if is_hovered { 0.92 } else { 0.36 })
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -914,6 +917,19 @@ impl NotificationOverlay {
     ) {
         let id = card.id;
         let ttl_ms = card.ttl_ms;
+        if let Some(ref key) = card.dedup_key {
+            if let Some(pos) = self
+                .cards
+                .iter()
+                .position(|c| c.dedup_key.as_deref() == Some(key.as_str()))
+            {
+                let old = self.cards.remove(pos);
+                if self.hovered_id == Some(old.id) {
+                    self.hovered_id = None;
+                    clear_hovered_toast(old.id);
+                }
+            }
+        }
         self.cards.push(card);
         while self.cards.len() > MAX_QUEUED_CARDS {
             let dropped = self.cards.remove(0);

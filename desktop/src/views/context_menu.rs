@@ -139,12 +139,12 @@ fn estimate_menu_height(items: &[ContextEntry]) -> f32 {
     items
         .iter()
         .map(|it| match it {
-            ContextEntry::Item { .. } => theme::sf(28.0),
-            ContextEntry::SwatchRow { .. } => theme::sf(48.0),
-            ContextEntry::Divider => theme::sf(9.0),
+            ContextEntry::Item { .. } => theme::sf(31.0),
+            ContextEntry::SwatchRow { .. } => theme::sf(50.0),
+            ContextEntry::Divider => theme::sf(10.0),
         })
         .sum::<f32>()
-        + theme::sf(12.0)
+        + theme::sf(14.0)
 }
 
 pub fn clamp_menu_origin(
@@ -172,7 +172,7 @@ pub fn render_context_menu(
     viewport: Size<Pixels>,
     on_close: impl Fn(&mut Window, &mut App) + 'static + Clone,
 ) -> AnyElement {
-    let menu_w = theme::sf(232.0);
+    let menu_w = theme::sf(246.0);
     let est_h = estimate_menu_height(&state.items);
 
     let vh = f32::from(viewport.height).max(240.0);
@@ -190,22 +190,21 @@ pub fn render_context_menu(
         .w(px(menu_w))
         .max_h(px((vh - 16.0).max(160.0)))
         .overflow_y_scroll()
-        .py(theme::s(4.0))
-        .px(theme::s(4.0))
-        .rounded(theme::s(10.0))
+        .p(theme::s(6.0))
+        .rounded(theme::s(14.0))
         .bg(theme::glass_surface())
         .border_1()
         .border_color(theme::glass_rim())
         .shadow(crate::views::ui::elevation_popover())
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        .gap(px(1.5))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .children(state.items.iter().enumerate().map(|(idx, entry)| match entry {
             ContextEntry::Divider => div()
-                .my(theme::s(3.0))
-                .mx(theme::s(6.0))
+                .my(theme::s(4.0))
+                .mx(theme::s(8.0))
                 .h(px(1.0))
                 .bg(theme::border_subtle())
                 .into_any_element(),
@@ -308,22 +307,22 @@ pub fn render_context_menu(
                 let sc = *shortcut;
                 div()
                     .id(SharedString::from(format!("ctx-item-{seq}-{idx}")))
-                    .h(theme::s(26.0))
-                    .px(theme::s(8.0))
-                    .rounded(theme::s(5.0))
+                    .h(theme::s(30.0))
+                    .px(theme::s(10.0))
+                    .rounded(theme::s(8.0))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(theme::s(8.0))
+                    .gap(theme::s(10.0))
                     .cursor_pointer()
                     .hover(move |s| {
                         if is_danger {
                             s.bg(theme::danger_tint()).text_color(theme::danger())
                         } else {
-                            s.bg(theme::bg_list_active()).text_color(theme::ink_bright())
+                            s.bg(theme::bg_elevated()).text_color(theme::ink_bright())
                         }
                     })
-                    .active(|s| s.opacity(0.78))
+                    .active(|s| s.opacity(0.76))
                     .on_click(move |_, w, cx| {
                         cx.stop_propagation();
                         cls(w, cx);
@@ -333,12 +332,12 @@ pub fn render_context_menu(
                         div()
                             .flex()
                             .items_center()
-                            .gap(theme::s(8.0))
+                            .gap(theme::s(9.0))
                             .min_w_0()
                             .overflow_hidden()
                             .child(icons::icon(
                                 ic,
-                                13.0,
+                                13.5,
                                 if is_danger {
                                     theme::danger()
                                 } else {
@@ -349,7 +348,8 @@ pub fn render_context_menu(
                                 div()
                                     .whitespace_nowrap()
                                     .overflow_hidden()
-                                    .text_size(theme::st(12.0))
+                                    .text_size(theme::st(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(if is_danger {
                                         theme::danger()
                                     } else {
@@ -422,7 +422,7 @@ pub fn render_closing_context_menu(
         return None;
     }
 
-    let menu_w = theme::sf(232.0);
+    let menu_w = theme::sf(246.0);
     let est_h = estimate_menu_height(&closing.items);
     let vh = f32::from(viewport.height).max(240.0);
     let max_h = (vh - 16.0).max(160.0);
@@ -437,16 +437,15 @@ pub fn render_closing_context_menu(
         .w(px(menu_w))
         .max_h(px(max_h))
         .overflow_hidden()
-        .py(theme::s(4.0))
-        .px(theme::s(4.0))
-        .rounded(theme::s(10.0))
+        .p(theme::s(6.0))
+        .rounded(theme::s(14.0))
         .bg(theme::glass_surface())
         .border_1()
         .border_color(theme::glass_rim())
         .shadow(crate::views::ui::elevation_popover())
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        .gap(px(1.5))
         .children(closing.items.iter().map(render_closing_entry));
 
     Some(
@@ -464,8 +463,8 @@ pub fn render_closing_context_menu(
 fn render_closing_entry(entry: &ContextEntry) -> AnyElement {
     match entry {
         ContextEntry::Divider => div()
-            .my(theme::s(3.0))
-            .mx(theme::s(6.0))
+            .my(theme::s(4.0))
+            .mx(theme::s(8.0))
             .h(px(1.0))
             .bg(theme::border_subtle())
             .into_any_element(),
@@ -545,23 +544,23 @@ fn render_closing_entry(entry: &ContextEntry) -> AnyElement {
         } => {
             let is_danger = *danger;
             div()
-                .h(theme::s(26.0))
-                .px(theme::s(8.0))
-                .rounded(theme::s(5.0))
+                .h(theme::s(30.0))
+                .px(theme::s(10.0))
+                .rounded(theme::s(8.0))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(theme::s(8.0))
+                .gap(theme::s(10.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(theme::s(8.0))
+                        .gap(theme::s(9.0))
                         .min_w_0()
                         .overflow_hidden()
                         .child(icons::icon(
                             *icon,
-                            13.0,
+                            13.5,
                             if is_danger {
                                 theme::danger()
                             } else {
@@ -572,7 +571,8 @@ fn render_closing_entry(entry: &ContextEntry) -> AnyElement {
                             div()
                                 .whitespace_nowrap()
                                 .overflow_hidden()
-                                .text_size(theme::st(12.0))
+                                .text_size(theme::st(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if is_danger {
                                     theme::danger()
                                 } else {
