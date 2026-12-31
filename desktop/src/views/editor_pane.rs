@@ -1428,6 +1428,7 @@ pub struct EditorPane {
     pub size: i64,
 
     image_preview: Option<Arc<RenderImage>>,
+    image_raw_bytes: Option<(ImageFormat, Arc<Vec<u8>>)>,
     image_loading: bool,
     image_error: Option<String>,
     image_loaded_mod: i64,
@@ -1542,6 +1543,7 @@ impl EditorPane {
             mod_time: 0,
             size: 0,
             image_preview: None,
+            image_raw_bytes: None,
             image_loading: false,
             image_error: None,
             image_loaded_mod: -1,
@@ -1644,15 +1646,19 @@ impl EditorPane {
         let path = self.path.clone();
         let mod_at_req = self.mod_time;
         let svg_renderer = cx.svg_renderer();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(usize, Arc<RenderImage>), String>>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<
+            Result<(usize, Arc<Vec<u8>>, Arc<RenderImage>), String>,
+        >();
         self.rt.spawn(async move {
             let res = match client.read_file_bytes(&path, 20 * 1024 * 1024).await {
                 Ok(bytes) => {
                     let byte_len = bytes.len();
+                    let raw_arc = Arc::new(bytes);
+                    let raw_for_decode = (*raw_arc).clone();
                     tokio::task::spawn_blocking(move || {
-                        Image::from_bytes(fmt, bytes)
+                        Image::from_bytes(fmt, raw_for_decode)
                             .to_image_data_capped(svg_renderer, MAX_IMAGE_PREVIEW_DIM)
-                            .map(|img| (byte_len, img))
+                            .map(|img| (byte_len, raw_arc, img))
                             .map_err(|e| e.to_string())
                     })
                     .await
@@ -1666,25 +1672,27 @@ impl EditorPane {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |pane, cx| {
                     if pane.image_load_gen != load_gen {
-                        if let Ok((_, stale_img)) = res {
+                        if let Ok((_, _, stale_img)) = res {
                             cx.defer(move |cx| cx.drop_image(stale_img, None));
                         }
                         return;
                     }
                     pane.image_loading = false;
                     match res {
-                        Ok((byte_len, render_img)) => {
+                        Ok((byte_len, raw_arc, render_img)) => {
                             if pane.size == 0 {
                                 pane.size = byte_len as i64;
                             }
                             if let Some(old) = pane.image_preview.replace(render_img) {
                                 cx.defer(move |cx| cx.drop_image(old, None));
                             }
+                            pane.image_raw_bytes = Some((fmt, raw_arc));
                             pane.image_loaded_mod = pane.mod_time.max(mod_at_req);
                             pane.image_error = None;
                             pane.loading = false;
                         }
                         Err(err) => {
+                            pane.image_raw_bytes = None;
                             pane.image_error = Some(err);
                             pane.loading = false;
                         }
@@ -1776,7 +1784,31 @@ impl EditorPane {
         }
     }
 
+    pub fn is_showing_image(&self) -> bool {
+        let is_img = image_format_for_path(&self.path).is_some();
+        let is_svg = self.path.to_ascii_lowercase().ends_with(".svg");
+        is_img && !(is_svg && self.show_image_source)
+    }
+
+    pub fn copy_image(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some((fmt, ref raw_arc)) = self.image_raw_bytes {
+            clipboard::copy_image_to_system(raw_arc.clone(), fmt, cx);
+            let name = self.file_name();
+            self.set_toast(format!("Copied image ({name})"), false, cx);
+            true
+        } else if self.is_showing_image() {
+            self.set_toast("Image is still loading…".into(), false, cx);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn copy_all(&mut self, cx: &mut Context<Self>) {
+        if self.is_showing_image() {
+            self.copy_image(cx);
+            return;
+        }
         let content = self.lines.join("\n");
         clipboard::copy_text_to_system(content, cx);
         self.set_toast(format!("Copied {} lines", self.lines.len()), false, cx);
@@ -1823,6 +1855,10 @@ impl EditorPane {
     }
 
     pub fn copy_selection_or_line(&mut self, cx: &mut Context<Self>) {
+        if self.is_showing_image() {
+            self.copy_image(cx);
+            return;
+        }
         if let Some(sel) = self.selected_text() {
             clipboard::copy_text_to_system(sel, cx);
             self.set_toast("Copied selection".into(), false, cx);
@@ -2912,6 +2948,15 @@ impl EditorPane {
                 _ => {}
             }
             // Keep all other keys isolated while Find input is focused so they cannot edit code behind it.
+            return;
+        }
+
+        if self.is_showing_image()
+            && (((mods.control || mods.platform) && !mods.alt && norm == Some('c'))
+                || (mods.control && !mods.shift && !mods.alt && key == "insert"))
+        {
+            cx.stop_propagation();
+            self.copy_image(cx);
             return;
         }
 
@@ -4321,6 +4366,44 @@ impl Render for EditorPane {
                                                 .child("Code"),
                                         )
                                     })
+                                    .child(
+                                        div()
+                                            .id("img-copy-btn")
+                                            .flex_shrink_0()
+                                            .px(theme::s(8.0))
+                                            .py(theme::s(2.0))
+                                            .rounded(theme::s(5.0))
+                                            .bg(theme::bg_surface())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .hover(|s| s.bg(theme::bg_elevated()))
+                                            .active(|s| s.opacity(0.75))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::s(4.0))
+                                            .tooltip(tooltip::tip("Copy Image to Clipboard", Some("Ctrl+C")))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.copy_image(cx);
+                                                }),
+                                            )
+                                            .child(icons::icon(
+                                                icons::COPY,
+                                                11.0,
+                                                theme::ink_primary(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(theme::st(10.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::ink_primary())
+                                                    .child("Copy"),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .id("img-zoom-out")

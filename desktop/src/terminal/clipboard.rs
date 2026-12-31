@@ -746,6 +746,96 @@ fn write_linux_cli_clipboard(text: &str) -> bool {
     ok
 }
 
+#[cfg(target_os = "linux")]
+fn write_linux_cli_image(png_bytes: &[u8]) -> bool {
+    let mut ok = false;
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && pipe_to_cmd("wl-copy", &["--type", "image/png"], png_bytes)
+    {
+        ok = true;
+    }
+    if std::env::var_os("DISPLAY").is_some()
+        && pipe_to_cmd(
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-i"],
+            png_bytes,
+        )
+    {
+        ok = true;
+    }
+    ok
+}
+
+/// Converts arbitrary raster image bytes into canonical PNG bytes + RGBA pixels so any OS
+/// clipboard consumer (X11/Wayland `image/png`, Windows `CF_DIB`, macOS pasteboard) gets a valid image.
+pub fn prepare_clipboard_image(
+    raw_bytes: &[u8],
+    format: gpui::ImageFormat,
+) -> Result<(Vec<u8>, usize, usize, Vec<u8>)> {
+    if raw_bytes.is_empty() {
+        return Err(anyhow!("empty image buffer"));
+    }
+    if format == gpui::ImageFormat::Svg {
+        return Err(anyhow!("svg requires text fallback"));
+    }
+    let decoded = image::load_from_memory(raw_bytes).context("failed to decode image for clipboard")?;
+    let rgba_img = decoded.to_rgba8();
+    let (w, h) = (rgba_img.width() as usize, rgba_img.height() as usize);
+    let rgba = rgba_img.into_raw();
+    let png_bytes = if detect_image_mime(raw_bytes) == Some("image/png") {
+        raw_bytes.to_vec()
+    } else {
+        encode_rgba_to_png(&rgba, w, h)?
+    };
+    Ok((png_bytes, w, h, rgba))
+}
+
+pub fn write_clipboard_image(raw_bytes: &[u8], format: gpui::ImageFormat) -> Result<()> {
+    if format == gpui::ImageFormat::Svg {
+        let txt = String::from_utf8_lossy(raw_bytes);
+        return write_clipboard_text(&txt);
+    }
+    let (png_bytes, width, height, rgba) = prepare_clipboard_image(raw_bytes, format)?;
+    #[cfg(target_os = "linux")]
+    let cli_ok = write_linux_cli_image(&png_bytes);
+    #[cfg(target_os = "linux")]
+    if cli_ok {
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = png_bytes;
+
+    with_clipboard(|cb| {
+        cb.set_image(arboard::ImageData {
+            width,
+            height,
+            bytes: std::borrow::Cow::Borrowed(&rgba),
+        })
+        .context("failed to set system clipboard image")
+    })
+}
+
+/// Writes an image to BOTH GPUI's clipboard (for instant internal pastes) and the native OS
+/// clipboard (Linux `wl-copy`/`xclip` `image/png` + `arboard` cross-platform RGBA fallback).
+pub fn copy_image_to_system(
+    raw_bytes: std::sync::Arc<Vec<u8>>,
+    format: gpui::ImageFormat,
+    cx: &mut gpui::App,
+) {
+    if format == gpui::ImageFormat::Svg {
+        let txt = String::from_utf8_lossy(&raw_bytes).into_owned();
+        copy_text_to_system(txt, cx);
+        return;
+    }
+    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(
+        format,
+        (*raw_bytes).clone(),
+    )));
+    std::thread::spawn(move || {
+        let _ = write_clipboard_image(&raw_bytes, format);
+    });
+}
+
 pub fn write_clipboard_text(text: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     let cli_ok = write_linux_cli_clipboard(text);
@@ -866,5 +956,29 @@ mod tests {
             Some("/tmp/clip_1_abcd.png")
         );
         assert!(lookup_cached_upload("https://other.test", &hash).is_none());
+    }
+
+    #[test]
+    fn prepare_clipboard_image_preserves_png_and_converts_jpeg_to_png() {
+        let rgba = vec![0x30, 0x80, 0xC0, 0xFF].repeat(16 * 12);
+        let png = encode_rgba_to_png(&rgba, 16, 12).expect("encode png");
+        let (out_png, w, h, out_rgba) =
+            prepare_clipboard_image(&png, gpui::ImageFormat::Png).expect("png prep");
+        assert_eq!((w, h), (16, 12));
+        assert_eq!(out_png, png);
+        assert_eq!(out_rgba.len(), 16 * 12 * 4);
+
+        let mut jpg = Vec::new();
+        let dyn_img = image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(16, 12, rgba).expect("rgba img"),
+        );
+        dyn_img
+            .to_rgb8()
+            .write_to(&mut Cursor::new(&mut jpg), image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let (conv_png, cw, ch, _) =
+            prepare_clipboard_image(&jpg, gpui::ImageFormat::Jpeg).expect("jpeg prep");
+        assert_eq!((cw, ch), (16, 12));
+        assert_eq!(detect_image_mime(&conv_png), Some("image/png"));
     }
 }

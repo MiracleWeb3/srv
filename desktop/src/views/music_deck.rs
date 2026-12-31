@@ -163,42 +163,31 @@ pub fn render_titlebar_music_capsule(
     let badge = cur.map(|t| t.source.short_badge()).unwrap_or("…");
     let bands = tel.bands;
     let bar_accent = accent;
-    let bar_muted = theme::ink_muted();
     let active_viz = is_playing && player.viz_mode != VizMode::Eco;
+    let has_cover = active_cover.is_some();
 
-    let mini_eq = canvas(
-        move |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window, _| {
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let bw = f32::from(bounds.size.width);
-            let bh = f32::from(bounds.size.height);
-            let n = 5usize;
-            let gap = 1.6_f32;
-            let w = ((bw - gap * (n as f32 - 1.0)) / n as f32).max(1.5);
-            let idxs = [0usize, 2, 4, 5, 7];
-            for (i, &bi) in idxs.iter().enumerate() {
-                let raw = if active_viz {
-                    bands[bi].clamp(0.14, 1.0)
-                } else if is_playing {
-                    0.35 + ((i % 3) as f32) * 0.14
-                } else {
-                    0.22
-                };
-                let h = (bh * raw).max(2.5);
-                let x = ox + i as f32 * (w + gap);
-                let y = oy + (bh - h);
-                let col = if is_playing { bar_accent } else { bar_muted };
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
-                    col,
-                ));
-            }
-        },
-    )
-    .w(theme::s(15.0))
-    .h(theme::s(12.0))
-    .flex_shrink_0();
+    let mini_eq = is_playing.then(|| {
+        canvas(
+            move |_, _, _| {},
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                let bw = f32::from(bounds.size.width);
+                let bh = f32::from(bounds.size.height);
+                for (rx, ry, w, h) in mini_eq_bar_rects(bw, bh, bands, active_viz) {
+                    let mut quad = fill(
+                        Bounds::new(point(px(ox + rx), px(oy + ry)), size(px(w), px(h))),
+                        bar_accent,
+                    );
+                    quad.corner_radii = gpui::Corners::all(px(w * 0.5));
+                    window.paint_quad(quad);
+                }
+            },
+        )
+        .w(theme::s(12.0))
+        .h(theme::s(12.0))
+        .flex_shrink_0()
+    });
 
     let act_toggle = on_action.clone();
     let act_play = on_action.clone();
@@ -208,7 +197,7 @@ pub fn render_titlebar_music_capsule(
         .id("tb-music-capsule")
         .h(theme::s(28.0))
         .max_w(theme::s(226.0))
-        .pl(theme::s(6.0))
+        .pl(theme::s(if has_cover { 5.0 } else { 9.0 }))
         .pr(theme::s(4.0))
         .rounded_full()
         .bg(if deck_open {
@@ -248,7 +237,18 @@ pub fn render_titlebar_music_capsule(
                     .child(img(cover).size_full().object_fit(ObjectFit::Cover)),
             )
         })
-        .child(mini_eq)
+        .when_some(mini_eq, |el, eq| el.child(eq))
+        .when(!is_playing && !has_cover, |el| {
+            el.child(icons::icon(
+                icons::MUSIC_NOTE,
+                12.0,
+                if is_loading {
+                    accent
+                } else {
+                    theme::ink_muted()
+                },
+            ))
+        })
         .child(
             div()
                 .flex_1()
@@ -2503,4 +2503,54 @@ fn render_volume_slider(
                 ))),
         )
         .into_any_element()
+}
+
+fn mini_eq_bar_rects(
+    bw: f32,
+    bh: f32,
+    bands: [f32; 8],
+    active_viz: bool,
+) -> [(f32, f32, f32, f32); 3] {
+    let n = 3usize;
+    let gap = (bw * 0.16).clamp(1.0, 2.0);
+    let bar_w = ((bw - gap * (n as f32 - 1.0)) / n as f32).clamp(1.0, 3.0);
+    let total_w = bar_w * n as f32 + gap * (n as f32 - 1.0);
+    let start_x = ((bw - total_w) * 0.5).max(0.0);
+    let idxs = [1usize, 4, 6];
+    let fallback = [0.48_f32, 0.84, 0.62];
+    let mut out = [(0.0, 0.0, 0.0, 0.0); 3];
+    for i in 0..n {
+        let raw = if active_viz {
+            bands[idxs[i]].clamp(0.24, 1.0)
+        } else {
+            fallback[i]
+        };
+        let h = (bh * raw).clamp(2.5, bh.max(2.5));
+        let x = start_x + i as f32 * (bar_w + gap);
+        let y = (bh - h) * 0.5;
+        out[i] = (x, y, bar_w, h);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mini_eq_bar_rects;
+
+    #[test]
+    fn mini_eq_bars_never_overflow_bounds_at_any_ui_scale() {
+        for bw in [6.0_f32, 8.4, 10.5, 12.0, 18.0] {
+            let bh = bw;
+            let rects = mini_eq_bar_rects(bw, bh, [0.5; 8], true);
+            for (x, y, w, h) in rects {
+                assert!(x >= 0.0, "x={x} negative for bw={bw}");
+                assert!(
+                    x + w <= bw + 0.01,
+                    "bar overflows right edge: x+w={} > bw={bw}",
+                    x + w
+                );
+                assert!(y >= -0.01 && y + h <= bh + 0.01);
+            }
+        }
+    }
 }

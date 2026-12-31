@@ -12409,9 +12409,9 @@ impl Workspace {
     ) {
         let ws = cx.entity().clone();
         let found_tab = self.find_tab_by_editor_pane(&pane);
-        let (host, path) = {
+        let (host, path, showing_image) = {
             let e = pane.read(cx);
-            (e.server_host.clone(), e.path.clone())
+            (e.server_host.clone(), e.path.clone(), e.is_showing_image())
         };
         let e_copy = pane.clone();
         let e1 = pane.clone();
@@ -12426,43 +12426,58 @@ impl Workspace {
         let popped = self.code_window.is_some()
             && window.window_handle() != self.main_window;
 
-        let mut items = vec![
-            ContextEntry::item(icons::CHECK, "Save", Some("Ctrl+S"), move |_, cx| {
-                e1.update(cx, |e, cx| e.save(false, cx));
-            }),
-            ContextEntry::item(icons::SEARCH, "Find", Some("Ctrl+F"), move |_, cx| {
-                e2.update(cx, |e, cx| e.open_search(cx));
-            }),
-            ContextEntry::Divider,
-            ContextEntry::item(icons::COPY, "Copy", Some("Ctrl+C"), move |_, cx| {
-                e_copy.update(cx, |e, cx| e.copy_selection_or_line(cx));
-            }),
-            ContextEntry::item(icons::COPY, "Copy All", None, move |_, cx| {
-                e3.update(cx, |e, cx| e.copy_all(cx));
-            }),
-            ContextEntry::item(icons::COPY, "Copy Path", None, move |_, cx| {
-                w_cp.update(cx, |ws, cx| ws.copy_to_clipboard("path", &p_cp, cx));
-            }),
-            ContextEntry::Divider,
-            ContextEntry::item(icons::CLOUD_DOWNLOAD, "Open on PC", None, move |_, cx| {
-                w_pc.update(cx, |ws, cx| ws.open_file_on_pc(&host, p_pc.clone(), cx));
-            }),
-            ContextEntry::item(icons::REFRESH, "Reload from Server", None, move |_, cx| {
-                e4.update(cx, |e, cx| e.reload_from_remote(cx));
-            }),
-            ContextEntry::item(
-                icons::OPEN_EXTERNAL,
-                if popped {
-                    "Dock File View to Main Window"
-                } else {
-                    "Pop Out File View to Fullscreen Window"
-                },
-                Some("Ctrl+Shift+O"),
+        let mut items = Vec::new();
+        if showing_image {
+            items.push(ContextEntry::item(
+                icons::COPY,
+                "Copy Image",
+                Some("Ctrl+C"),
                 move |_, cx| {
-                    w6.update(cx, |ws, cx| ws.toggle_code_window(cx));
+                    e_copy.update(cx, |e, cx| {
+                        e.copy_image(cx);
+                    });
                 },
-            ),
-        ];
+            ));
+            items.push(ContextEntry::item(icons::COPY, "Copy Path", None, move |_, cx| {
+                w_cp.update(cx, |ws, cx| ws.copy_to_clipboard("path", &p_cp, cx));
+            }));
+        } else {
+            items.push(ContextEntry::item(icons::CHECK, "Save", Some("Ctrl+S"), move |_, cx| {
+                e1.update(cx, |e, cx| e.save(false, cx));
+            }));
+            items.push(ContextEntry::item(icons::SEARCH, "Find", Some("Ctrl+F"), move |_, cx| {
+                e2.update(cx, |e, cx| e.open_search(cx));
+            }));
+            items.push(ContextEntry::Divider);
+            items.push(ContextEntry::item(icons::COPY, "Copy", Some("Ctrl+C"), move |_, cx| {
+                e_copy.update(cx, |e, cx| e.copy_selection_or_line(cx));
+            }));
+            items.push(ContextEntry::item(icons::COPY, "Copy All", None, move |_, cx| {
+                e3.update(cx, |e, cx| e.copy_all(cx));
+            }));
+            items.push(ContextEntry::item(icons::COPY, "Copy Path", None, move |_, cx| {
+                w_cp.update(cx, |ws, cx| ws.copy_to_clipboard("path", &p_cp, cx));
+            }));
+        }
+        items.push(ContextEntry::Divider);
+        items.push(ContextEntry::item(icons::CLOUD_DOWNLOAD, "Open on PC", None, move |_, cx| {
+            w_pc.update(cx, |ws, cx| ws.open_file_on_pc(&host, p_pc.clone(), cx));
+        }));
+        items.push(ContextEntry::item(icons::REFRESH, "Reload from Server", None, move |_, cx| {
+            e4.update(cx, |e, cx| e.reload_from_remote(cx));
+        }));
+        items.push(ContextEntry::item(
+            icons::OPEN_EXTERNAL,
+            if popped {
+                "Dock File View"
+            } else {
+                "Pop Out File View"
+            },
+            Some("Ctrl+Shift+O"),
+            move |_, cx| {
+                w6.update(cx, |ws, cx| ws.toggle_code_window(cx));
+            },
+        ));
 
         if let Some((slot, idx)) = found_tab {
             let tab = &self.groups[slot].tabs[idx];
@@ -12559,41 +12574,43 @@ impl Workspace {
                     ));
                 }
             }
-            items.push(ContextEntry::Divider);
-            let w_dec = ws.clone();
-            items.push(ContextEntry::item(
-                icons::CHEVRON_DOWN,
-                format!("Smaller Text (−1 pt · {eff_pt:.1}pt)"),
-                None,
-                move |_, cx| {
-                    w_dec.update(cx, |ws, cx| {
-                        ws.adjust_pane_font_size(slot, tab_id, Some(-1.0), cx);
-                    });
-                },
-            ));
-            let w_inc = ws.clone();
-            items.push(ContextEntry::item(
-                icons::ARROW_UP,
-                "Larger Text (+1 pt)",
-                None,
-                move |_, cx| {
-                    w_inc.update(cx, |ws, cx| {
-                        ws.adjust_pane_font_size(slot, tab_id, Some(1.0), cx);
-                    });
-                },
-            ));
-            if has_custom_font {
-                let w_rst = ws.clone();
+            if !showing_image {
+                items.push(ContextEntry::Divider);
+                let w_dec = ws.clone();
                 items.push(ContextEntry::item(
-                    icons::REFRESH,
-                    "Reset Text Size",
+                    icons::CHEVRON_DOWN,
+                    format!("Smaller Text (−1 pt · {eff_pt:.1}pt)"),
                     None,
                     move |_, cx| {
-                        w_rst.update(cx, |ws, cx| {
-                            ws.adjust_pane_font_size(slot, tab_id, None, cx);
+                        w_dec.update(cx, |ws, cx| {
+                            ws.adjust_pane_font_size(slot, tab_id, Some(-1.0), cx);
                         });
                     },
                 ));
+                let w_inc = ws.clone();
+                items.push(ContextEntry::item(
+                    icons::ARROW_UP,
+                    "Larger Text (+1 pt)",
+                    None,
+                    move |_, cx| {
+                        w_inc.update(cx, |ws, cx| {
+                            ws.adjust_pane_font_size(slot, tab_id, Some(1.0), cx);
+                        });
+                    },
+                ));
+                if has_custom_font {
+                    let w_rst = ws.clone();
+                    items.push(ContextEntry::item(
+                        icons::REFRESH,
+                        "Reset Text Size",
+                        None,
+                        move |_, cx| {
+                            w_rst.update(cx, |ws, cx| {
+                                ws.adjust_pane_font_size(slot, tab_id, None, cx);
+                            });
+                        },
+                    ));
+                }
             }
             let w_cfg = ws;
             items.push(ContextEntry::item(
