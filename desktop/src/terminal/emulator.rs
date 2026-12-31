@@ -1027,7 +1027,11 @@ impl TerminalEmulator {
                     if flags.contains(Flags::HIDDEN) {
                         fg = bg;
                     }
-                    let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                    let ch = if cell.c == '\0' || cell.c.is_control() {
+                        ' '
+                    } else {
+                        cell.c
+                    };
                     let next_cell = SnapshotCell {
                         c: ch,
                         style: CellStyle {
@@ -1193,7 +1197,11 @@ impl TerminalEmulator {
                     fg = bg;
                 }
 
-                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let ch = if cell.c == '\0' || cell.c.is_control() {
+                    ' '
+                } else {
+                    cell.c
+                };
                 self.scratch_rows[line_idx as usize][col_idx] = SnapshotCell {
                     c: ch,
                     style: CellStyle {
@@ -1788,6 +1796,32 @@ pub fn match_tab_hotkey(
     None
 }
 
+/// Sanitizes server-rendered synchronized `WireFrame` payloads (`\x1b[?2026h\x1b[?25l\x1b[?7l`),
+/// replacing any leaked literal `\t` cell-artifact from older `RealVt` servers (`v0.9.43`–`v0.9.45`,
+/// where `alacritty_terminal::put_tab` stored `'\t'` in a single blank cell) with a 1-cell `' '`
+/// so the client never expands a single cell into an 8-column tab jump that shifts input text
+/// right of the cursor. Zero-allocation fast path when no `\t` is present.
+pub fn sanitize_srv_wire_frame(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !bytes.contains(&b'\t') {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    const SYNC_FRAME_MARKER: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[?7l";
+    if bytes
+        .windows(SYNC_FRAME_MARKER.len())
+        .any(|w| w == SYNC_FRAME_MARKER)
+    {
+        let mut out = bytes.to_vec();
+        for b in &mut out {
+            if *b == b'\t' {
+                *b = b' ';
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    }
+}
+
 /// Encodes a GPUI keystroke into exact VT/xterm escape sequences for binary WS input.
 pub fn encode_keystroke(
     key: &str,
@@ -2350,6 +2384,20 @@ mod tests {
             Some(vec![0x03])
         );
         assert_eq!(normalize_hotkey("ц", None), Some('w'));
+
+        // Exact frame shape emitted by v0.9.43 RealVt when cell(24) held `'\t'` from `put_tab`.
+        let wire = "\x1b[?2026h\x1b[?25l\x1b[?7l\x1b[1;1H\x1b[2K> а еще мне надо какойто\tспособ чтобы шарить сессии, то есть фо\x1b[1;64H\x1b[?25h\x1b[?2026l";
+        let sanitized = sanitize_srv_wire_frame(wire.as_bytes());
+        let mut emu_tab = TerminalEmulator::new(120, 10);
+        emu_tab.feed_bytes(&sanitized);
+        let snap_tab = emu_tab.snapshot();
+        assert_eq!(
+            snap_tab.plain_lines()[0],
+            "> а еще мне надо какойто способ чтобы шарить сессии, то есть фо"
+        );
+        assert_eq!(snap_tab.cursor.col, 63);
+        assert_eq!(snap_tab.rows_data[0][24].c, ' ');
+        assert_eq!(snap_tab.rows_data[0][25].c, 'с');
 
         // Selection survives server incremental CSI 2K repaints.
         let mut emu = TerminalEmulator::new(40, 6);

@@ -464,7 +464,13 @@ impl RealVt {
                 cur_attrs = attrs;
             }
 
-            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            // Never emit raw C0 control bytes (especially `'\t'` stored by `alacritty_terminal::put_tab`)
+            // into cell-by-cell wire frames: a literal `\t` at col 24 jumps the receiving terminal to col 32!
+            let ch = if cell.c == '\0' || cell.c.is_control() {
+                ' '
+            } else {
+                cell.c
+            };
             out.push(ch);
             if let Some(zw) = cell.zerowidth() {
                 for &z in zw {
@@ -496,7 +502,13 @@ impl RealVt {
             {
                 continue;
             }
-            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            // Never emit raw C0 control bytes (especially `'\t'` stored by `alacritty_terminal::put_tab`)
+            // into cell-by-cell wire frames: a literal `\t` at col 24 jumps the receiving terminal to col 32!
+            let ch = if cell.c == '\0' || cell.c.is_control() {
+                ' '
+            } else {
+                cell.c
+            };
             out.push(ch);
             if let Some(zw) = cell.zerowidth() {
                 for &z in zw {
@@ -987,5 +999,29 @@ mod tests {
         // Corrupt/truncated OSC 52 must NEVER leak raw base64 into clipboard!
         let _ = vt.feed(b"\x1b]52;c;!!!NOT_VALID_BASE64!!!\x07");
         assert!(build_real_wire_frame(&vt, false, 5, false, &mut ca).is_none());
+    }
+
+    #[test]
+    fn real_vt_never_leaks_literal_tab_cells_from_put_tab_cursor_optimization() {
+        let mut vt = RealVt::new(120, 24, 512);
+        // Reproduces agy / Bubbletea cursor optimization (`\x1b[?5W` + `\t` at col 24 followed by
+        // cursor repositioning + `\x1b[C` space skip): `alacritty_terminal::put_tab` stores literal
+        // `'\t'` in cell(24), which MUST serialize as `' '` instead of `\t` (which would jump col 24 -> 32!).
+        let _ = vt.feed(b"\x1b[?5W\x1b[1;25H\t\x1b[1;1H");
+        let _ = vt.feed("> а еще мне надо какойто\x1b[Cспособ чтобы шарить сессии, то есть фо".as_bytes());
+        let mut c = RealStreamClientState { desktop: true, ..Default::default() };
+        let frame = build_real_wire_frame(&vt, false, 1, true, &mut c).unwrap();
+        assert!(
+            !frame.data.contains('\t'),
+            "wire frame leaked literal TAB byte (causes 8-col cursor drift!): {:?}",
+            frame.data
+        );
+        let mut plain = String::new();
+        vt.render_plain_into(&mut plain);
+        assert!(
+            plain.starts_with("> а еще мне надо какойто способ чтобы шарить сессии, то есть фо"),
+            "plain text corrupted: {plain:?}"
+        );
+        assert!(!plain.contains('\t'));
     }
 }

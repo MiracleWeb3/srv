@@ -507,7 +507,7 @@ impl Element for TerminalElement {
             let mut current_byte_len = 0usize;
 
             for cell in &row[..last_non_blank] {
-                let ch = if cell.wide_spacer || cell.c == '\n' || cell.c == '\r' || cell.c == '\0' {
+                let ch = if cell.wide_spacer || cell.c.is_control() {
                     ' '
                 } else {
                     cell.c

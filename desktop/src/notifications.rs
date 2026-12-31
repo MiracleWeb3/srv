@@ -15,6 +15,7 @@ const BUSY_BURST_DURATION: Duration = Duration::from_millis(1200);
 const IDLE_DONE_QUIET: Duration = Duration::from_millis(3000);
 const SHELL_BUSY_GAP: Duration = Duration::from_secs(6);
 const USER_TYPING_ECHO_WINDOW: Duration = Duration::from_secs(4);
+const ACTIVE_INPUT_QUESTION_SUPPRESS: Duration = Duration::from_secs(20);
 const SESSION_ALERT_COOLDOWN: Duration = Duration::from_secs(6);
 const TERMINAL_ALERT_COOLDOWN: Duration = Duration::from_secs(4);
 const DONE_EXIT_DEDUP: Duration = Duration::from_secs(15);
@@ -111,6 +112,55 @@ impl AnnouncerCue {
             Self::NodeOnline => &["srv.node.online", "task.acknowledge", "session.start"],
             Self::RageInput => &["user.spam", "srv.error.streak", "task.error"],
             Self::UpdateReady => &["srv.update.ready", "task.complete", "session.start"],
+        }
+    }
+
+    /// Semantically compatible category pools merged into one shuffle-bag so rich packs
+    /// (like GLaDOS v3.0.0) rotate across 80-160+ lines per event instead of getting trapped
+    /// inside a single 10-clip bucket, while small CESP packs stay cleanly isolated.
+    pub fn diversity_pool(self) -> &'static [&'static str] {
+        match self {
+            Self::Boot => &["srv.boot", "srv.idle.return", "srv.session.spawn"],
+            Self::BootLateNight => &["srv.boot.night", "srv.boot"],
+            Self::ReturnFromIdle => &["srv.idle.return", "srv.boot", "srv.sarcasm"],
+            Self::SessionSpawn => &["srv.session.spawn", "srv.boot", "srv.sarcasm"],
+            Self::FleetLaunch => &["srv.fleet.launch", "srv.session.spawn", "srv.sarcasm"],
+            Self::DoneQuick => &["srv.done.quick", "task.complete", "srv.sarcasm"],
+            Self::DoneStandard => &[
+                "task.complete",
+                "srv.done.quick",
+                "srv.done.marathon",
+                "srv.done.streak",
+                "srv.sarcasm",
+            ],
+            Self::DoneMarathon => &[
+                "srv.done.marathon",
+                "task.complete",
+                "srv.done.streak",
+                "srv.sarcasm",
+            ],
+            Self::DoneStreak => &[
+                "srv.done.streak",
+                "task.complete",
+                "srv.done.marathon",
+                "srv.sarcasm",
+            ],
+            Self::NeedInput => &[
+                "input.required",
+                "srv.approval",
+                "srv.waiting.nudge",
+                "srv.sarcasm",
+            ],
+            Self::NeedApproval => &["srv.approval", "input.required", "srv.sarcasm"],
+            Self::StillWaiting => &["srv.waiting.nudge", "input.required", "srv.sarcasm"],
+            Self::RateLimitQuota => &["resource.limit"],
+            Self::ErrorSingle => &["task.error", "srv.error.streak", "srv.sarcasm"],
+            Self::ErrorStreak => &["srv.error.streak", "task.error", "user.spam", "srv.sarcasm"],
+            Self::SessionExited => &["srv.session.exited", "srv.sarcasm"],
+            Self::NodeOffline => &["srv.node.offline", "task.error"],
+            Self::NodeOnline => &["srv.node.online", "srv.boot"],
+            Self::RageInput => &["user.spam", "srv.error.streak"],
+            Self::UpdateReady => &["srv.update.ready", "srv.boot"],
         }
     }
 
@@ -359,6 +409,7 @@ struct TrackedSession {
     last_bell_at: Option<Instant>,
     last_done_or_exit_at: Option<Instant>,
     last_typing_at: Option<Instant>,
+    last_input_at: Option<Instant>,
     waiting_since: Option<Instant>,
     waiting_nudged: bool,
     consecutive_errors: u32,
@@ -427,7 +478,6 @@ impl SessionNotifier {
                 let was_waiting = prev.waiting;
                 let was_working = prev.working;
                 let was_exited = prev.exited;
-                let prev_q_sig = prev.question_sig;
                 let prev_err_sig = prev.error_sig;
                 let content_changed =
                     s.updated > prev.last_updated_ms && preview_hash != prev.last_preview_hash;
@@ -479,13 +529,18 @@ impl SessionNotifier {
                         let elapsed_secs = prev
                             .active_started_at
                             .map(|t| now.duration_since(t).as_secs());
-                        let new_question = !was_waiting
-                            || (q_sig != 0
-                                && q_sig != prev_q_sig
-                                && prev
-                                    .last_alert_at
-                                    .map(|t| now.duration_since(t) >= SESSION_ALERT_COOLDOWN)
-                                    .unwrap_or(true));
+                        // Alert ONLY ONCE per waiting episode (`!was_waiting`). Never re-fire while
+                        // staying inside a multi-question wizard, moving ↑/↓ options, or typing into
+                        // custom answer inputs (`> 3. ...`), and suppress rapid back-to-back flickers
+                        // while the user is actively interacting with this session.
+                        let recently_interacted = prev
+                            .last_input_at
+                            .is_some_and(|t| now.duration_since(t) < ACTIVE_INPUT_QUESTION_SUPPRESS);
+                        let cooled = prev
+                            .last_alert_at
+                            .map(|t| now.duration_since(t) >= SESSION_ALERT_COOLDOWN)
+                            .unwrap_or(true);
+                        let new_question = !was_waiting && !recently_interacted && cooled;
                         prev.was_busy = false;
                         prev.notified_idle = true;
                         prev.active_started_at = None;
@@ -643,6 +698,7 @@ impl SessionNotifier {
                     last_bell_at: None,
                     last_done_or_exit_at: None,
                     last_typing_at: None,
+                    last_input_at: None,
                     waiting_since: if is_waiting { Some(now) } else { None },
                     waiting_nudged: false,
                     consecutive_errors: 0,
@@ -765,6 +821,7 @@ impl SessionNotifier {
 
         let key = format!("{server_host}:{session_id}");
         if let Some(tr) = self.sessions.get_mut(&key) {
+            tr.last_input_at = Some(now);
             tr.waiting_since = None;
             tr.waiting_nudged = false;
             if submitted {
@@ -780,6 +837,19 @@ impl SessionNotifier {
             }
         }
         returned_from_idle.then_some(AnnouncerCue::ReturnFromIdle)
+    }
+
+    pub fn is_session_recently_interacted(
+        &self,
+        server_host: &str,
+        session_id: &str,
+        now: Instant,
+    ) -> bool {
+        let key = format!("{server_host}:{session_id}");
+        self.sessions
+            .get(&key)
+            .and_then(|tr| tr.last_input_at)
+            .is_some_and(|t| now.duration_since(t) < ACTIVE_INPUT_QUESTION_SUPPRESS)
     }
 
     /// Records a Ctrl+C / SIGINT interrupt. Fires `AnnouncerCue::RageInput` when 4+ rapid
@@ -823,6 +893,16 @@ impl SessionNotifier {
         let mut elapsed_secs = None;
         let mut err_streak = 0u32;
         if let Some(tr) = self.sessions.get_mut(&key) {
+            let recently_interacted = tr
+                .last_input_at
+                .is_some_and(|t| now.duration_since(t) < ACTIVE_INPUT_QUESTION_SUPPRESS);
+            // Suppress redundant Question / Bell OSC pings while the user is already actively
+            // answering a prompt or navigating a multi-question wizard in this session.
+            if matches!(kind, NotificationKind::Question | NotificationKind::Bell)
+                && (tr.waiting || recently_interacted)
+            {
+                return None;
+            }
             // If the agent is still mid-task (e.g. step 4/6), downgrade non-urgent alerts to
             // a silent visual checkpoint (`Bell`) and preserve `was_busy` so real completion still alerts!
             if tr.working && matches!(kind, NotificationKind::Completed | NotificationKind::Bell) {
@@ -1213,14 +1293,41 @@ pub fn detect_question_prompt(preview: &[String]) -> Option<String> {
         return None;
     }
 
-    for &line in tail.iter().rev() {
+    let is_wizard_chrome = |line: &str| -> bool {
         let low = line.to_lowercase();
         let is_footer_hint = low.contains("enter to select")
+            || low.contains("enter to submit")
             || low.contains("esc to cancel")
             || low.contains("↑/↓ to navigate")
             || low.contains("use arrow keys")
-            || low.contains("tab to toggle");
-        if !is_footer_hint {
+            || low.contains("tab to toggle")
+            || low.contains("ctrl+g to edit");
+        if is_footer_hint {
+            return true;
+        }
+        let trimmed = line.trim_start_matches(['>', '❯', '•', '›', ' ']);
+        let starts_numbered_choice = trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit())
+            && trimmed
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with('.');
+        let is_user_cursor_line = line.starts_with('>') || line.starts_with('❯');
+        starts_numbered_choice || is_user_cursor_line
+    };
+
+    // 1. Prefer the actual question line ending in `?` (e.g. Claude AskUserQuestion header).
+    for &line in tail.iter().rev() {
+        if !is_wizard_chrome(line) && line.contains('?') {
+            if let Some(ex) = clean_excerpt(line) {
+                return Some(ex);
+            }
+        }
+    }
+    // 2. Otherwise pick the last non-chrome, non-choice prompt line.
+    for &line in tail.iter().rev() {
+        if !is_wizard_chrome(line) {
             if let Some(ex) = clean_excerpt(line) {
                 return Some(ex);
             }
@@ -3193,6 +3300,7 @@ mod tests {
             exited,
             shell: agent == "shell",
             shared: false,
+            shared_with: Vec::new(),
             read_only: false,
             can_share: false,
             share_read_only: false,
@@ -3240,12 +3348,134 @@ mod tests {
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].kind, NotificationKind::Question);
         assert!(evs[0].kind.should_play_sound());
-        assert!(evs[0].detail.as_deref().unwrap_or("").contains("SQLite"));
+        assert!(evs[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("Which database should we use?"));
 
         let exited = make_session("s1", "API", "claude", false, true, 4000, &["Done."]);
         let evs = notifier.update("srv1", &[exited], t0 + Duration::from_secs(10));
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].kind, NotificationKind::Exited);
+    }
+
+    #[test]
+    fn suppresses_question_spam_during_multi_question_wizard_and_active_typing() {
+        let mut notifier = SessionNotifier::new();
+        let t0 = Instant::now();
+
+        let init = make_session("s1", "niggerpenis", "claude", false, false, 1000, &["Working..."]);
+        assert!(notifier.update("srv1", &[init], t0).is_empty());
+
+        // 1. Agent opens multi-tab AskUserQuestion wizard -> fires ONCE with the real question!
+        let q1 = make_session(
+            "s1",
+            "niggerpenis",
+            "claude",
+            true,
+            false,
+            2000,
+            &[
+                "Ask  Объём v1  Поставка  Лицензия  Submit",
+                "Встраиваем нашу HWID-лицензию в v1?",
+                "  1. Нет, простой zip",
+                "  2. Да, ключ из cheat/license",
+                "> 3. Type something...",
+                "↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim · esc to cancel",
+            ],
+        );
+        let evs = notifier.update("srv1", &[q1], t0 + Duration::from_secs(30));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, NotificationKind::Question);
+        assert_eq!(
+            evs[0].detail.as_deref(),
+            Some("Встраиваем нашу HWID-лицензию в v1?")
+        );
+
+        // 2. User types into option 3 (`> 3. к`, `> 3. ка`, `> 3. как`) across >10s -> ZERO spam!
+        notifier.record_user_input("srv1", "s1", false, t0 + Duration::from_secs(32));
+        let typing_1 = make_session(
+            "s1",
+            "niggerpenis",
+            "claude",
+            true,
+            false,
+            3000,
+            &[
+                "Встраиваем нашу HWID-лицензию в v1?",
+                "  1. Нет, простой zip",
+                "  2. Да, ключ из cheat/license",
+                "> 3. к",
+                "↑/↓ to navigate · enter to submit · esc to cancel",
+            ],
+        );
+        assert!(notifier.update("srv1", &[typing_1], t0 + Duration::from_secs(40)).is_empty());
+
+        let typing_2 = make_session(
+            "s1",
+            "niggerpenis",
+            "claude",
+            true,
+            false,
+            4000,
+            &[
+                "Встраиваем нашу HWID-лицензию в v1?",
+                "  1. Нет, простой zip",
+                "  2. Да, ключ из cheat/license",
+                "> 3. как",
+                "↑/↓ to navigate · enter to submit · esc to cancel",
+            ],
+        );
+        assert!(notifier.update("srv1", &[typing_2], t0 + Duration::from_secs(50)).is_empty());
+
+        // 3. User hits Enter on Question 1 -> brief flicker out of waiting -> Question 2 appears
+        //    within 2s + Claude emits OSC 9 ping -> ZERO spam!
+        notifier.record_user_input("srv1", "s1", true, t0 + Duration::from_secs(51));
+        let flicker = make_session("s1", "niggerpenis", "claude", false, false, 5000, &["Ask ..."]);
+        assert!(notifier.update("srv1", &[flicker], t0 + Duration::from_secs(52)).is_empty());
+        let q2 = make_session(
+            "s1",
+            "niggerpenis",
+            "claude",
+            true,
+            false,
+            6000,
+            &[
+                "Какой формат поставки?",
+                "> 1. ZIP",
+                "  2. Installer",
+                "↑/↓ to navigate · enter to submit · esc to cancel",
+            ],
+        );
+        assert!(notifier.update("srv1", &[q2], t0 + Duration::from_secs(53)).is_empty());
+        assert!(notifier
+            .record_terminal_alert(
+                "srv1",
+                "s1",
+                "niggerpenis",
+                "claude",
+                Some("Claude is waiting for input".into()),
+                t0 + Duration::from_secs(54),
+            )
+            .is_none());
+
+        // 4. Later, after user submitted and waited >= 25s while agent ran and stopped on a brand
+        //    new approval prompt, it DOES alert cleanly once!
+        let working = make_session("s1", "niggerpenis", "claude", false, false, 7000, &["⠋ Running tests..."]);
+        assert!(notifier.update("srv1", &[working], t0 + Duration::from_secs(60)).is_empty());
+        let next_q = make_session(
+            "s1",
+            "niggerpenis",
+            "claude",
+            true,
+            false,
+            8000,
+            &["Do you want to proceed? (y/n)"],
+        );
+        let evs = notifier.update("srv1", &[next_q], t0 + Duration::from_secs(85));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, NotificationKind::Question);
     }
 
     #[test]

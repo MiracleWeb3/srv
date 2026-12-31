@@ -2036,21 +2036,30 @@ fn render_notifications_pane(
     } else if glados_installed {
         "Offline Ready".to_string()
     } else {
-        "Install 166+ Lines".to_string()
+        "Install 400+ Lines".to_string()
     };
     let glados_meta = match glados_stats {
-        Some(ref st) if st.unique_clips >= 60 => format!(
-            "{} studio lines · {} SRV situations (boot, marathon, streaks, approval, 429 quota, rage ^C)",
-            st.unique_clips,
-            st.categories.min(20)
-        ),
+        Some(ref st)
+            if st.unique_clips >= 240
+                && st.version == crate::sound_packs::GLADOS_APERTURE_VERSION =>
+        {
+            format!(
+                "{} studio lines · {} pooled categories · Portal 1/2/Co-op & Aperture SRV",
+                st.unique_clips, st.categories
+            )
+        }
         Some(ref st) => format!(
-            "Legacy {} lines installed · upgrade for 166+ Portal 1/2/Co-op situational lines",
+            "v{} ({} lines) installed · click Upgrade for 420+ Portal 1/2/Co-op pooled lines",
+            if st.version.is_empty() {
+                "1.0"
+            } else {
+                st.version.as_str()
+            },
             st.unique_clips
         ),
         None => glados_pack
             .map(|p| p.subtitle())
-            .unwrap_or_else(|| "166+ studio lines across 20 SRV situations".to_string()),
+            .unwrap_or_else(|| "420+ Portal 1/2/Co-op lines with pooled shuffle diversity".to_string()),
     };
 
     let cb_glados_click = on_action.clone();

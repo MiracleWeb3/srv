@@ -1209,6 +1209,32 @@ function openGrantFormModal(existing = null) {
   if (!isEdit) idInput.focus();
 }
 
+function shareableSessionsForWorker(workerId) {
+  return sessions.filter(s => !s.exited && s.worker !== workerId);
+}
+
+async function toggleSessionShare(sessionId, grantId, enabled, readOnly) {
+  try {
+    const res = await apiReq('POST', 'admin/sessions/' + encodeURIComponent(sessionId) + '/shares', {
+      grant_id: grantId,
+      enabled: !!enabled,
+      read_only: !!readOnly
+    });
+    const nextShares = Array.isArray(res?.shares) ? res.shares : [];
+    const target = sessions.find(s => s.id === sessionId);
+    if (target) {
+      target.shared_with = nextShares;
+      target.shared = nextShares.length > 0;
+    }
+    grantsSignature = '';
+    if (appMode === 'access') renderAccess(true);
+    const label = enabled ? (readOnly ? 'Shared (View Only)' : 'Shared (Full Control)') : 'Unshared';
+    notice(`${label}: @${grantId}`);
+  } catch (e) {
+    notice('Share update failed: ' + (e.message || e));
+  }
+}
+
 function buildWorkerCard(g) {
   const st = grantStatusInfo(g);
   const liveList = workerLiveSessions(g.id);
@@ -1396,6 +1422,40 @@ function buildWorkerCard(g) {
     card.append(liveBox);
   }
 
+  // Per-session visibility sharing controls (let owner share any session with this worker in 1 click)
+  const shareable = shareableSessionsForWorker(g.id);
+  if (shareable.length) {
+    const shareBox = el('div', { className: 'wc-live' },
+      el('div', { className: 'wc-live-hd', text: 'Session Visibility · Share with @' + g.id })
+    );
+    for (const s of shareable) {
+      const entry = Array.isArray(s.shared_with) ? s.shared_with.find(x => x.grant_id === g.id) : null;
+      const isShared = !!entry;
+      const isRo = !!entry?.read_only;
+      const info = el('span', {
+        className: 'wc-live-open',
+        text: `${title(s)} · ${s.agent || 'shell'}`
+      });
+      if (isShared) {
+        const modeBtn = button(isRo ? 'View Only' : 'Full Control', () => toggleSessionShare(s.id, g.id, true, !isRo));
+        modeBtn.className = 'wc-btn ' + (isRo ? 'warn' : 'ok');
+        modeBtn.title = 'Click to toggle Full Control / View Only';
+        const revBtn = button('Unshare', () => toggleSessionShare(s.id, g.id, false, false));
+        revBtn.className = 'wc-btn danger';
+        shareBox.append(el('div', { className: 'wc-live-row' }, info, modeBtn, revBtn));
+      } else {
+        const fullBtn = button('Share', () => toggleSessionShare(s.id, g.id, true, false));
+        fullBtn.className = 'wc-btn accent';
+        fullBtn.title = 'Share interactively (worker sees it as their own)';
+        const roBtn = button('RO', () => toggleSessionShare(s.id, g.id, true, true));
+        roBtn.className = 'wc-btn';
+        roBtn.title = 'Share as View Only';
+        shareBox.append(el('div', { className: 'wc-live-row' }, info, fullBtn, roBtn));
+      }
+    }
+    card.append(shareBox);
+  }
+
   // 1-click actions bar
   const isPaused = g.status !== 'active';
   const pauseBtn = button(isPaused ? 'Resume' : 'Pause', () => toggleGrantPause(g));
@@ -1431,7 +1491,8 @@ function renderAccess(force = false) {
   if (!root || (!isOwner() && !inPanel)) return;
 
   const liveKey = grants.map(g => [g.id, workerLiveSessions(g.id).map(s => [s.id, s.name || '', status(s)])]);
-  const sig = JSON.stringify([inPanel ? activeServer : '', grantsLoaded, grants, accessRequests, protectedPaths, liveKey, inPanel ? panelServers.map(s => [s.host, s.is_node, s.reachable]) : []]);
+  const shareKey = sessions.filter(s => !s.exited).map(s => [s.id, s.name || '', s.worker || '', s.shared_with || []]);
+  const sig = JSON.stringify([inPanel ? activeServer : '', grantsLoaded, grants, accessRequests, protectedPaths, liveKey, shareKey, inPanel ? panelServers.map(s => [s.host, s.is_node, s.reachable]) : []]);
   if (!force && sig === grantsSignature) return;
   grantsSignature = sig;
 

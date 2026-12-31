@@ -898,7 +898,9 @@ impl TerminalPane {
                                             osc_alert = Some(msg);
                                         }
                                     }
-                                    pane.emulator.feed_bytes(frame.data.as_bytes());
+                                    let clean_wire =
+                                        emulator::sanitize_srv_wire_frame(frame.data.as_bytes());
+                                    pane.emulator.feed_bytes(&clean_wire);
                                 }
                                 if !pane.saw_initial_frame {
                                     pane.saw_initial_frame = true;

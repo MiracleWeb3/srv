@@ -992,6 +992,7 @@ pub fn render_cursor_glint(rel_x: f32, _rel_y: f32, color: Rgba, radius: Pixels)
 
 /// One-shot diagonal specular glass sweep across an Apple Liquid Glass Trophy banner
 /// (inspired by PS5 Trophy / Apple Pay glass catch-light). Zero GPU cost once `progress >= 0.99`.
+#[allow(dead_code)]
 pub fn render_trophy_sheen(
     progress: f32,
     accent: Rgba,

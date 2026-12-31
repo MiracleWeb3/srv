@@ -1176,6 +1176,12 @@ pub async fn handle_worker_request_with_peer(
             };
             let is_desktop = query_param(&query, "client").as_deref() == Some("desktop");
             let no_clipboard = query_param(&query, "noclip").as_deref() == Some("1");
+            let stream_read_only = req
+                .headers()
+                .get("x-srv-read-only")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
             let upgrade_fut = hyper::upgrade::on(&mut req);
             tokio::spawn(async move {
                 let Ok(upgraded) = upgrade_fut.await else {
@@ -1198,13 +1204,15 @@ pub async fn handle_worker_request_with_peer(
                                     let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
                                     if kind == "ping" {
                                         let _ = pong_tx.try_send(CtrlOut::JsonPong(text.to_string()));
-                                    } else if kind != "pong" && kind != "ack" {
+                                    } else if !stream_read_only && kind != "pong" && kind != "ack" {
                                         let _ = sess_in.write_input(kind, text, "");
                                     }
                                 }
                             }
                             WsMessage::Binary(raw) => {
-                                let _ = sess_in.write_bytes(&raw);
+                                if !stream_read_only {
+                                    let _ = sess_in.write_bytes(&raw);
+                                }
                             }
                             WsMessage::Ping(payload) => {
                                 let _ = pong_tx.try_send(CtrlOut::WsPong(payload));

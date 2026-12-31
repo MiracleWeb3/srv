@@ -137,11 +137,11 @@ pub fn featured_packs() -> Vec<SoundPackEntry> {
         (
             "glados",
             "GLaDOS · Aperture Science Core",
-            "166+ Portal 1/2/Co-op & Aperture SRV lines across 20 situations",
+            "420+ Portal 1/2/Co-op & Aperture SRV lines with pooled shuffle diversity",
             "en",
-            166,
+            422,
             "aperture/glados-core",
-            "2.0.0",
+            "3.0.0",
             "glados",
         ),
         (

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -14,9 +14,10 @@ use crate::notifications::{AnnouncerCue, NotificationKind};
 
 pub const PACK_KEY_PREFIX: &str = "pack:";
 pub const GLADOS_PACK_ID: &str = "glados";
-pub const GLADOS_APERTURE_VERSION: &str = "2.0.0";
+pub const GLADOS_APERTURE_VERSION: &str = "3.0.0";
 
-const MAX_CLIPS_PER_PACK: usize = 256;
+const MAX_CLIPS_PER_PACK: usize = 512;
+const GLOBAL_RECENT_WINDOW: usize = 40;
 const MAX_CLIP_BYTES: usize = 8 * 1024 * 1024;
 const ALLOWED_AUDIO_EXTS: &[&str] = &["wav", "mp3", "ogg", "flac", "m4a"];
 const MANIFEST_STAT_TTL: Duration = Duration::from_secs(5);
@@ -149,17 +150,17 @@ pub fn featured_packs() -> Vec<RegistryPack> {
         .filter(|&c| c > 0)
         .unwrap_or(APERTURE_GLADOS_CLIPS.len());
     let glados_desc = match glados_live.as_ref() {
-        Some(st) if st.unique_clips >= 60 => format!(
-            "{} lines · {} situations · Portal 1/2/Co-op & Aperture SRV",
-            st.unique_clips,
-            st.categories.min(20)
+        Some(st) if st.unique_clips >= 240 && st.version == GLADOS_APERTURE_VERSION => format!(
+            "{} lines · {} pooled categories · Portal 1/2/Co-op & Aperture SRV",
+            st.unique_clips, st.categories
         ),
         Some(st) => format!(
-            "Legacy {} lines installed · click Upgrade for 166+ situational lines",
+            "v{} ({} lines) installed · click Upgrade for 420+ Portal 1/2/Co-op pooled lines",
+            if st.version.is_empty() { "1.0" } else { st.version.as_str() },
             st.unique_clips
         ),
         None => format!(
-            "{} studio lines across 20 SRV situations (boot, marathon, approval, quota, streak)",
+            "{}+ studio lines across 21 pooled categories (Portal 1/2/Co-op & Aperture SRV)",
             APERTURE_GLADOS_CLIPS.len()
         ),
     };
@@ -315,6 +316,9 @@ pub fn invalidate_manifest_cache(pack_id: &str) {
     if let Ok(mut bags) = shuffle_bags().lock() {
         bags.retain(|(pid, _), _| pid != pack_id);
     }
+    if let Ok(mut recent) = recent_played_rings().lock() {
+        recent.remove(pack_id);
+    }
     crate::notifications::clear_pcm_cache_for_dir(&dir);
 }
 
@@ -345,6 +349,9 @@ pub fn delete_pack_in(root: &Path, pack_id: &str) -> Result<()> {
     }
     if let Ok(mut bags) = shuffle_bags().lock() {
         bags.retain(|(pid, _), _| pid != pack_id);
+    }
+    if let Ok(mut recent) = recent_played_rings().lock() {
+        recent.remove(pack_id);
     }
     crate::notifications::clear_pcm_cache_for_dir(&dir);
     crate::notifications::clear_pcm_cache_for_dir(&canon_dir);
@@ -436,7 +443,7 @@ pub fn pack_stats_in(root: &Path, pack_id: &str) -> Option<PackStats> {
 
 pub fn glados_needs_upgrade() -> bool {
     match pack_stats_in(&sound_packs_dir(), GLADOS_PACK_ID) {
-        Some(st) => st.unique_clips < 60,
+        Some(st) => st.unique_clips < 240 || st.version != GLADOS_APERTURE_VERSION,
         None => false,
     }
 }
@@ -838,6 +845,9 @@ pub fn extract_pack_tar_bundle_in(
     }
     if let Ok(mut bags) = shuffle_bags().lock() {
         bags.retain(|(pid, _), _| pid != pack_id);
+    }
+    if let Ok(mut recent) = recent_played_rings().lock() {
+        recent.remove(pack_id);
     }
     crate::notifications::clear_pcm_cache_for_dir(&target_dir);
     Ok(manifest)
@@ -1408,7 +1418,7 @@ struct ShuffleBag {
 }
 
 impl ShuffleBag {
-    fn draw(&mut self, valid_rels: &[String]) -> String {
+    fn draw(&mut self, valid_rels: &[String], recent_avoid: &HashSet<String>) -> String {
         // Drop any stale entries no longer present in `valid_rels`.
         self.deck.retain(|rel| valid_rels.iter().any(|v| v == rel));
         if self.deck.is_empty() {
@@ -1425,10 +1435,14 @@ impl ShuffleBag {
             }
             self.deck = fresh;
         }
-        let chosen = self
-            .deck
-            .pop()
-            .unwrap_or_else(|| valid_rels[0].clone());
+        // Prefer a clip not played recently across sibling cues so shared pools (`srv.sarcasm`)
+        // never repeat within `GLOBAL_RECENT_WINDOW` notifications.
+        let chosen = if let Some(pos) = self.deck.iter().rposition(|rel| !recent_avoid.contains(rel))
+        {
+            self.deck.remove(pos)
+        } else {
+            self.deck.pop().unwrap_or_else(|| valid_rels[0].clone())
+        };
         self.last_played = Some(chosen.clone());
         chosen
     }
@@ -1437,6 +1451,11 @@ impl ShuffleBag {
 fn shuffle_bags() -> &'static Mutex<HashMap<(String, String), ShuffleBag>> {
     static BAGS: OnceLock<Mutex<HashMap<(String, String), ShuffleBag>>> = OnceLock::new();
     BAGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn recent_played_rings() -> &'static Mutex<HashMap<String, VecDeque<String>>> {
+    static RINGS: OnceLock<Mutex<HashMap<String, VecDeque<String>>>> = OnceLock::new();
+    RINGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[allow(dead_code)]
@@ -1449,7 +1468,8 @@ pub fn pick_voice_clip_in(
     pack_id: &str,
     kind: NotificationKind,
 ) -> Option<PickedVoiceClip> {
-    pick_voice_clip_categories_in(root, pack_id, category_priority(kind))
+    let cue = AnnouncerCue::from_kind(kind);
+    pick_voice_clip_pooled_in(root, pack_id, cue.diversity_pool(), category_priority(kind))
 }
 
 pub fn pick_voice_clip_for_cue(pack_id: &str, cue: AnnouncerCue) -> Option<PickedVoiceClip> {
@@ -1461,73 +1481,123 @@ pub fn pick_voice_clip_for_cue_in(
     pack_id: &str,
     cue: AnnouncerCue,
 ) -> Option<PickedVoiceClip> {
-    pick_voice_clip_categories_in(root, pack_id, cue.category_priority())
+    pick_voice_clip_pooled_in(root, pack_id, cue.diversity_pool(), cue.category_priority())
 }
 
-fn pick_voice_clip_categories_in(
+fn pick_voice_clip_pooled_in(
     root: &Path,
     pack_id: &str,
-    priority_cats: &[&str],
+    pool_cats: &[&str],
+    fallback_cats: &[&str],
 ) -> Option<PickedVoiceClip> {
     let manifest = load_pack_manifest_cached_in(root, pack_id)?;
     let pack_dir = root.join(pack_id);
-    let mut chosen_cat = None;
-    let mut candidates: Vec<(PathBuf, Option<String>, String)> = Vec::new();
+    // (path, label, rel_file, actual_category)
+    let mut candidates: Vec<(PathBuf, Option<String>, String, String)> = Vec::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut bag_scope = String::new();
 
-    for &cat_name in priority_cats {
+    // 1. Merge all semantically compatible categories in `pool_cats` into one rich shuffle-bag.
+    for &cat_name in pool_cats {
         if let Some(cat) = manifest.categories.get(cat_name) {
             for s in &cat.sounds {
+                if seen_files.contains(&s.file) {
+                    continue;
+                }
                 if let Ok(path) = resolve_safe_rel_path(&pack_dir, &s.file) {
                     if path.is_file() {
+                        seen_files.insert(s.file.clone());
                         let label = (!s.label.trim().is_empty()).then(|| s.label.trim().to_string());
-                        candidates.push((path, label, s.file.clone()));
+                        candidates.push((path, label, s.file.clone(), cat_name.to_string()));
                     }
                 }
             }
-            if !candidates.is_empty() {
-                chosen_cat = Some(cat_name.to_string());
-                break;
+        }
+    }
+    if !candidates.is_empty() {
+        bag_scope = pool_cats.join("+");
+    }
+
+    // 2. Fallback sequentially for smaller third-party CESP packs (e.g. HL2 / HAL / custom).
+    if candidates.is_empty() {
+        for &cat_name in fallback_cats {
+            if let Some(cat) = manifest.categories.get(cat_name) {
+                for s in &cat.sounds {
+                    if seen_files.contains(&s.file) {
+                        continue;
+                    }
+                    if let Ok(path) = resolve_safe_rel_path(&pack_dir, &s.file) {
+                        if path.is_file() {
+                            seen_files.insert(s.file.clone());
+                            let label =
+                                (!s.label.trim().is_empty()).then(|| s.label.trim().to_string());
+                            candidates.push((path, label, s.file.clone(), cat_name.to_string()));
+                        }
+                    }
+                }
+                if !candidates.is_empty() {
+                    bag_scope = cat_name.to_string();
+                    break;
+                }
             }
         }
     }
 
+    // 3. Final fallback: any playable clip in the pack.
     if candidates.is_empty() {
         let mut keys: Vec<&String> = manifest.categories.keys().collect();
         keys.sort();
         for cat_name in keys {
             if let Some(cat) = manifest.categories.get(cat_name) {
                 for s in &cat.sounds {
+                    if seen_files.contains(&s.file) {
+                        continue;
+                    }
                     if let Ok(path) = resolve_safe_rel_path(&pack_dir, &s.file) {
                         if path.is_file() {
+                            seen_files.insert(s.file.clone());
                             let label =
                                 (!s.label.trim().is_empty()).then(|| s.label.trim().to_string());
-                            candidates.push((path, label, s.file.clone()));
+                            candidates.push((path, label, s.file.clone(), cat_name.clone()));
                         }
                     }
                 }
             }
         }
-        chosen_cat = Some("any".to_string());
+        bag_scope = "any".to_string();
     }
 
     if candidates.is_empty() {
         return None;
     }
 
-    let cat_label = chosen_cat.unwrap_or_else(|| "any".to_string());
-    let valid_rels: Vec<String> = candidates.iter().map(|(_, _, rel)| rel.clone()).collect();
+    let valid_rels: Vec<String> = candidates.iter().map(|(_, _, rel, _)| rel.clone()).collect();
+    let recent_avoid: HashSet<String> = recent_played_rings()
+        .lock()
+        .ok()
+        .and_then(|rings| rings.get(pack_id).map(|q| q.iter().cloned().collect()))
+        .unwrap_or_default();
+
     let chosen_rel = if let Ok(mut bags) = shuffle_bags().lock() {
         let bag = bags
-            .entry((pack_id.to_string(), cat_label.clone()))
+            .entry((pack_id.to_string(), bag_scope))
             .or_default();
-        bag.draw(&valid_rels)
+        bag.draw(&valid_rels, &recent_avoid)
     } else {
         valid_rels[(next_pseudo_rand() as usize) % valid_rels.len()].clone()
     };
 
-    let (path, label, _) = candidates
+    if let Ok(mut rings) = recent_played_rings().lock() {
+        let ring = rings.entry(pack_id.to_string()).or_default();
+        ring.push_back(chosen_rel.clone());
+        while ring.len() > GLOBAL_RECENT_WINDOW {
+            ring.pop_front();
+        }
+    }
+
+    let (path, label, _, actual_cat) = candidates
         .into_iter()
-        .find(|(_, _, rel)| rel == &chosen_rel)?;
+        .find(|(_, _, rel, _)| rel == &chosen_rel)?;
 
     let pack_title = if manifest.display_name.trim().is_empty() {
         pack_id.to_string()
@@ -1538,7 +1608,7 @@ fn pick_voice_clip_categories_in(
     Some(PickedVoiceClip {
         pack_id: pack_id.to_string(),
         pack_title,
-        category: cat_label,
+        category: actual_cat,
         path,
         label,
     })
@@ -1777,13 +1847,13 @@ mod tests {
         }
         let stats = pack_stats_in(&root, GLADOS_PACK_ID).expect("glados stats");
         assert!(
-            stats.unique_clips >= 150,
-            "expected expanded Aperture GLaDOS pack (>=150 clips), got {}",
+            stats.unique_clips >= 350,
+            "expected GLaDOS v3.0.0 Aperture pack (>=350 clips), got {}",
             stats.unique_clips
         );
         assert!(
             stats.categories >= 20,
-            "expected all 20 situational categories, got {}",
+            "expected all 20+ situational categories, got {}",
             stats.categories
         );
 
@@ -1817,12 +1887,46 @@ mod tests {
                 clip.label.as_deref().is_some_and(|l| !l.is_empty()),
                 "missing subtitle quote for {cue:?}"
             );
-            assert_eq!(
+            assert!(
+                cue.diversity_pool().contains(&clip.category.as_str()),
+                "cue {cue:?} picked unexpected category '{}' outside pool {:?}",
                 clip.category,
-                cue.category_priority()[0],
-                "cue {cue:?} fell back instead of hitting its dedicated Aperture category"
+                cue.diversity_pool()
             );
         }
+
+        // Proof of massive real-world variety: 40 consecutive NeedInput + 40 DoneStandard + 20 ErrorSingle
+        // must produce zero repeats per cue and >= 85 unique clips across 100 mixed notifications!
+        let mut q_seen = HashSet::new();
+        for _ in 0..40 {
+            let c = pick_voice_clip_for_cue_in(&root, GLADOS_PACK_ID, AnnouncerCue::NeedInput)
+                .unwrap();
+            assert!(q_seen.insert(c.path), "NeedInput repeated within 40 draws!");
+        }
+        let mut d_seen = HashSet::new();
+        for _ in 0..40 {
+            let c = pick_voice_clip_for_cue_in(&root, GLADOS_PACK_ID, AnnouncerCue::DoneStandard)
+                .unwrap();
+            assert!(d_seen.insert(c.path), "DoneStandard repeated within 40 draws!");
+        }
+        let mut e_seen = HashSet::new();
+        for _ in 0..20 {
+            let c = pick_voice_clip_for_cue_in(&root, GLADOS_PACK_ID, AnnouncerCue::ErrorSingle)
+                .unwrap();
+            assert!(e_seen.insert(c.path), "ErrorSingle repeated within 20 draws!");
+        }
+        let combined: HashSet<PathBuf> = q_seen
+            .union(&d_seen)
+            .cloned()
+            .collect::<HashSet<_>>()
+            .union(&e_seen)
+            .cloned()
+            .collect();
+        assert!(
+            combined.len() >= 85,
+            "expected >=85 unique clips across 100 mixed draws, got {}",
+            combined.len()
+        );
 
         // Verify hot PCM cache decode & repeat speedup on real studio-mastered MP3.
         let sample =

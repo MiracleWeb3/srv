@@ -325,6 +325,30 @@ const VOICE_CUE_CATEGORIES = {
   update_ready:  ['srv.update.ready', 'task.complete', 'session.start']
 };
 
+const VOICE_CUE_POOLS = {
+  boot:          ['srv.boot', 'srv.idle.return', 'srv.session.spawn'],
+  boot_night:    ['srv.boot.night', 'srv.boot'],
+  idle_return:   ['srv.idle.return', 'srv.boot', 'srv.sarcasm'],
+  spawn:         ['srv.session.spawn', 'srv.boot', 'srv.sarcasm'],
+  fleet:         ['srv.fleet.launch', 'srv.session.spawn', 'srv.sarcasm'],
+  done_quick:    ['srv.done.quick', 'task.complete', 'srv.sarcasm'],
+  completed:     ['task.complete', 'srv.done.quick', 'srv.done.marathon', 'srv.done.streak', 'srv.sarcasm'],
+  done_marathon: ['srv.done.marathon', 'task.complete', 'srv.done.streak', 'srv.sarcasm'],
+  done_streak:   ['srv.done.streak', 'task.complete', 'srv.done.marathon', 'srv.sarcasm'],
+  question:      ['input.required', 'srv.approval', 'srv.waiting.nudge', 'srv.sarcasm'],
+  approval:      ['srv.approval', 'input.required', 'srv.sarcasm'],
+  waiting_nudge: ['srv.waiting.nudge', 'input.required', 'srv.sarcasm'],
+  quota:         ['resource.limit'],
+  error:         ['task.error', 'srv.error.streak', 'srv.sarcasm'],
+  error_streak:  ['srv.error.streak', 'task.error', 'user.spam', 'srv.sarcasm'],
+  exited:        ['srv.session.exited', 'srv.sarcasm'],
+  rage:          ['user.spam', 'srv.error.streak'],
+  update_ready:  ['srv.update.ready', 'srv.boot']
+};
+
+const VOICE_GLOBAL_RECENT_LIMIT = 40;
+const voiceGlobalRecent = new Map();
+
 let webAudioCtx = null;
 let notifBannerTimer = null;
 let notifBannerHover = false;
@@ -407,34 +431,61 @@ async function loadVoiceManifest(packId) {
 
 function pickVoiceClipFromManifest(packId, manifest, cueOrKind) {
   if (!manifest?.categories) return null;
+  const poolCats = VOICE_CUE_POOLS[cueOrKind] || VOICE_CUE_POOLS.completed;
   const order = VOICE_CUE_CATEGORIES[cueOrKind] || VOICE_CUE_CATEGORIES.completed;
-  let chosenCat = null;
+  const seenFiles = new Set();
   let sounds = [];
-  for (const cat of order) {
+  let bagScope = poolCats.join('+');
+
+  for (const cat of poolCats) {
     const list = manifest.categories[cat]?.sounds;
     if (Array.isArray(list) && list.length) {
-      chosenCat = cat;
-      sounds = list;
-      break;
+      for (const s of list) {
+        if (s?.file && !seenFiles.has(s.file)) {
+          seenFiles.add(s.file);
+          sounds.push(s);
+        }
+      }
     }
   }
   if (!sounds.length) {
-    for (const [cat, obj] of Object.entries(manifest.categories)) {
-      if (Array.isArray(obj?.sounds) && obj.sounds.length) {
-        chosenCat = cat;
-        sounds = obj.sounds;
+    for (const cat of order) {
+      const list = manifest.categories[cat]?.sounds;
+      if (Array.isArray(list) && list.length) {
+        bagScope = cat;
+        sounds = list;
         break;
       }
     }
   }
+  if (!sounds.length) {
+    bagScope = 'any';
+    for (const obj of Object.values(manifest.categories)) {
+      if (Array.isArray(obj?.sounds)) {
+        for (const s of obj.sounds) {
+          if (s?.file && !seenFiles.has(s.file)) {
+            seenFiles.add(s.file);
+            sounds.push(s);
+          }
+        }
+      }
+    }
+  }
   if (!sounds.length) return null;
-  // True Fisher-Yates shuffle-bag deck: exhausts every clip in the category before repeating.
-  const bagKey = packId + ':' + (chosenCat || 'any');
+
+  // Pooled Fisher-Yates shuffle-bag + global 40-clip anti-repeat ring across cues.
+  const bagKey = packId + ':' + bagScope;
   let bag = voiceShuffleBags.get(bagKey);
   if (!bag) {
     bag = { deck: [], lastFile: null };
     voiceShuffleBags.set(bagKey, bag);
   }
+  let recent = voiceGlobalRecent.get(packId);
+  if (!recent) {
+    recent = [];
+    voiceGlobalRecent.set(packId, recent);
+  }
+  const recentSet = new Set(recent);
   const validFiles = new Set(sounds.map(s => s.file));
   bag.deck = bag.deck.filter(f => validFiles.has(f));
   if (!bag.deck.length) {
@@ -448,8 +499,17 @@ function pickVoiceClipFromManifest(packId, manifest, cueOrKind) {
     }
     bag.deck = fresh;
   }
-  const chosenFile = bag.deck.pop();
+  let pickIdx = -1;
+  for (let i = bag.deck.length - 1; i >= 0; i--) {
+    if (!recentSet.has(bag.deck[i])) {
+      pickIdx = i;
+      break;
+    }
+  }
+  const chosenFile = pickIdx >= 0 ? bag.deck.splice(pickIdx, 1)[0] : bag.deck.pop();
   bag.lastFile = chosenFile;
+  recent.push(chosenFile);
+  if (recent.length > VOICE_GLOBAL_RECENT_LIMIT) recent.shift();
   return sounds.find(s => s.file === chosenFile) || sounds[0];
 }
 
@@ -771,7 +831,7 @@ function trackWebSessionAlerts(rows) {
       tr.notifiedIdle = true;
       tr.activeStartedAt = 0;
       tr.busyChanges = 0;
-      if (!wasWaiting && (now - tr.lastAlertAt >= 25000)) {
+      if (!wasWaiting && (now - tr.lastAlertAt >= 25000) && (now - tr.lastUserInputAt >= 20000)) {
         tr.lastAlertAt = now;
         triggerSessionAlert(s, 'question', elapsed);
       }
@@ -2523,7 +2583,10 @@ function writeEntryFrame(entry, f) {
   }
   if (entry.id === active) historyLines = entry.historyLines;
 
-  entry.term.write(payload, () => {
+  const cleanPayload = (typeof payload === 'string' && payload.includes('\t') && payload.includes('\x1b[?2026h\x1b[?25l\x1b[?7l'))
+    ? payload.replace(/\t/g, ' ')
+    : payload;
+  entry.term.write(cleanPayload, () => {
     if (wasNormal && !wasAtBottom && !f.snapshot) {
       entry.term.scrollToLine(keepLine);
     }

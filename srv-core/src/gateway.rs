@@ -111,6 +111,19 @@ impl GatewayConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionShareEntry {
+    pub grant_id: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAccess {
+    Owner,
+    Shared { read_only: bool },
+}
+
 pub struct GatewayState {
     pub cfg: GatewayConfig,
     pub owner_key_hash: [u8; 32],
@@ -119,6 +132,8 @@ pub struct GatewayState {
     pub path_guard: Arc<PathGuardStore>,
     pub admin: Option<AdminClient>,
     pub grant_sessions: RwLock<HashMap<String, String>>,
+    pub session_shares_path: Option<PathBuf>,
+    pub session_shares: RwLock<HashMap<String, Vec<SessionShareEntry>>>,
     pub route_cache: SessionRouteCache,
     pub events_notify: tokio::sync::Notify,
 }
@@ -184,6 +199,20 @@ impl GatewayState {
                 }
             }
         }
+        let session_shares_path = cfg
+            .grant_sessions_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("session_shares.json")));
+        let mut loaded_shares: HashMap<String, Vec<SessionShareEntry>> = HashMap::new();
+        if let Some(p) = &session_shares_path {
+            if let Ok(raw) = std::fs::read(p) {
+                if let Ok(map) =
+                    serde_json::from_slice::<HashMap<String, Vec<SessionShareEntry>>>(&raw)
+                {
+                    loaded_shares = map;
+                }
+            }
+        }
         let access_req_path = cfg
             .grant_sessions_path
             .as_ref()
@@ -198,6 +227,8 @@ impl GatewayState {
             path_guard,
             admin,
             grant_sessions: RwLock::new(loaded_sessions),
+            session_shares_path,
+            session_shares: RwLock::new(loaded_shares),
             route_cache: SessionRouteCache::new(Duration::from_secs(30)),
             events_notify: tokio::sync::Notify::new(),
         })
@@ -283,25 +314,106 @@ impl GatewayState {
             self.sync_upstream_session_owners(&rows);
         }
         match viewer {
-            Viewer::FullAccessGrant { grant_id, .. } => rows
-                .into_iter()
-                .filter(|r| {
-                    r.get("id")
-                        .and_then(|v| v.as_str())
-                        .map(|sid| self.grant_owns_session(grant_id, sid))
-                        .unwrap_or(false)
-                })
-                .map(|mut r| {
-                    strip_worker_field(&mut r);
-                    r
-                })
-                .collect(),
+            Viewer::FullAccessGrant { grant_id, .. } => {
+                self.filter_sessions_for_full_grant(grant_id, rows)
+            }
             Viewer::RootOwner { .. } => {
                 self.annotate_root_worker_field(&mut rows);
                 rows
             }
-            Viewer::IsolatedGrant { .. } => rows,
+            Viewer::IsolatedGrant { grant_id, .. } => {
+                self.merge_shared_owner_sessions_for_isolated(grant_id, rows, preview)
+                    .await
+            }
         }
+    }
+
+    fn filter_sessions_for_full_grant(
+        &self,
+        grant_id: &str,
+        rows: Vec<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        rows.into_iter()
+            .filter_map(|mut r| {
+                let sid = r.get("id").and_then(|v| v.as_str())?;
+                let access = self.grant_session_access(grant_id, sid)?;
+                strip_worker_field(&mut r);
+                if let SessionAccess::Shared { read_only } = access {
+                    if let Some(obj) = r.as_object_mut() {
+                        obj.insert("shared".into(), serde_json::json!(true));
+                        if read_only {
+                            obj.insert("read_only".into(), serde_json::json!(true));
+                        }
+                    }
+                }
+                Some(r)
+            })
+            .collect()
+    }
+
+    async fn merge_shared_owner_sessions_for_isolated(
+        &self,
+        grant_id: &str,
+        mut own_rows: Vec<serde_json::Value>,
+        preview: bool,
+    ) -> Vec<serde_json::Value> {
+        let shared_map = self.shared_session_ids_for_grant(grant_id);
+        if shared_map.is_empty() {
+            return own_rows;
+        }
+        let Some(owner_up) = &self.cfg.owner_upstream else {
+            return own_rows;
+        };
+        let uri = if preview {
+            "/api/sessions?preview=1"
+        } else {
+            "/api/sessions"
+        };
+        let Ok((st, Some(owner_rows))) = unix_json_call::<Vec<serde_json::Value>>(
+            owner_up,
+            Method::GET,
+            uri,
+            &[("X-Srv-Role", "owner")],
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        else {
+            return own_rows;
+        };
+        if !st.is_success() {
+            return own_rows;
+        }
+        let grant_ro = self
+            .grants
+            .snapshot()
+            .get(grant_id)
+            .map(|g| g.read_only)
+            .unwrap_or(false);
+        let mut seen: std::collections::HashSet<String> = own_rows
+            .iter()
+            .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        for mut row in owner_rows {
+            let Some(sid) = row.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+                continue;
+            };
+            let Some(&share_ro) = shared_map.get(&sid) else {
+                continue;
+            };
+            if !seen.insert(sid) {
+                continue;
+            }
+            strip_worker_field(&mut row);
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("shared".into(), serde_json::json!(true));
+                if grant_ro || share_ro {
+                    obj.insert("read_only".into(), serde_json::json!(true));
+                }
+            }
+            own_rows.push(row);
+        }
+        own_rows
     }
 
     pub fn sync_upstream_session_owners(&self, rows: &[serde_json::Value]) {
@@ -346,25 +458,195 @@ impl GatewayState {
 
     pub fn annotate_root_worker_field(&self, rows: &mut [serde_json::Value]) {
         let cur = self.grant_sessions.read().unwrap();
-        if cur.is_empty() {
+        let shares = self.session_shares.read().unwrap();
+        if cur.is_empty() && shares.is_empty() {
             return;
         }
         for row in rows {
             let Some(obj) = row.as_object_mut() else {
                 continue;
             };
+            let sid = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if sid.is_empty() {
+                continue;
+            }
             let has_worker = obj
                 .get("worker")
                 .and_then(|v| v.as_str())
                 .map(|s| !s.is_empty())
                 .unwrap_or(false);
-            if has_worker {
-                continue;
-            }
-            if let Some(sid) = obj.get("id").and_then(|v| v.as_str()) {
-                if let Some(owner) = cur.get(sid) {
+            if !has_worker {
+                if let Some(owner) = cur.get(&sid) {
                     obj.insert("worker".into(), serde_json::json!(owner));
                 }
+            }
+            if let Some(list) = shares.get(&sid) {
+                if !list.is_empty() {
+                    obj.insert("shared".into(), serde_json::json!(true));
+                    obj.insert("shared_with".into(), serde_json::json!(list));
+                }
+            }
+        }
+    }
+
+    pub fn grant_session_access(&self, grant_id: &str, sid: &str) -> Option<SessionAccess> {
+        if self.grant_owns_session(grant_id, sid) {
+            return Some(SessionAccess::Owner);
+        }
+        let shares = self.session_shares.read().unwrap();
+        if let Some(list) = shares.get(sid) {
+            if let Some(entry) = list.iter().find(|e| e.grant_id == grant_id) {
+                return Some(SessionAccess::Shared {
+                    read_only: entry.read_only,
+                });
+            }
+        }
+        None
+    }
+
+    pub async fn ensure_grant_session_access(
+        &self,
+        grant_id: &str,
+        sid: &str,
+        upstream: &Path,
+    ) -> Option<SessionAccess> {
+        if let Some(acc) = self.grant_session_access(grant_id, sid) {
+            return Some(acc);
+        }
+        if self.ensure_grant_owns_session(grant_id, sid, upstream).await {
+            return Some(SessionAccess::Owner);
+        }
+        None
+    }
+
+    pub fn session_shares_for(&self, sid: &str) -> Vec<SessionShareEntry> {
+        self.session_shares
+            .read()
+            .unwrap()
+            .get(sid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn shared_session_ids_for_grant(&self, grant_id: &str) -> HashMap<String, bool> {
+        let mut out = HashMap::new();
+        let shares = self.session_shares.read().unwrap();
+        for (sid, list) in shares.iter() {
+            if let Some(entry) = list.iter().find(|e| e.grant_id == grant_id) {
+                out.insert(sid.clone(), entry.read_only);
+            }
+        }
+        out
+    }
+
+    pub fn set_session_shares(
+        &self,
+        sid: &str,
+        entries: Vec<SessionShareEntry>,
+    ) -> Vec<SessionShareEntry> {
+        let grants_snap = self.grants.snapshot();
+        let mut dedup: Vec<SessionShareEntry> = Vec::new();
+        for e in entries {
+            let gid = e.grant_id.trim().to_string();
+            if !valid_worker_id(&gid) || grants_snap.get(&gid).is_none() {
+                continue;
+            }
+            if let Some(existing) = dedup.iter_mut().find(|x| x.grant_id == gid) {
+                existing.read_only = e.read_only;
+            } else {
+                dedup.push(SessionShareEntry {
+                    grant_id: gid,
+                    read_only: e.read_only,
+                });
+            }
+        }
+        dedup.sort_by(|a, b| a.grant_id.cmp(&b.grant_id));
+        let snapshot = {
+            let mut g = self.session_shares.write().unwrap();
+            if dedup.is_empty() {
+                g.remove(sid);
+            } else {
+                g.insert(sid.to_string(), dedup.clone());
+            }
+            g.clone()
+        };
+        self.persist_session_shares(&snapshot);
+        self.notify_events();
+        dedup
+    }
+
+    pub fn toggle_session_share(
+        &self,
+        sid: &str,
+        grant_id: &str,
+        enabled: bool,
+        read_only: bool,
+    ) -> Vec<SessionShareEntry> {
+        let mut list = self.session_shares_for(sid);
+        list.retain(|e| e.grant_id != grant_id);
+        if enabled {
+            list.push(SessionShareEntry {
+                grant_id: grant_id.to_string(),
+                read_only,
+            });
+        }
+        self.set_session_shares(sid, list)
+    }
+
+    pub fn delete_session_shares(&self, sid: &str) {
+        let snapshot = {
+            let mut g = self.session_shares.write().unwrap();
+            if g.remove(sid).is_some() {
+                Some(g.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(map) = snapshot {
+            self.persist_session_shares(&map);
+        }
+    }
+
+    pub fn delete_shares_for_grant(&self, grant_id: &str) {
+        let snapshot = {
+            let mut g = self.session_shares.write().unwrap();
+            let mut changed = false;
+            g.retain(|_, list| {
+                let before = list.len();
+                list.retain(|e| e.grant_id != grant_id);
+                if list.len() != before {
+                    changed = true;
+                }
+                !list.is_empty()
+            });
+            if changed { Some(g.clone()) } else { None }
+        };
+        if let Some(map) = snapshot {
+            self.persist_session_shares(&map);
+        }
+    }
+
+    fn persist_session_shares(&self, map: &HashMap<String, Vec<SessionShareEntry>>) {
+        let Some(p) = &self.session_shares_path else {
+            return;
+        };
+        if let Ok(mut raw) = serde_json::to_vec_pretty(map) {
+            raw.push(b'\n');
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, &raw).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, p);
             }
         }
     }
@@ -1493,12 +1775,18 @@ pub async fn handle_request(
         return Ok(up_resp);
     }
 
-    // 7. Admin grant & Super Root path-guard routes (strictly RootOwner only!)
+    // 7. Admin grant, session-share & Super Root path-guard routes (strictly RootOwner only!)
     if let Some(sub) = route.strip_prefix("admin/grants") {
         if !viewer.is_root_admin() {
             return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
         }
         return Ok(handle_admin_grants(&state, method, sub, raw_query.as_deref(), req).await);
+    }
+    if let Some(sub) = route.strip_prefix("admin/sessions/") {
+        if !viewer.is_root_admin() {
+            return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+        }
+        return Ok(handle_admin_session_shares(&state, method, sub, req).await);
     }
     if route == "admin/access-requests" || route.starts_with("admin/access-requests/") {
         if !viewer.is_root_admin() {
@@ -1821,19 +2109,7 @@ pub async fn handle_request(
                 return Ok(text_resp(st, "upstream error"));
             }
             state.sync_upstream_session_owners(&rows);
-            let filtered: Vec<serde_json::Value> = rows
-                .into_iter()
-                .filter(|row| {
-                    row.get("id")
-                        .and_then(|v| v.as_str())
-                        .map(|sid| state.grant_owns_session(grant_id, sid))
-                        .unwrap_or(false)
-                })
-                .map(|mut row| {
-                    strip_worker_field(&mut row);
-                    row
-                })
-                .collect();
+            let filtered = state.filter_sessions_for_full_grant(grant_id, rows);
             return Ok(json_resp(StatusCode::OK, &filtered));
         }
 
@@ -1895,21 +2171,29 @@ pub async fn handle_request(
                     && parts[0] == "sessions"
                     && matches!(parts[2], "input" | "ask")));
         if needs_body_guard {
-            if parts.len() == 3
-                && parts[0] == "sessions"
-                && !state
-                    .ensure_grant_owns_session(grant_id, parts[1], &upstream)
+            let mut explicit_shared_session_access: Option<SessionAccess> = None;
+            if parts.len() == 3 && parts[0] == "sessions" {
+                let Some(acc) = state
+                    .ensure_grant_session_access(grant_id, parts[1], &upstream)
                     .await
-            {
-                return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+                else {
+                    return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+                };
+                if matches!(acc, SessionAccess::Shared { read_only: true }) {
+                    return Ok(text_resp(
+                        StatusCode::FORBIDDEN,
+                        "shared session is read-only",
+                    ));
+                }
+                explicit_shared_session_access = Some(acc);
             }
             let Ok(body) = req.into_body().collect().await else {
                 return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
             };
             let mut body_bytes = body.to_bytes();
             // Enforce strict session privacy on ask-batch / wait so a full_access grant
-            // can never target or observe an owner's session IDs (while seamlessly accessing
-            // both its own and child sessions by ID or name).
+            // can never target or observe unshared owner session IDs (while seamlessly accessing
+            // its own, child, and explicitly shared sessions by ID or name).
             if route == "sessions/ask-batch" || route == "sessions/wait" {
                 if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
                     let mut owned_cache: Option<Vec<serde_json::Value>> = None;
@@ -1954,8 +2238,9 @@ pub async fn handle_request(
                             let mut resolved_ids = Vec::with_capacity(raw_sels.len());
                             for sel in &raw_sels {
                                 if state
-                                    .ensure_grant_owns_session(grant_id, sel, &upstream)
+                                    .ensure_grant_session_access(grant_id, sel, &upstream)
                                     .await
+                                    .is_some()
                                 {
                                     resolved_ids.push(sel.clone());
                                     continue;
@@ -1991,10 +2276,16 @@ pub async fn handle_request(
                                 if sel.is_empty() {
                                     return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
                                 }
-                                let resolved = if state
-                                    .ensure_grant_owns_session(grant_id, &sel, &upstream)
+                                let resolved = if let Some(acc) = state
+                                    .ensure_grant_session_access(grant_id, &sel, &upstream)
                                     .await
                                 {
+                                    if matches!(acc, SessionAccess::Shared { read_only: true }) {
+                                        return Ok(text_resp(
+                                            StatusCode::FORBIDDEN,
+                                            "shared session is read-only",
+                                        ));
+                                    }
                                     sel
                                 } else {
                                     if owned_cache.is_none() {
@@ -2007,6 +2298,15 @@ pub async fn handle_request(
                                     ) else {
                                         return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
                                     };
+                                    if matches!(
+                                        state.grant_session_access(grant_id, &matched),
+                                        Some(SessionAccess::Shared { read_only: true })
+                                    ) {
+                                        return Ok(text_resp(
+                                            StatusCode::FORBIDDEN,
+                                            "shared session is read-only",
+                                        ));
+                                    }
                                     matched
                                 };
                                 if let Some(obj) = item.as_object_mut() {
@@ -2033,9 +2333,17 @@ pub async fn handle_request(
             } else {
                 "session_command"
             };
-            if let Some(resp) = check_json_path_guard(&state, grant_id, route, &body_bytes, action)
-            {
-                return Ok(resp);
+            // Skip path-guard prompt on direct input/ask to a session explicitly shared with this grant.
+            let skip_guard = matches!(
+                explicit_shared_session_access,
+                Some(SessionAccess::Shared { read_only: false })
+            );
+            if !skip_guard {
+                if let Some(resp) =
+                    check_json_path_guard(&state, grant_id, route, &body_bytes, action)
+                {
+                    return Ok(resp);
+                }
             }
             let target_uri = match &raw_query {
                 Some(q) => format!("/api/{route}?{q}"),
@@ -2090,11 +2398,17 @@ pub async fn handle_request(
         if parts.len() == 3 && parts[0] == "sessions" && parts[2] == "name" && method == Method::POST
         {
             let sid = parts[1];
-            if !state
-                .ensure_grant_owns_session(grant_id, sid, &upstream)
+            let Some(acc) = state
+                .ensure_grant_session_access(grant_id, sid, &upstream)
                 .await
-            {
+            else {
                 return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            if matches!(acc, SessionAccess::Shared { read_only: true }) {
+                return Ok(text_resp(
+                    StatusCode::FORBIDDEN,
+                    "shared session is read-only",
+                ));
             }
             let Ok(body) = req.into_body().collect().await else {
                 return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
@@ -2134,9 +2448,10 @@ pub async fn handle_request(
 
         if parts.len() == 2 && parts[0] == "session-access" {
             let sid = parts[1];
-            if !state
-                .ensure_grant_owns_session(grant_id, sid, &upstream)
+            if state
+                .ensure_grant_session_access(grant_id, sid, &upstream)
                 .await
+                .is_none()
             {
                 return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
             }
@@ -2144,17 +2459,87 @@ pub async fn handle_request(
 
         if parts.len() == 3 && parts[0] == "sessions" {
             let sid = parts[1];
-            if !state
-                .ensure_grant_owns_session(grant_id, sid, &upstream)
+            let Some(acc) = state
+                .ensure_grant_session_access(grant_id, sid, &upstream)
                 .await
-            {
+            else {
                 return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            if let SessionAccess::Shared { read_only } = acc {
+                if parts[2] == "close" {
+                    return Ok(text_resp(
+                        StatusCode::FORBIDDEN,
+                        "only the session owner can terminate a shared session",
+                    ));
+                }
+                if read_only && method != Method::GET && method != Method::HEAD {
+                    return Ok(text_resp(
+                        StatusCode::FORBIDDEN,
+                        "shared session is read-only",
+                    ));
+                }
+            }
+        }
+    }
+
+    // IsolatedGrant HTTP `GET /api/sessions` merges any owner sessions explicitly shared with it.
+    if matches!(viewer, Viewer::IsolatedGrant { .. }) {
+        if route == "sessions" && method == Method::GET {
+            let preview = raw_query
+                .as_deref()
+                .map(|q| q.contains("preview=1"))
+                .unwrap_or(false);
+            let rows = state.collect_sessions_json(&viewer, preview).await;
+            return Ok(json_resp(StatusCode::OK, &rows));
+        }
+    }
+
+    let mut proxy_shared_read_only = false;
+    let mut proxy_force_owner_role = false;
+    if let Some(gid) = viewer.grant_id() {
+        let target_sid = if parts.len() == 3 && parts[0] == "sessions" {
+            Some(parts[1])
+        } else if parts.len() == 2 && parts[0] == "session-access" {
+            Some(parts[1])
+        } else {
+            None
+        };
+        if let Some(sid) = target_sid {
+            if let Some(SessionAccess::Shared { read_only }) =
+                state.grant_session_access(gid, sid)
+            {
+                let grant_ro = state
+                    .grants
+                    .snapshot()
+                    .get(gid)
+                    .map(|g| g.read_only)
+                    .unwrap_or(false);
+                let eff_ro = read_only || grant_ro;
+                if parts.len() == 3 && parts[2] == "close" {
+                    return Ok(text_resp(
+                        StatusCode::FORBIDDEN,
+                        "only the session owner can terminate a shared session",
+                    ));
+                }
+                if eff_ro && method != Method::GET && method != Method::HEAD {
+                    return Ok(text_resp(
+                        StatusCode::FORBIDDEN,
+                        "shared session is read-only",
+                    ));
+                }
+                proxy_shared_read_only = eff_ro;
+                if matches!(viewer, Viewer::IsolatedGrant { .. }) {
+                    if let Some(owner_up) = &state.cfg.owner_upstream {
+                        upstream = owner_up.clone();
+                        proxy_force_owner_role = true;
+                    }
+                }
             }
         }
     }
 
     // Use SessionRouteCache for `/api/sessions/{sid}/*` lookups
-    if parts.len() == 3 && parts[0] == "sessions" {
+    if !proxy_force_owner_role && parts.len() == 3 && parts[0] == "sessions" {
         if let Some(cached) = state.route_cache.get(parts[1]) {
             upstream = cached;
         }
@@ -2164,15 +2549,25 @@ pub async fn handle_request(
         Some(q) => format!("/api/{route}?{q}"),
         None => format!("/api/{route}"),
     };
-    let viewer_id_hdr = if viewer.is_owner_level() {
+    let viewer_id_hdr = if viewer.is_owner_level() || proxy_force_owner_role {
         ""
     } else {
         viewer.grant_id().unwrap_or("")
     };
     let mut extra: Vec<(&str, &str)> = vec![
-        ("X-Srv-Role", viewer.role_str()),
+        (
+            "X-Srv-Role",
+            if proxy_force_owner_role {
+                "owner"
+            } else {
+                viewer.role_str()
+            },
+        ),
         ("X-Srv-Viewer", viewer_id_hdr),
     ];
+    if proxy_shared_read_only {
+        extra.push(("X-Srv-Read-Only", "1"));
+    }
     let policy_json: Option<String> = match &viewer {
         Viewer::IsolatedGrant { grant_id, .. } => state
             .grants
@@ -2202,6 +2597,7 @@ pub async fn handle_request(
             if let Some(sid) = sid_to_clean {
                 state.route_cache.remove(&sid);
                 state.delete_grant_session(&sid);
+                state.delete_session_shares(&sid);
                 state.notify_events();
             }
             Ok(add_security_headers(resp))
@@ -2585,10 +2981,91 @@ async fn handle_admin_grants(
         }
         (Method::DELETE, [id]) => {
             if state.grants.delete(id).unwrap_or(false) {
+                state.delete_shares_for_grant(id);
                 state.notify_events();
                 return text_resp(StatusCode::NO_CONTENT, "");
             }
             text_resp(StatusCode::NOT_FOUND, "grant not found")
+        }
+        _ => text_resp(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
+async fn handle_admin_session_shares(
+    state: &GatewayState,
+    method: Method,
+    sub: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    let segs: Vec<&str> = sub
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match (method, segs.as_slice()) {
+        (Method::GET, [sid, "shares"]) => {
+            let shares = state.session_shares_for(sid);
+            json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "session_id": sid,
+                    "shares": shares,
+                }),
+            )
+        }
+        (Method::PUT, [sid, "shares"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid body");
+            };
+            #[derive(Deserialize)]
+            struct PutSharesReq {
+                #[serde(default, deserialize_with = "deserialize_null_default")]
+                shares: Vec<SessionShareEntry>,
+            }
+            let Ok(parsed) = serde_json::from_slice::<PutSharesReq>(&body.to_bytes()) else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid JSON");
+            };
+            let shares = state.set_session_shares(sid, parsed.shares);
+            json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "session_id": sid,
+                    "shares": shares,
+                }),
+            )
+        }
+        (Method::POST, [sid, "shares"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid body");
+            };
+            #[derive(Deserialize)]
+            struct ToggleShareReq {
+                grant_id: String,
+                enabled: bool,
+                #[serde(default)]
+                read_only: bool,
+            }
+            let Ok(parsed) = serde_json::from_slice::<ToggleShareReq>(&body.to_bytes()) else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid JSON");
+            };
+            if !valid_worker_id(&parsed.grant_id)
+                || state.grants.snapshot().get(&parsed.grant_id).is_none()
+            {
+                return text_resp(StatusCode::NOT_FOUND, "grant not found");
+            }
+            let shares = state.toggle_session_share(
+                sid,
+                &parsed.grant_id,
+                parsed.enabled,
+                parsed.read_only,
+            );
+            json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "session_id": sid,
+                    "shares": shares,
+                }),
+            )
         }
         _ => text_resp(StatusCode::NOT_FOUND, "not found"),
     }
@@ -3182,6 +3659,124 @@ mod tests {
         assert!(!waited_ids.contains(&owner_sid.as_str()));
         assert!(!waited_ids.contains(&owner_child_sid.as_str()));
         assert!(waited_ids.contains(&child_sid.as_str()));
+
+        // 7. Per-session sharing: Super Root shares `owner_sid` with `hydro` (interactive, then read-only, then revoke)!
+        let share_on = post_json(
+            "owner-secret-key",
+            format!("/api/admin/sessions/{owner_sid}/shares"),
+            String::new(),
+            r#"{"grant_id":"hydro","enabled":true,"read_only":false}"#.into(),
+        )
+        .await;
+        assert!(share_on.starts_with("HTTP/1.1 200"), "share_on: {share_on}");
+
+        // Hydro now sees `owner_sid` seamlessly in GET /api/sessions with `shared: true` and no `worker`,
+        // can read its output and send input, but CANNOT terminate it (403)!
+        let hydro_list_shared = http_req(
+            addr,
+            &format!(
+                "GET /api/sessions HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {hydro_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        let h_shared_arr: Vec<serde_json::Value> =
+            serde_json::from_str(hydro_list_shared.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let shared_row = h_shared_arr
+            .iter()
+            .find(|s| s["id"].as_str() == Some(owner_sid.as_str()))
+            .expect("hydro must see explicitly shared owner session");
+        assert_eq!(shared_row["shared"], serde_json::json!(true));
+        assert!(shared_row.get("worker").is_none());
+        assert!(shared_row["read_only"].as_bool() != Some(true));
+
+        let shared_out = http_req(
+            addr,
+            &format!(
+                "GET /api/sessions/{owner_sid}/output HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {hydro_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(shared_out.starts_with("HTTP/1.1 200"), "shared_out: {shared_out}");
+
+        let shared_in = post_json(
+            hydro_tok,
+            format!("/api/sessions/{owner_sid}/input"),
+            String::new(),
+            r#"{"type":"raw","text":"echo shared\n"}"#.into(),
+        )
+        .await;
+        assert!(
+            shared_in.starts_with("HTTP/1.1 200") || shared_in.starts_with("HTTP/1.1 204"),
+            "shared_in: {shared_in}"
+        );
+
+        let shared_close = post_json(
+            hydro_tok,
+            format!("/api/sessions/{owner_sid}/close"),
+            String::new(),
+            "{}".into(),
+        )
+        .await;
+        assert!(
+            shared_close.starts_with("HTTP/1.1 403"),
+            "shared worker must NOT terminate owner session: {shared_close}"
+        );
+
+        // Super Root sees `shared_with: [{"grant_id":"hydro","read_only":false}]` on GET /api/sessions
+        let root_shared_list = http_req(
+            addr,
+            "GET /api/sessions HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer owner-secret-key\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let r_shared_arr: Vec<serde_json::Value> =
+            serde_json::from_str(root_shared_list.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let r_owner_row = r_shared_arr
+            .iter()
+            .find(|s| s["id"].as_str() == Some(owner_sid.as_str()))
+            .unwrap();
+        assert_eq!(
+            r_owner_row["shared_with"],
+            serde_json::json!([{"grant_id": "hydro", "read_only": false}])
+        );
+
+        // Flip share to read-only -> hydro can still read /output, but /input is 403 Forbidden!
+        let share_ro = post_json(
+            "owner-secret-key",
+            format!("/api/admin/sessions/{owner_sid}/shares"),
+            String::new(),
+            r#"{"grant_id":"hydro","enabled":true,"read_only":true}"#.into(),
+        )
+        .await;
+        assert!(share_ro.starts_with("HTTP/1.1 200"), "share_ro: {share_ro}");
+        let ro_in = post_json(
+            hydro_tok,
+            format!("/api/sessions/{owner_sid}/input"),
+            String::new(),
+            r#"{"type":"raw","text":"blocked\n"}"#.into(),
+        )
+        .await;
+        assert!(ro_in.starts_with("HTTP/1.1 403"), "ro_in must be 403: {ro_in}");
+
+        // Revoke share -> hydro immediately loses visibility (404)!
+        let share_off = post_json(
+            "owner-secret-key",
+            format!("/api/admin/sessions/{owner_sid}/shares"),
+            String::new(),
+            r#"{"grant_id":"hydro","enabled":false,"read_only":false}"#.into(),
+        )
+        .await;
+        assert!(share_off.starts_with("HTTP/1.1 200"), "share_off: {share_off}");
+        let revoked_out = http_req(
+            addr,
+            &format!(
+                "GET /api/sessions/{owner_sid}/output HTTP/1.1\r\nHost: srv.test\r\nAuthorization: Bearer {hydro_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            revoked_out.starts_with("HTTP/1.1 404"),
+            "revoked_out must be 404: {revoked_out}"
+        );
 
         // Cleanup
         for id in [

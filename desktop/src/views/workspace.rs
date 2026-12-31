@@ -1673,6 +1673,7 @@ pub struct Workspace {
     tab_pill_spring: motion::SlidingPillState,
     tab_pill_rects: Rc<RefCell<HashMap<u64, (f32, f32)>>>,
     tab_bar_origin_x: Rc<Cell<f32>>,
+    #[allow(dead_code)]
     island_glint_x: Rc<Cell<f32>>,
     split_detent_active: Option<f32>,
     radial_ring_open: bool,
@@ -3567,6 +3568,24 @@ impl Workspace {
         let app_focused = active_win == Some(self.main_window)
             || self.code_window.map(Into::into) == active_win;
         if app_focused && self.settings.notify_background_only {
+            return;
+        }
+        // Never spam Question / StillWaiting / Bell alerts over the exact focused terminal
+        // tab the user is actively interacting with.
+        let viewing_same_session = app_focused
+            && self.view_mode == ViewMode::Terminal
+            && self.active_session_info(cx).is_some_and(|(h, s, _)| {
+                h == ev.server_host && s.id == ev.session_id
+            });
+        if viewing_same_session
+            && matches!(ev.kind, NotificationKind::Question | NotificationKind::Bell)
+            && (ev.cue == notifications::AnnouncerCue::StillWaiting
+                || self.session_notifier.is_session_recently_interacted(
+                    &ev.server_host,
+                    &ev.session_id,
+                    std::time::Instant::now(),
+                ))
+        {
             return;
         }
         let visual = self.settings.notify_on_waiting;
@@ -10968,13 +10987,126 @@ impl Workspace {
             ContextEntry::item(icons::COPY, "Copy Session ID", None, move |_, cx| {
                 w5.update(cx, |ws, cx| ws.copy_to_clipboard("session ID", &s5, cx));
             }),
-            ContextEntry::Divider,
-            ContextEntry::danger(icons::TRASH, "Terminate Session", None, move |_, cx| {
+        ];
+        // Per-session sharing actions right in the right-click menu when workers exist on this server.
+        let mut items = items;
+        if let Some(grants) = self.grants_by_server.get(&h6) {
+            let shareable_workers: Vec<_> = grants
+                .iter()
+                .filter(|g| g.status == "active" && g.id != sess.worker)
+                .cloned()
+                .collect();
+            if !shareable_workers.is_empty() && !sess.exited {
+                items.push(ContextEntry::Divider);
+                for g in shareable_workers.iter().take(6) {
+                    let who = if g.label.trim().is_empty() {
+                        g.id.clone()
+                    } else {
+                        g.label.clone()
+                    };
+                    let existing = sess.shared_with.iter().find(|e| e.grant_id == g.id);
+                    if let Some(entry) = existing {
+                        let w_mode = w6.clone();
+                        let h_mode = h6.clone();
+                        let s_mode = s6.clone();
+                        let g_mode = g.id.clone();
+                        let next_ro = !entry.read_only;
+                        let mode_lbl = if next_ro {
+                            format!("Share with {who}: Switch to View Only")
+                        } else {
+                            format!("Share with {who}: Switch to Full Control")
+                        };
+                        items.push(ContextEntry::item(icons::EYE, mode_lbl, None, move |_, cx| {
+                            w_mode.update(cx, |ws, cx| {
+                                ws.toggle_session_share(
+                                    h_mode.clone(),
+                                    s_mode.clone(),
+                                    g_mode.clone(),
+                                    true,
+                                    next_ro,
+                                    cx,
+                                );
+                            });
+                        }));
+                        let w_off = w6.clone();
+                        let h_off = h6.clone();
+                        let s_off = s6.clone();
+                        let g_off = g.id.clone();
+                        items.push(ContextEntry::item(
+                            icons::PERSON,
+                            format!("Unshare from {who}"),
+                            Some("Shared"),
+                            move |_, cx| {
+                                w_off.update(cx, |ws, cx| {
+                                    ws.toggle_session_share(
+                                        h_off.clone(),
+                                        s_off.clone(),
+                                        g_off.clone(),
+                                        false,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ));
+                    } else {
+                        let w_on = w6.clone();
+                        let h_on = h6.clone();
+                        let s_on = s6.clone();
+                        let g_on = g.id.clone();
+                        items.push(ContextEntry::item(
+                            icons::PERSON,
+                            format!("Share with {who}"),
+                            Some("Full"),
+                            move |_, cx| {
+                                w_on.update(cx, |ws, cx| {
+                                    ws.toggle_session_share(
+                                        h_on.clone(),
+                                        s_on.clone(),
+                                        g_on.clone(),
+                                        true,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ));
+                        let w_ro = w6.clone();
+                        let h_ro = h6.clone();
+                        let s_ro = s6.clone();
+                        let g_ro = g.id.clone();
+                        items.push(ContextEntry::item(
+                            icons::EYE,
+                            format!("Share with {who} (View Only)"),
+                            Some("RO"),
+                            move |_, cx| {
+                                w_ro.update(cx, |ws, cx| {
+                                    ws.toggle_session_share(
+                                        h_ro.clone(),
+                                        s_ro.clone(),
+                                        g_ro.clone(),
+                                        true,
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        items.push(ContextEntry::Divider);
+        items.push(ContextEntry::danger(
+            icons::TRASH,
+            "Terminate Session",
+            None,
+            move |_, cx| {
                 w6.update(cx, |ws, cx| {
                     ws.close_remote_session(h6.clone(), s6.clone(), cx);
                 });
-            }),
-        ];
+            },
+        ));
         self.context_menu_window = Some(self.main_window);
         self.context_menu.show(pos, items);
         cx.notify();
@@ -12745,7 +12877,70 @@ impl Workspace {
             AccessAction::CloseSession(sid) => {
                 self.close_remote_session(host, sid, cx);
             }
+            AccessAction::ToggleSessionShare(sid, grant_id, enabled, read_only) => {
+                self.toggle_session_share(host, sid, grant_id, enabled, read_only, cx);
+            }
         }
+    }
+
+    fn toggle_session_share(
+        &mut self,
+        host: String,
+        session_id: String,
+        grant_id: String,
+        enabled: bool,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sid_req = session_id.clone();
+        let gid_req = grant_id.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(
+                client
+                    .toggle_session_share(&sid_req, &gid_req, enabled, read_only)
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        let h_done = host.clone();
+        let sid_done = session_id;
+        let gid_done = grant_id;
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| match res {
+                    Ok(shares) => {
+                        if let Some(list) = ws.sessions_by_server.get_mut(&h_done) {
+                            if let Some(s) = list.iter_mut().find(|x| x.id == sid_done) {
+                                s.shared = !shares.is_empty();
+                                s.shared_with = shares;
+                            }
+                        }
+                        let msg = if enabled {
+                            if read_only {
+                                format!("Shared with @{gid_done} (View Only)")
+                            } else {
+                                format!("Shared with @{gid_done} (Full Control)")
+                            }
+                        } else {
+                            format!("Unshared from @{gid_done}")
+                        };
+                        ws.set_access_toast(msg.clone(), cx);
+                        ws.show_toast(msg, false, cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        let err = format!("Share update failed: {e}");
+                        ws.set_access_toast(err.clone(), cx);
+                        ws.show_toast(err, true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn execute_access_kick(&mut self, host: String, id: String, cx: &mut Context<Self>) {
@@ -21063,6 +21258,7 @@ impl Workspace {
             return None;
         };
 
+        let _ = (bottom_offset_px, no_motion);
         let accent_col = match &payload {
             IslandKind::Transfer { .. } => theme::ready(),
             IslandKind::Update { can_restart, .. } => {
@@ -21072,15 +21268,10 @@ impl Workspace {
                     theme::accent_link()
                 }
             }
-            IslandKind::Waiting { agent, .. } => theme::agent_semantic_colors(agent).1,
+            IslandKind::Waiting { .. } => theme::waiting(),
         };
-        let mut border_col = accent_col;
-        border_col.a = 0.45;
         let mut fill_tint = accent_col;
         fill_tint.a = 0.22;
-
-        let island_glint = self.island_glint_x.get();
-        let island_glint_rc = self.island_glint_x.clone();
 
         let capsule = match payload {
             IslandKind::Transfer {
@@ -21093,18 +21284,15 @@ impl Workspace {
                 .relative()
                 .overflow_hidden()
                 .h(theme::s(28.0))
-                .max_w(theme::s(360.0))
-                .px(theme::s(11.0))
-                .rounded_full()
-                .bg(theme::glass_surface())
+                .max_w(theme::s(340.0))
+                .rounded(theme::s(8.0))
+                .bg(theme::bg_elevated())
                 .border_1()
-                .border_color(border_col)
-                .shadow(ui::elevation_island())
+                .border_color(theme::border_strong())
+                .shadow(ui::elevation_popover())
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::bg_elevated()))
+                .hover(|s| s.bg(theme::bg_surface()))
                 .flex()
-                .items_center()
-                .gap(theme::s(7.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|ws, _, _, cx| {
@@ -21116,50 +21304,42 @@ impl Workspace {
                         cx.notify();
                     }),
                 )
-                .when(!no_motion, |el| {
-                    el.child(motion::render_cursor_glint(
-                        island_glint,
-                        0.0,
-                        accent_col,
-                        theme::s(14.0),
-                    ))
-                })
+                .child(div().w(px(2.5)).flex_shrink_0().bg(accent_col))
                 .child(
                     div()
-                        .w(theme::s(6.0))
-                        .h(theme::s(6.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(accent_col),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(theme::s(140.0))
-                        .truncate()
-                        .text_size(theme::st(11.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::ink_bright())
-                        .child(SharedString::from(label)),
-                )
-                .when(spark.len() >= 2, |row| {
-                    row.child(motion::render_sparkline(
-                        spark,
-                        theme::s(36.0),
-                        theme::s(14.0),
-                        accent_col,
-                        fill_tint,
-                    ))
-                })
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(10.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(accent_col)
-                        .child(SharedString::from(format!("{pct} · {speed}"))),
+                        .px(theme::s(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(7.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(theme::s(140.0))
+                                .truncate()
+                                .text_size(theme::st(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::ink_bright())
+                                .child(SharedString::from(label)),
+                        )
+                        .when(spark.len() >= 2, |row| {
+                            row.child(motion::render_sparkline(
+                                spark,
+                                theme::s(36.0),
+                                theme::s(14.0),
+                                accent_col,
+                                fill_tint,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::ink_secondary())
+                                .child(SharedString::from(format!("{pct} · {speed}"))),
+                        ),
                 ),
             IslandKind::Update { label, can_restart } => div()
                 .id("dynamic-island-update")
@@ -21167,17 +21347,14 @@ impl Workspace {
                 .overflow_hidden()
                 .h(theme::s(28.0))
                 .max_w(theme::s(320.0))
-                .px(theme::s(12.0))
-                .rounded_full()
-                .bg(theme::glass_surface())
+                .rounded(theme::s(8.0))
+                .bg(theme::bg_elevated())
                 .border_1()
-                .border_color(border_col)
-                .shadow(ui::elevation_island())
+                .border_color(theme::border_strong())
+                .shadow(ui::elevation_popover())
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::bg_elevated()))
+                .hover(|s| s.bg(theme::bg_surface()))
                 .flex()
-                .items_center()
-                .gap(theme::s(7.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ws, _, _, cx| {
@@ -21189,30 +21366,22 @@ impl Workspace {
                         }
                     }),
                 )
-                .when(!no_motion, |el| {
-                    el.child(motion::render_cursor_glint(
-                        island_glint,
-                        0.0,
-                        accent_col,
-                        theme::s(14.0),
-                    ))
-                })
+                .child(div().w(px(2.5)).flex_shrink_0().bg(accent_col))
                 .child(
                     div()
-                        .w(theme::s(6.0))
-                        .h(theme::s(6.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(accent_col),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(theme::st(11.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::ink_bright())
-                        .child(SharedString::from(label)),
+                        .px(theme::s(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(7.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::st(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::ink_bright())
+                                .child(SharedString::from(label)),
+                        ),
                 ),
             IslandKind::Waiting {
                 host,
@@ -21223,41 +21392,21 @@ impl Workspace {
                 let h_jump = host.clone();
                 let s_jump = sid.clone();
                 let s_dis = sid.clone();
-                let wait_badge = ui::maybe_animate(
-                    div()
-                        .px(theme::s(5.0))
-                        .py(theme::s(1.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(theme::waiting_tint())
-                        .font_family(theme::mono_font_family())
-                        .text_size(theme::st(9.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::waiting())
-                        .child("WAIT"),
-                    SharedString::from(format!("island-wait-pulse-{sid}")),
-                    Animation::new(Duration::from_millis(1600))
-                        .with_easing(motion::finite_pulse(2.0, 0.72, 1.0, 1.0)),
-                    |el, d| el.opacity(d),
-                );
+                let agent_fg = theme::agent_semantic_colors(&agent).1;
                 div()
                     .id("dynamic-island-wait")
                     .relative()
                     .overflow_hidden()
                     .h(theme::s(28.0))
-                    .max_w(theme::s(340.0))
-                    .pl(theme::s(10.0))
-                    .pr(theme::s(6.0))
-                    .rounded_full()
-                    .bg(theme::glass_surface())
+                    .max_w(theme::s(320.0))
+                    .rounded(theme::s(8.0))
+                    .bg(theme::bg_elevated())
                     .border_1()
-                    .border_color(border_col)
-                    .shadow(ui::elevation_island())
+                    .border_color(theme::border_strong())
+                    .shadow(ui::elevation_popover())
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::bg_elevated()))
+                    .hover(|s| s.bg(theme::bg_surface()))
                     .flex()
-                    .items_center()
-                    .gap(theme::s(6.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |ws, _, w, cx| {
@@ -21265,82 +21414,87 @@ impl Workspace {
                             ws.jump_to_notification_session(&h_jump, &s_jump, w, cx);
                         }),
                     )
-                    .when(!no_motion, |el| {
-                        el.child(motion::render_cursor_glint(
-                            island_glint,
-                            0.0,
-                            accent_col,
-                            theme::s(14.0),
-                        ))
-                    })
-                    .child(icons::icon(icons::agent_icon(&agent), 12.0, accent_col))
+                    .child(div().w(px(2.5)).flex_shrink_0().bg(accent_col))
                     .child(
                         div()
-                            .min_w_0()
-                            .max_w(theme::s(155.0))
-                            .truncate()
-                            .text_size(theme::st(11.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::ink_bright())
-                            .child(SharedString::from(title)),
-                    )
-                    .child(wait_badge)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(theme::st(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::accent_link())
-                            .child("Jump"),
-                    )
-                    .child(
-                        div()
-                            .id("dynamic-island-dismiss")
-                            .w(theme::s(18.0))
-                            .h(theme::s(18.0))
-                            .rounded_full()
-                            .flex_shrink_0()
+                            .pl(theme::s(9.0))
+                            .pr(theme::s(5.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(theme::bg_surface()))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |ws, _, _, cx| {
-                                    cx.stop_propagation();
-                                    ws.island_dismissed_sid = Some(s_dis.clone());
-                                    cx.notify();
-                                }),
+                            .gap(theme::s(7.0))
+                            .child(icons::icon(icons::agent_icon(&agent), 12.0, agent_fg))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .max_w(theme::s(150.0))
+                                    .truncate()
+                                    .text_size(theme::st(11.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::ink_bright())
+                                    .child(SharedString::from(title)),
                             )
-                            .child(icons::icon(icons::CLOSE, 10.0, theme::ink_muted())),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(10.0))
+                                    .text_color(theme::ink_muted())
+                                    .child("waiting"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(theme::s(6.0))
+                                    .py(px(1.5))
+                                    .rounded(theme::s(4.0))
+                                    .bg(theme::bg_surface())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .text_size(theme::st(10.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::ink_primary())
+                                    .child("Open"),
+                            )
+                            .child(
+                                div()
+                                    .id("dynamic-island-dismiss")
+                                    .w(theme::s(18.0))
+                                    .h(theme::s(18.0))
+                                    .rounded(theme::s(4.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(0.6)
+                                    .hover(|s| s.bg(theme::bg_surface()).opacity(1.0))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, _, _, cx| {
+                                            cx.stop_propagation();
+                                            ws.island_dismissed_sid = Some(s_dis.clone());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(icons::icon(icons::CLOSE, 9.5, theme::ink_secondary())),
+                            ),
                     )
             }
         };
 
-        let slide_y = px(theme::sf((1.0 - spring_v) * -10.0));
-        let capsule = capsule.when(!no_motion, |el| {
-            el.on_mouse_move(move |ev: &MouseMoveEvent, window, _| {
-                let vw = f32::from(window.viewport_size().width).max(1.0);
-                let pill_w = theme::sf(340.0).min(vw * 0.6).max(120.0);
-                let left = (vw - pill_w) * 0.5;
-                let rel = ((f32::from(ev.position.x) - left) / pill_w).clamp(0.08, 0.92);
-                if (rel - island_glint_rc.get()).abs() > 0.02 {
-                    island_glint_rc.set(rel);
-                    window.refresh();
-                }
-            })
-        });
+        let slide_y = px(theme::sf((1.0 - spring_v) * -8.0));
+        // Anchor quietly at top-center (never colliding with active terminal prompts or bottom status bars).
         Some(
             div()
                 .absolute()
-                .bottom(theme::s(bottom_offset_px))
+                .top(theme::s(8.0))
                 .left_0()
                 .right_0()
                 .flex()
                 .justify_center()
-                .child(capsule.mb(slide_y).opacity(spring_v))
+                .child(capsule.mt(slide_y).opacity(spring_v))
                 .into_any_element(),
         )
     }

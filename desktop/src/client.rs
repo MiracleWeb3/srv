@@ -50,6 +50,13 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SessionShareEntry {
+    pub grant_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -77,6 +84,8 @@ pub struct SessionInfo {
     pub shell: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     pub shared: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub shared_with: Vec<SessionShareEntry>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub read_only: bool,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -1441,6 +1450,34 @@ impl NodeClient {
             .await?;
         let resp = Self::check_error(resp).await?;
         Ok(resp.json().await?)
+    }
+
+    pub async fn toggle_session_share(
+        &self,
+        session_id: &str,
+        grant_id: &str,
+        enabled: bool,
+        read_only: bool,
+    ) -> Result<Vec<SessionShareEntry>> {
+        #[derive(Deserialize)]
+        struct SharesResp {
+            #[serde(default)]
+            shares: Vec<SessionShareEntry>,
+        }
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/admin/sessions/{session_id}/shares")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&serde_json::json!({
+                "grant_id": grant_id,
+                "enabled": enabled,
+                "read_only": read_only,
+            }))
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        let parsed: SharesResp = resp.json().await?;
+        Ok(parsed.shares)
     }
 
     pub async fn rotate_grant(&self, id: &str) -> Result<GrantView> {

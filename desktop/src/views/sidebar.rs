@@ -1720,7 +1720,24 @@ fn render_session_row(
     let drag_title = title.clone();
     let drag_host = server_host.to_string();
     let drop_host = server_host.to_string();
-    let sub = format!("{} · {}", s.agent, s.short_dir());
+    let sub = if !s.shared_with.is_empty() {
+        let who = if s.shared_with.len() == 1 {
+            let e = &s.shared_with[0];
+            if e.read_only {
+                format!("{} (RO)", e.grant_id)
+            } else {
+                e.grant_id.clone()
+            }
+        } else {
+            format!("{} workers", s.shared_with.len())
+        };
+        format!("{} · {} · shared: {who}", s.agent, s.short_dir())
+    } else if s.shared {
+        let tag = if s.read_only { "shared RO" } else { "shared" };
+        format!("{} · {} · {tag}", s.agent, s.short_dir())
+    } else {
+        format!("{} · {}", s.agent, s.short_dir())
+    };
     let hover_entering = session_hover.entering(&s.id);
     let hover_leaving = session_hover.leaving(&s.id);
     let highlighted = is_active || is_split_partner;

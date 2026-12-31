@@ -215,6 +215,7 @@ pub enum AccessAction {
     OpenSession(String),
     RenameSession(String, String),
     CloseSession(String),
+    ToggleSessionShare(String, String, bool, bool),
 }
 
 pub fn render_access_view(
@@ -719,7 +720,12 @@ pub fn render_access_view(
                         .get(&gr.id)
                         .cloned()
                         .unwrap_or_default();
-                    render_worker_card(gr, &worker_sessions, on_action.clone())
+                    let shareable_sessions: Vec<SessionInfo> = sessions
+                        .iter()
+                        .filter(|s| !s.exited && s.worker != gr.id)
+                        .cloned()
+                        .collect();
+                    render_worker_card(gr, &worker_sessions, &shareable_sessions, on_action.clone())
                 })),
         )
         .into_any_element()
@@ -728,6 +734,7 @@ pub fn render_access_view(
 fn render_worker_card(
     gr: &GrantView,
     worker_sessions: &[SessionInfo],
+    shareable_sessions: &[SessionInfo],
     on_action: impl Fn(AccessAction, &mut Window, &mut gpui::App) + 'static + Clone,
 ) -> impl IntoElement {
     let status_color = match gr.status.as_str() {
@@ -1373,6 +1380,201 @@ fn render_worker_card(
                                             cb3(AccessAction::CloseSession(s_close.clone()), w, cx);
                                         },
                                     )),
+                            )
+                    })),
+            )
+        })
+        // Per-session visibility sharing matrix: choose exactly which sessions this worker can see
+        .when(!shareable_sessions.is_empty(), |card| {
+            let gid_share = gr.id.clone();
+            let shared_count = shareable_sessions
+                .iter()
+                .filter(|s| s.shared_with.iter().any(|e| e.grant_id == gid_share))
+                .count();
+            let hd_label = if shared_count > 0 {
+                format!("Session Visibility · {} shared with @{}", shared_count, gid_share)
+            } else {
+                format!("Session Visibility · Share with @{}", gid_share)
+            };
+            card.child(
+                div()
+                    .pt(theme::s(8.0))
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s(4.0))
+                    .child(
+                        div()
+                            .text_size(theme::st(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::ink_muted())
+                            .child(SharedString::from(hd_label)),
+                    )
+                    .children(shareable_sessions.iter().map(|sess| {
+                        let share_entry = sess
+                            .shared_with
+                            .iter()
+                            .find(|e| e.grant_id == gid_share)
+                            .cloned();
+                        let is_shared = share_entry.is_some();
+                        let is_ro = share_entry.as_ref().map(|e| e.read_only).unwrap_or(false);
+                        let sid_a = sess.id.clone();
+                        let gid_a = gid_share.clone();
+                        let cb_a = on_action.clone();
+                        let sid_b = sess.id.clone();
+                        let gid_b = gid_share.clone();
+                        let cb_b = on_action.clone();
+                        div()
+                            .px(theme::s(10.0))
+                            .py(theme::s(6.0))
+                            .rounded(theme::s(7.0))
+                            .bg(theme::bg_canvas())
+                            .border_1()
+                            .border_color(if is_shared {
+                                theme::accent_link()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme::s(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(8.0))
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(theme::s(6.0))
+                                            .h(theme::s(6.0))
+                                            .rounded(theme::s(3.0))
+                                            .bg(if is_shared {
+                                                theme::ready()
+                                            } else {
+                                                theme::ink_muted()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(theme::st(12.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::ink_primary())
+                                            .child(SharedString::from(sess.display_title())),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(10.5))
+                                            .text_color(theme::ink_muted())
+                                            .child(SharedString::from(format!(
+                                                "{} · {}",
+                                                sess.agent,
+                                                sess.short_dir()
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(5.0))
+                                    .when(is_shared, |el| {
+                                        let sid_mode = sid_a.clone();
+                                        let gid_mode = gid_a.clone();
+                                        let cb_mode = cb_a.clone();
+                                        let sid_un = sid_b.clone();
+                                        let gid_un = gid_b.clone();
+                                        let cb_un = cb_b.clone();
+                                        el.child(card_btn_id(
+                                            format!("grant-{gid_mode}-sh-{sid_mode}-mode"),
+                                            if is_ro { "View Only" } else { "Full Control" },
+                                            !is_ro,
+                                            Some("Click to toggle Full Control / View Only"),
+                                            move |w, cx| {
+                                                cb_mode(
+                                                    AccessAction::ToggleSessionShare(
+                                                        sid_mode.clone(),
+                                                        gid_mode.clone(),
+                                                        true,
+                                                        !is_ro,
+                                                    ),
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child(danger_btn_id(
+                                            format!("grant-{gid_un}-sh-{sid_un}-off"),
+                                            "Unshare",
+                                            Some("Hide this session from this worker"),
+                                            move |w, cx| {
+                                                cb_un(
+                                                    AccessAction::ToggleSessionShare(
+                                                        sid_un.clone(),
+                                                        gid_un.clone(),
+                                                        false,
+                                                        false,
+                                                    ),
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                    })
+                                    .when(!is_shared, |el| {
+                                        let sid_full = sid_a.clone();
+                                        let gid_full = gid_a.clone();
+                                        let cb_full = cb_a.clone();
+                                        let sid_ro = sid_b.clone();
+                                        let gid_ro = gid_b.clone();
+                                        let cb_ro = cb_b.clone();
+                                        el.child(card_btn_id(
+                                            format!("grant-{gid_full}-sh-{sid_full}-on"),
+                                            "Share",
+                                            true,
+                                            Some("Share interactively — worker sees it like their own"),
+                                            move |w, cx| {
+                                                cb_full(
+                                                    AccessAction::ToggleSessionShare(
+                                                        sid_full.clone(),
+                                                        gid_full.clone(),
+                                                        true,
+                                                        false,
+                                                    ),
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child(subtle_btn(
+                                            format!("grant-{gid_ro}-sh-{sid_ro}-ro"),
+                                            "View Only",
+                                            "Share read-only (worker can watch without typing)",
+                                            move |w, cx| {
+                                                cb_ro(
+                                                    AccessAction::ToggleSessionShare(
+                                                        sid_ro.clone(),
+                                                        gid_ro.clone(),
+                                                        true,
+                                                        true,
+                                                    ),
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                    }),
                             )
                     })),
             )
