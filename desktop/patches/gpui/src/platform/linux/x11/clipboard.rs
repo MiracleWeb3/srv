@@ -97,10 +97,11 @@ thread_local! {
     static ATOM_NAME_CACHE: RefCell<HashMap<Atom, &'static str>> = Default::default();
 }
 
-// Some clipboard items, like images, may take a very long time to produce a
-// `SelectionNotify`. Multiple seconds long.
-const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
-const SHORT_TIMEOUT_DUR: Duration = Duration::from_millis(10);
+// Some clipboard items, like images, may take a moment to produce a
+// `SelectionNotify` or transfer INCR chunks. Keep initial wait bounded so UI
+// paste never stalls for 4s, while giving INCR chunks enough headroom not to drop.
+const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(1500);
+const SHORT_TIMEOUT_DUR: Duration = Duration::from_millis(250);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ManagerHandoverState {

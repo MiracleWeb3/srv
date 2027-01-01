@@ -282,6 +282,20 @@ pub fn apply_agent_launch_options(
     effort: &str,
     prompt: &str,
 ) -> (Vec<String>, bool) {
+    apply_agent_launch_options_ex(agent, base_argv, model, effort, prompt, false, false)
+}
+
+/// Extended agent launch option builder supporting `yolo` (skip permission prompts)
+/// and `defer_prompt` (wait until TUI reaches ready state before injecting prompt).
+pub fn apply_agent_launch_options_ex(
+    agent: &str,
+    base_argv: &[String],
+    model: &str,
+    effort: &str,
+    prompt: &str,
+    yolo: bool,
+    defer_prompt: bool,
+) -> (Vec<String>, bool) {
     if base_argv.is_empty() {
         return (Vec::new(), false);
     }
@@ -300,7 +314,10 @@ pub fn apply_agent_launch_options(
             argv.push("--effort".into());
             argv.push(re);
         }
-        if !prompt.is_empty() {
+        if yolo && !argv.iter().any(|x| x == "--dangerously-skip-permissions") {
+            argv.push("--dangerously-skip-permissions".into());
+        }
+        if !prompt.is_empty() && !defer_prompt {
             argv.push("--prompt-interactive".into());
             argv.push(prompt.to_string());
             return (argv, true);
@@ -316,7 +333,10 @@ pub fn apply_agent_launch_options(
             argv.push("--effort".into());
             argv.push(effort);
         }
-        if !prompt.is_empty() {
+        if yolo && !argv.iter().any(|x| x == "--dangerously-skip-permissions") {
+            argv.push("--dangerously-skip-permissions".into());
+        }
+        if !prompt.is_empty() && !defer_prompt {
             argv.push(prompt.to_string());
             return (argv, true);
         }
@@ -331,7 +351,10 @@ pub fn apply_agent_launch_options(
             argv.push("-c".into());
             argv.push(format!("model_reasoning_effort={effort}"));
         }
-        if !prompt.is_empty() {
+        if yolo && !argv.iter().any(|x| x == "--dangerously-bypass-approvals-and-sandbox") {
+            argv.push("--dangerously-bypass-approvals-and-sandbox".into());
+        }
+        if !prompt.is_empty() && !defer_prompt {
             argv.push(prompt.to_string());
             return (argv, true);
         }
@@ -342,7 +365,10 @@ pub fn apply_agent_launch_options(
             argv.push("-m".into());
             argv.push(model.to_string());
         }
-        if !prompt.is_empty() {
+        if yolo && !argv.iter().any(|x| x == "--yolo" || x == "-y") {
+            argv.push("--yolo".into());
+        }
+        if !prompt.is_empty() && !defer_prompt {
             argv.push("-i".into());
             argv.push(prompt.to_string());
             return (argv, true);

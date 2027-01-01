@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="style.css">
 <title>SRV · Workspace</title>
 <script defer src="viewport.js"></script>
+<script defer src="perf_core.js"></script>
 <script defer src="vendor/xterm.js"></script>
 <script defer src="vendor/addon-web-links.js"></script>
 <script defer src="reader.js"></script>
@@ -107,6 +108,7 @@
             </button>
 
             <button id="sessions" type="button" class="session-pill" aria-label="Switch chat" aria-haspopup="dialog">
+              <span id="header-agent-badge" class="hdr-agent-badge" aria-hidden="true" hidden></span>
               <i id="signal" class="dot" aria-hidden="true"></i>
               <span id="session-name">Chats</span>
               <span id="header-worker-badge" class="worker-chip" hidden></span>
@@ -147,7 +149,7 @@
           <span id="wide-size" class="wide-size"></span>
           <div class="wide-actions">
             <button id="wide-zoom" type="button" class="wide-chip">Fit Width</button>
-            <button id="wide-reader" type="button" class="wide-chip">Reader</button>
+            <button id="wide-reader" type="button" class="wide-chip">Select</button>
             <button id="wide-takeover" type="button" class="wide-chip wide-chip-accent">Fit Phone</button>
           </div>
         </div>
@@ -165,6 +167,23 @@
           </button>
           <span id="connection" role="status" class="net-state" hidden>Connecting</span>
           <article id="reader" aria-label="Output reader" hidden></article>
+          <section id="copy-overlay" class="copy-overlay" aria-label="Select and copy terminal text" hidden>
+            <div class="copy-overlay-bar">
+              <span id="copy-overlay-hint" class="copy-overlay-hint">Select text to copy</span>
+              <div class="copy-overlay-actions">
+                <button id="copy-overlay-primary" type="button" class="copy-ov-btn is-primary">Copy Screen</button>
+                <button id="copy-overlay-all" type="button" class="copy-ov-btn">All</button>
+                <button id="copy-overlay-close" type="button" class="copy-ov-close" aria-label="Close select mode">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+              </div>
+            </div>
+            <div id="copy-overlay-body" class="copy-overlay-body" tabindex="0"></div>
+          </section>
+          <button id="sel-copy-fab" type="button" class="sel-copy-fab" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span id="sel-copy-label">Copy</span>
+          </button>
           <div id="empty" hidden>
             <div class="empty-card">
               <div class="empty-mark"><img src="icon.svg" width="56" height="56" alt=""></div>
@@ -192,11 +211,12 @@
 
           <div class="rail" aria-label="Terminal keys">
             <button id="interrupt" type="button" class="key-pill key-danger" aria-label="Interrupt (Ctrl+C)" title="Ctrl+C">^C</button>
+            <button id="copy-output" type="button" class="key-pill key-copy" aria-label="Select and copy text" aria-pressed="false" title="Select or copy text (or long-press terminal)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <span>Copy</span>
+            </button>
             <div id="keys" role="group" aria-label="Quick keys"></div>
             <div id="mods" role="group" aria-label="Modifiers"></div>
-            <button id="copy-output" type="button" class="key-pill key-icon" aria-label="Copy output" title="Copy selection or screen">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-            </button>
             <button id="keyboard" type="button" class="key-pill key-icon" aria-label="Toggle keyboard" aria-pressed="false" title="Toggle keyboard">
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M8 15h8"/></svg>
             </button>

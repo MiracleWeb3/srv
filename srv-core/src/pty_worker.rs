@@ -11,20 +11,33 @@
 //!   `/api/exec`, `/api/files*`, and `/api/system/stats`.
 
 use crate::agent_bridge::{
-    ask_batch, ask_session, detect_waiting_approval, spawn_fleet, wait_sessions, AskBatchRequest,
-    AskRequest, FleetRequest, WaitRequest,
+    ask_batch, ask_session, collect_git_summary, detect_agent_ready_vt, detect_agent_working_vt,
+    detect_trust_prompt, detect_waiting_approval, extract_ctx_pct, prepare_worktree,
+    remove_worktree, resolve_session_selector, spawn_fleet, wait_sessions, AskBatchRequest,
+    AskRequest, FleetRequest, WaitRequest, WorktreeSpec,
 };
-use crate::agents::{apply_agent_launch_options, cached_owner_catalog_json, lookup_agent};
+use crate::agents::{apply_agent_launch_options_ex, cached_owner_catalog_json, lookup_agent};
 use crate::ansi::clean;
 use crate::dirs::{list_dirs, list_files, preview_file, resolve_target_path, write_file_atomic};
 use crate::exec_engine::{run_exec_request, ExecAPIRequest};
+use crate::feedback::{
+    format_events_digest, is_prompt_line_empty_for_wake, looks_like_question_reply,
+    normalize_event_kind, truncate_chars, ChildEvent, EventIngestRequest, FeedbackConfigRequest,
+    FeedbackHub, FeedbackPolicy, InboxAckRequest, InboxWaitRequest, DEFAULT_MAX_AUTO_WAKES,
+    DEFAULT_STALL_SEC,
+};
 use crate::files::{build_merkle_manifest, surgical_replace, ShardedHashCache};
 use crate::grants::{now_unix, random_hex, resolve_allowed_path, valid_worker_id};
-use crate::proc_stats::read_system_stats_cached;
+use crate::proc_stats::{
+    has_active_worker_child, inspect_process_tree, read_system_stats_cached, ProcessBrief,
+};
 use crate::real_vt::{build_real_wire_frame, RealStreamClientState, RealVt};
 use crate::sound_packs::{
     catalog_response, delete_sound_pack, list_sound_packs, load_pack_manifest, serve_pack_bundle,
     serve_pack_clip,
+};
+use crate::transcript::{
+    discover_session_transcript, IncrementalTranscriptReader, TranscriptTurn,
 };
 use crate::transfer::{
     serve_file_download, UploadCommitReq, UploadInitReq, UploadManager,
@@ -45,7 +58,7 @@ use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 use tokio::net::UnixListener;
 use tokio::sync::Notify;
@@ -74,6 +87,62 @@ pub struct LaunchSpec {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub parent_session: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub yolo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_trust: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auto_approve: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deliver_after_ready: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree_repo: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree_branch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree_path: String,
+    /// Bidirectional child→parent feedback mode: "auto" | "urgent" | "inbox" | "off" (default: "auto" when parent_session is set)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub feedback: String,
+    /// Auto-Answer Router policy attached to child events delivered to parent
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub feedback_hint: String,
+    /// Stall threshold in seconds for child agent watchdog (0 = default 180s when feedback enabled)
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub stall_sec: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionGroundTruth {
+    pub state: String, // "booting" | "working" | "waiting" | "ready" | "exited"
+    pub busy: bool,
+    pub waiting: bool,
+    pub exited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transcript_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_reply: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_user_prompt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_error: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pending_question: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transcript_status: String,
+    pub transcript_in_progress: bool,
+    pub transcript_lines: u64,
+    pub has_active_child: bool,
+    pub rss_mb: f64,
+    pub proc_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procs: Vec<ProcessBrief>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_turns: Vec<TranscriptTurn>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +162,18 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waiting: bool,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_event_kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_event_summary: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub last_event_ts: i64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unread_child_events: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,21 +186,62 @@ pub struct CompactSession {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub worker: String,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub rss_mb: f64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub procs: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent_session: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_event_kind: String,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unread_child_events: usize,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_line: String,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }
 
 struct PtyInner {
     info: SessionInfo,
     vt: RealVt,
     exited: bool,
+    exit_code: Option<i32>,
+    exit_signal: Option<i32>,
     seen_idempotency: HashSet<String>,
+    transcript_path: Option<PathBuf>,
+    transcript_reader: IncrementalTranscriptReader,
+    last_transcript_probe: Option<Instant>,
+    auto_approve: String,
+    auto_trust: bool,
+    last_auto_action: Option<Instant>,
+    has_reached_ready: bool,
+    feedback_policy: FeedbackPolicy,
+    feedback_hint: String,
+    stall_sec: u64,
 }
 
 pub struct PtySession {
     pub id: String,
     pub owner: String,
     pub child_pid: i32,
+    pub home: PathBuf,
     master_fd: OwnedFd,
     inner: Mutex<PtyInner>,
     changed_tx: tokio::sync::watch::Sender<u64>,
@@ -259,11 +381,276 @@ impl PtySession {
                     "←" => b"\x1b[D",
                     "y" => b"y",
                     "n" => b"n",
+                    "Ctrl+D" => b"\x04",
+                    "Ctrl+Z" => b"\x1a",
+                    "Space" => b" ",
                     _ => return Err(anyhow!("unknown key: {text}")),
                 };
                 self.write_bytes(seq)
             }
             _ => self.write_bytes(text.as_bytes()),
+        }
+    }
+
+    /// Sends a POSIX signal (`SIGINT`, `SIGTERM`, `SIGKILL`, `SIGTSTP`, `SIGCONT`) to the session's process group.
+    pub fn send_signal(&self, sig_name: &str) -> Result<&'static str> {
+        if self.child_pid <= 1 {
+            return Err(anyhow!("no active process"));
+        }
+        let (sig, canonical) = match sig_name.trim().to_ascii_uppercase().as_str() {
+            "SIGINT" | "INT" | "2" => (libc::SIGINT, "SIGINT"),
+            "SIGTERM" | "TERM" | "15" => (libc::SIGTERM, "SIGTERM"),
+            "SIGKILL" | "KILL" | "9" => (libc::SIGKILL, "SIGKILL"),
+            "SIGTSTP" | "TSTP" | "20" => (libc::SIGTSTP, "SIGTSTP"),
+            "SIGCONT" | "CONT" | "18" => (libc::SIGCONT, "SIGCONT"),
+            "SIGHUP" | "HUP" | "1" => (libc::SIGHUP, "SIGHUP"),
+            other => return Err(anyhow!("unsupported signal: {other}")),
+        };
+        unsafe {
+            let fg = libc::tcgetpgrp(self.master_fd.as_raw_fd());
+            if fg > 1 && fg != self.child_pid && matches!(sig, libc::SIGINT | libc::SIGTSTP) {
+                libc::kill(-fg, sig);
+            } else {
+                libc::kill(-self.child_pid, sig);
+            }
+        }
+        Ok(canonical)
+    }
+
+    pub fn set_auto_approve(&self, mode: &str) -> Result<String> {
+        let norm = match mode.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "false" | "none" => String::new(),
+            "safe" => "safe".into(),
+            "all" | "true" | "on" => "all".into(),
+            other => return Err(anyhow!("auto_approve must be off, safe, or all (got {other:?})")),
+        };
+        let mut g = self.inner.lock().unwrap();
+        g.auto_approve = norm.clone();
+        g.info.launch.auto_approve = norm.clone();
+        Ok(if norm.is_empty() { "off".into() } else { norm })
+    }
+
+    pub fn set_feedback_config(
+        &self,
+        feedback: Option<&str>,
+        feedback_hint: Option<&str>,
+        stall_sec: Option<u64>,
+    ) -> (FeedbackPolicy, String, u64) {
+        let mut g = self.inner.lock().unwrap();
+        let has_parent = !g.info.launch.parent_session.is_empty();
+        if let Some(fb) = feedback {
+            let p = FeedbackPolicy::parse_for_session(fb, has_parent);
+            g.feedback_policy = p;
+            g.info.launch.feedback = p.as_str().to_string();
+        }
+        if let Some(hint) = feedback_hint {
+            g.feedback_hint = hint.trim().to_string();
+            g.info.launch.feedback_hint = g.feedback_hint.clone();
+        }
+        if let Some(sec) = stall_sec {
+            g.stall_sec = sec;
+            g.info.launch.stall_sec = sec;
+        }
+        (g.feedback_policy, g.feedback_hint.clone(), g.stall_sec)
+    }
+
+    pub fn feedback_settings(&self) -> (FeedbackPolicy, String, u64, String) {
+        let g = self.inner.lock().unwrap();
+        (
+            g.feedback_policy,
+            g.feedback_hint.clone(),
+            g.stall_sec,
+            g.info.launch.parent_session.clone(),
+        )
+    }
+
+    pub fn tail_lines(&self, limit: usize) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        let mut plain = String::with_capacity(g.vt.cols() * g.vt.rows());
+        g.vt.render_plain_into(&mut plain);
+        let lines: Vec<String> = plain
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let start = lines.len().saturating_sub(limit);
+        lines[start..].to_vec()
+    }
+
+    /// Computes 3-signal ground-truth state combining:
+    /// 1. Kernel foreground process group (`tcgetpgrp`) + `/proc/<pid>/task/*/children` + VmRSS,
+    /// 2. Live incremental JSONL agent transcript (`agy` / `claude` / `codex`),
+    /// 3. Clean VT tail signals (boot splash, approval banners, spinners, `ctx_pct`).
+    pub fn ground_truth(&self, include_procs: bool) -> SessionGroundTruth {
+        let (
+            exited,
+            is_shell,
+            agent,
+            dir,
+            started,
+            updated,
+            tail_lines,
+            cached_tr_path,
+            should_probe_tr,
+            mut has_reached_ready,
+        ) = {
+            let g = self.inner.lock().unwrap();
+            let is_shell = g.vt.shell_active || g.info.launch.agent.eq_ignore_ascii_case("shell");
+            let mut plain = String::with_capacity(g.vt.cols() * g.vt.rows());
+            g.vt.render_plain_into(&mut plain);
+            let lines: Vec<String> = plain
+                .lines()
+                .map(|l| l.trim_end().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let start = lines.len().saturating_sub(24);
+            let tail = lines[start..].to_vec();
+            let should_probe = !is_shell
+                && !g.exited
+                && g.transcript_path.is_none()
+                && g.last_transcript_probe
+                    .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                    .unwrap_or(true);
+            (
+                g.exited,
+                is_shell,
+                g.info.launch.agent.clone(),
+                g.info.launch.dir.clone(),
+                g.info.started,
+                g.info.updated,
+                tail,
+                g.transcript_path.clone(),
+                should_probe,
+                g.has_reached_ready,
+            )
+        };
+
+        // 1. Kernel process/cgroup activity (outside inner mutex!)
+        let fg_busy = if !exited && self.child_pid > 1 && is_shell {
+            let fg = unsafe { libc::tcgetpgrp(self.master_fd.as_raw_fd()) };
+            fg > 1 && fg != self.child_pid
+        } else {
+            false
+        };
+        let (procs, rss_mb) = if !exited && self.child_pid > 1 {
+            inspect_process_tree(self.child_pid as u32)
+        } else {
+            (Vec::new(), 0.0)
+        };
+        let proc_count = procs.len();
+        let has_active_child =
+            fg_busy || has_active_worker_child(self.child_pid as u32, is_shell, &procs);
+
+        // 2. Discover / incrementally poll live JSONL transcript
+        let discovered_path = if should_probe_tr {
+            discover_session_transcript(&self.home, &agent, &dir, self.child_pid, started)
+        } else {
+            None
+        };
+        let (tr_path_str, tr_summary) = {
+            let mut g = self.inner.lock().unwrap();
+            if should_probe_tr {
+                g.last_transcript_probe = Some(Instant::now());
+            }
+            if let Some(p) = discovered_path {
+                g.transcript_path = Some(p);
+            }
+            if let Some(ref p) = g.transcript_path.clone() {
+                let _ = g.transcript_reader.poll(p);
+                (
+                    p.to_string_lossy().into_owned(),
+                    Some(g.transcript_reader.cached().clone()),
+                )
+            } else if let Some(ref p) = cached_tr_path {
+                let _ = g.transcript_reader.poll(p);
+                (
+                    p.to_string_lossy().into_owned(),
+                    Some(g.transcript_reader.cached().clone()),
+                )
+            } else {
+                (String::new(), None)
+            }
+        };
+
+        let waiting = detect_waiting_approval(&tail_lines, is_shell, exited);
+        let ctx_pct = extract_ctx_pct(&tail_lines);
+        let now_ms = now_millis();
+        let tr_lines = tr_summary.as_ref().map(|s| s.total_lines).unwrap_or(0);
+        let tr_in_progress = tr_summary.as_ref().map(|s| s.in_progress).unwrap_or(false);
+
+        // 3. Fuse all 3 signals into canonical state
+        let state = if exited {
+            "exited"
+        } else if waiting {
+            "waiting"
+        } else if is_shell {
+            if has_active_child {
+                "working"
+            } else {
+                "ready"
+            }
+        } else {
+            if !has_reached_ready {
+                let ready_now = tr_lines > 0
+                    || detect_agent_ready_vt(&agent, &tail_lines)
+                    || (now_ms - started) > 30_000;
+                if ready_now {
+                    has_reached_ready = true;
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.has_reached_ready = true;
+                    }
+                }
+            }
+            if !has_reached_ready {
+                "booting"
+            } else if tr_in_progress || has_active_child {
+                "working"
+            } else if detect_agent_working_vt(&tail_lines) && (now_ms - updated) < 6000 {
+                "working"
+            } else if (now_ms - updated) < 1200 && tr_lines == 0 {
+                "working"
+            } else {
+                "ready"
+            }
+        };
+
+        let busy = matches!(state, "booting" | "working");
+        SessionGroundTruth {
+            state: state.to_string(),
+            busy,
+            waiting,
+            exited,
+            ctx_pct,
+            transcript_path: tr_path_str,
+            last_reply: tr_summary
+                .as_ref()
+                .map(|s| s.last_reply.clone())
+                .unwrap_or_default(),
+            last_user_prompt: tr_summary
+                .as_ref()
+                .map(|s| s.last_user_prompt.clone())
+                .unwrap_or_default(),
+            last_error: tr_summary
+                .as_ref()
+                .map(|s| s.last_error.clone())
+                .unwrap_or_default(),
+            pending_question: tr_summary
+                .as_ref()
+                .map(|s| s.pending_question.clone())
+                .unwrap_or_default(),
+            transcript_status: tr_summary
+                .as_ref()
+                .map(|s| s.last_status.clone())
+                .unwrap_or_default(),
+            transcript_in_progress: tr_in_progress,
+            transcript_lines: tr_lines,
+            has_active_child,
+            rss_mb,
+            proc_count,
+            procs: if include_procs { procs } else { Vec::new() },
+            recent_turns: tr_summary
+                .map(|s| s.recent_turns)
+                .unwrap_or_default(),
         }
     }
 
@@ -292,6 +679,8 @@ impl PtySession {
         let g = self.inner.lock().unwrap();
         let mut info = g.info.clone();
         info.exited = g.exited;
+        info.exit_code = g.exit_code;
+        info.exit_signal = g.exit_signal;
         info.shell = g.vt.shell_active || info.launch.agent.eq_ignore_ascii_case("shell");
         if with_preview || (!info.shell && !info.exited) {
             let mut plain = String::with_capacity(g.vt.cols() * g.vt.rows());
@@ -312,6 +701,7 @@ impl PtySession {
     }
 
     pub fn compact_info(&self) -> CompactSession {
+        let gt = self.ground_truth(false);
         let g = self.inner.lock().unwrap();
         let mut plain = String::with_capacity(2048);
         g.vt.render_plain_into(&mut plain);
@@ -322,14 +712,19 @@ impl PtySession {
             .find(|l| !l.is_empty())
             .map(|l| clean(l).into_owned())
             .unwrap_or_default();
-        let state = if g.exited { "exited" } else { "ready" };
         CompactSession {
             id: g.info.id.clone(),
             name: g.info.launch.name.clone(),
             agent: g.info.launch.agent.clone(),
             dir: g.info.launch.dir.clone(),
             worker: g.info.worker.clone(),
-            state: state.to_string(),
+            state: gt.state,
+            ctx_pct: gt.ctx_pct,
+            rss_mb: gt.rss_mb,
+            procs: gt.proc_count,
+            parent_session: g.info.launch.parent_session.clone(),
+            last_event_kind: String::new(),
+            unread_child_events: 0,
             last_line,
         }
     }
@@ -362,6 +757,37 @@ fn now_millis() -> i64 {
         .unwrap_or_else(|_| now_unix() * 1000)
 }
 
+fn should_enable_claude_srv_channel(home: &Path, argv: &[String]) -> bool {
+    if let Ok(flag) = std::env::var("SRV_CLAUDE_CHANNELS") {
+        let low = flag.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+    }
+    if argv.iter().any(|a| {
+        a == "--channels"
+            || a == "--bare"
+            || a == "-p"
+            || a == "--print"
+            || a == "--version"
+            || a == "-v"
+            || a == "--help"
+            || a == "-h"
+    }) {
+        return false;
+    }
+    let cfg_path = home.join(".claude.json");
+    let Ok(raw) = std::fs::read(&cfg_path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    v.get("mcpServers")
+        .and_then(|m| m.get("srv"))
+        .is_some()
+}
+
 #[cfg(unix)]
 fn set_nonblocking(fd: RawFd) -> Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -381,6 +807,7 @@ pub struct PtyHub {
     pub hash_cache: ShardedHashCache,
     pub uploads: UploadManager,
     pub events_notify: Notify,
+    pub feedback: Arc<FeedbackHub>,
 }
 
 impl PtyHub {
@@ -391,7 +818,125 @@ impl PtyHub {
             hash_cache: ShardedHashCache::new(),
             uploads: UploadManager::new(),
             events_notify: Notify::new(),
+            feedback: Arc::new(FeedbackHub::new()),
         })
+    }
+
+    /// Publishes a child event into `FeedbackHub`, wakes `/api/events` UI subscribers,
+    /// and schedules Safe PTY Wake-Up for the parent session when eligible.
+    pub fn emit_child_event(self: &Arc<Self>, ev: ChildEvent) -> Option<ChildEvent> {
+        let published = self.feedback.push_event(ev)?;
+        self.events_notify.notify_waiters();
+        if !published.parent_id.is_empty() {
+            self.schedule_parent_wake(published.parent_id.clone());
+        }
+        Some(published)
+    }
+
+    /// Event-driven, debounce-coalesced Safe PTY Wake-Up for an idle parent session.
+    /// Automatically yields to Claude `--channels` when a live MCP channel subscriber is active,
+    /// and NEVER injects while a human is typing or an interactive modal/approval is open.
+    pub fn schedule_parent_wake(self: &Arc<Self>, parent_id: String) {
+        if parent_id.is_empty() || !self.feedback.try_acquire_wake_slot(&parent_id) {
+            return;
+        }
+        let hub = self.clone();
+        tokio::spawn(async move {
+            struct WakeGuard<'a> {
+                hub: &'a PtyHub,
+                parent_id: &'a str,
+            }
+            impl<'a> Drop for WakeGuard<'a> {
+                fn drop(&mut self) {
+                    self.hub.feedback.release_wake_slot(self.parent_id);
+                }
+            }
+            let _guard = WakeGuard {
+                hub: &hub,
+                parent_id: &parent_id,
+            };
+
+            // Coalesce bursty events from parallel fleet workers into one clean digest.
+            tokio::time::sleep(Duration::from_millis(900)).await;
+
+            // Wait up to 20s for the parent PTY to become cleanly idle and safe to inject.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                // If Claude's native MCP channel subscriber is live, never double-deliver via PTY!
+                if hub.feedback.is_channel_active(&parent_id) {
+                    return;
+                }
+                let Some(parent) = hub.get(&parent_id) else {
+                    return;
+                };
+                let p_snap = parent.snapshot_info(false);
+                if p_snap.exited {
+                    return;
+                }
+
+                // Check if any undelivered events still qualify for PTY wake-up
+                let pending = hub.feedback.list_inbox(&parent_id, true, &[]);
+                let has_wakeable = pending.iter().any(|ev| {
+                    let policy = hub
+                        .get(&ev.child_id)
+                        .map(|c| c.feedback_settings().0)
+                        .unwrap_or(FeedbackPolicy::Auto);
+                    policy.should_pty_wake(&ev.kind)
+                        && hub
+                            .feedback
+                            .can_auto_wake(&parent_id, &ev.child_id, DEFAULT_MAX_AUTO_WAKES)
+                });
+                if !has_wakeable {
+                    return;
+                }
+
+                let gt = parent.ground_truth(false);
+                let human_quiet = hub.feedback.seconds_since_human_input(&parent_id) >= 3.0;
+                let tail = parent.tail_lines(14);
+                let prompt_empty =
+                    is_prompt_line_empty_for_wake(&tail, &p_snap.launch.agent);
+
+                if gt.state == "ready" && human_quiet && prompt_empty {
+                    let batch =
+                        hub.feedback
+                            .drain_wakeable(&parent_id, DEFAULT_MAX_AUTO_WAKES, |ev| {
+                                let policy = hub
+                                    .get(&ev.child_id)
+                                    .map(|c| c.feedback_settings().0)
+                                    .unwrap_or(FeedbackPolicy::Auto);
+                                policy.should_pty_wake(&ev.kind)
+                            });
+                    if batch.is_empty() {
+                        return;
+                    }
+                    let digest = format_events_digest(&batch, true);
+                    if parent.write_prompt_async(&digest, "").is_err() {
+                        let seqs: Vec<u64> = batch.iter().map(|e| e.seq).collect();
+                        hub.feedback.restore_undelivered(&parent_id, &seqs);
+                    } else {
+                        let mut counted = HashSet::new();
+                        for ev in &batch {
+                            if counted.insert(ev.child_id.clone()) {
+                                hub.feedback.record_auto_wake(&parent_id, &ev.child_id);
+                            }
+                        }
+                        hub.events_notify.notify_waiters();
+                    }
+                    return;
+                }
+
+                if Instant::now() >= deadline {
+                    return;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                tokio::select! {
+                    _ = parent.changed_notified() => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    _ = tokio::time::sleep(rem.min(Duration::from_millis(800))) => {}
+                }
+            }
+        });
     }
 
     /// Spawns a real Linux PTY session via `libc::openpty` + `fork/exec` with zero GC overhead.
@@ -433,7 +978,10 @@ impl PtyHub {
         }
         spec.dir = work_dir.to_string_lossy().into_owned();
 
-        let (prog, argv): (String, Vec<String>) = if !spec.args.is_empty() {
+        let defer_prompt = spec.deliver_after_ready
+            && !spec.prompt.trim().is_empty()
+            && !spec.agent.eq_ignore_ascii_case("shell");
+        let (prog, mut argv): (String, Vec<String>) = if !spec.args.is_empty() {
             (spec.args[0].clone(), spec.args[1..].to_vec())
         } else if spec.agent.eq_ignore_ascii_case("shell") {
             let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
@@ -447,12 +995,14 @@ impl PtyHub {
             let base = lookup_agent(&spec.agent)
                 .map(|a| a.command)
                 .unwrap_or_else(|| vec![spec.agent.clone()]);
-            let (full_argv, _) = apply_agent_launch_options(
+            let (full_argv, _) = apply_agent_launch_options_ex(
                 &spec.agent,
                 &base,
                 &spec.model,
                 &spec.effort,
                 &spec.prompt,
+                spec.yolo,
+                defer_prompt,
             );
             if full_argv.is_empty() {
                 (spec.agent.clone(), Vec::new())
@@ -460,6 +1010,19 @@ impl PtyHub {
                 (full_argv[0].clone(), full_argv[1..].to_vec())
             }
         };
+
+        let is_claude_launch = spec.agent.eq_ignore_ascii_case("claude")
+            || prog == "claude"
+            || prog.ends_with("/claude");
+        // Auto-wire Claude Code native MCP push channel (`--channels server:srv`) whenever `srv`
+        // MCP is registered in `~/.claude.json` and the launch is interactive (opt-out via `SRV_CLAUDE_CHANNELS=0`).
+        if is_claude_launch && should_enable_claude_srv_channel(&self.home, &argv) {
+            let mut next = Vec::with_capacity(argv.len() + 2);
+            next.push("--channels".into());
+            next.push("server:srv".into());
+            next.extend(argv);
+            argv = next;
+        }
 
         let mut master: RawFd = -1;
         let mut slave: RawFd = -1;
@@ -496,9 +1059,6 @@ impl PtyHub {
         set_nonblocking(read_fd)?;
 
         let id = fixed_id.unwrap_or_else(|| random_hex(16));
-        let is_claude_launch = spec.agent.eq_ignore_ascii_case("claude")
-            || prog == "claude"
-            || prog.ends_with("/claude");
         let need_root_sandbox = is_claude_launch
             && unsafe { libc::geteuid() == 0 }
             && std::env::var_os("IS_SANDBOX").is_none();
@@ -548,6 +1108,16 @@ impl PtyHub {
         } else {
             None
         };
+        let mut c_extra_env: Vec<(CString, CString)> = Vec::with_capacity(spec.env.len());
+        for (k, v) in &spec.env {
+            let kt = k.trim();
+            if kt.is_empty() || kt.contains('=') || kt.bytes().any(|b| b == 0) {
+                continue;
+            }
+            if let (Ok(ck), Ok(cv)) = (CString::new(kt), CString::new(v.as_str())) {
+                c_extra_env.push((ck, cv));
+            }
+        }
 
         let pid = unsafe { libc::fork() };
         if pid < 0 {
@@ -595,6 +1165,9 @@ impl PtyHub {
                 if need_root_sandbox {
                     libc::setenv(c_sandbox_k.as_ptr(), c_sandbox_v.as_ptr(), 1);
                 }
+                for (ck, cv) in &c_extra_env {
+                    libc::setenv(ck.as_ptr(), cv.as_ptr(), 1);
+                }
                 libc::execvp(c_prog.as_ptr(), c_ptrs.as_ptr());
                 libc::_exit(127);
             }
@@ -606,6 +1179,19 @@ impl PtyHub {
         }
 
         let now = now_millis();
+        let has_parent = !spec.parent_session.trim().is_empty();
+        let feedback_policy = FeedbackPolicy::parse_for_session(&spec.feedback, has_parent);
+        if has_parent && spec.feedback.trim().is_empty() {
+            spec.feedback = feedback_policy.as_str().to_string();
+        }
+        let feedback_hint = spec.feedback_hint.trim().to_string();
+        let stall_sec = if spec.stall_sec > 0 {
+            spec.stall_sec
+        } else if feedback_policy.is_enabled() {
+            DEFAULT_STALL_SEC
+        } else {
+            0
+        };
         let info = SessionInfo {
             launch: spec.clone(),
             id: id.clone(),
@@ -618,6 +1204,27 @@ impl PtyHub {
             preview: Vec::new(),
             waiting: false,
             revision: random_hex(8),
+            exit_code: None,
+            exit_signal: None,
+            last_event_kind: String::new(),
+            last_event_summary: String::new(),
+            last_event_ts: 0,
+            unread_child_events: 0,
+        };
+
+        let is_shell_launch = spec.agent.eq_ignore_ascii_case("shell");
+        let auto_approve_norm = match spec.auto_approve.trim().to_ascii_lowercase().as_str() {
+            "safe" => "safe".to_string(),
+            "all" | "on" | "true" => "all".to_string(),
+            _ => String::new(),
+        };
+        let auto_trust_flag = spec.auto_trust;
+        let deferred_prompt = if defer_prompt {
+            Some(spec.prompt.clone())
+        } else if is_shell_launch && !spec.prompt.trim().is_empty() {
+            Some(spec.prompt.clone())
+        } else {
+            None
         };
 
         let (async_tx, mut async_rx) = tokio::sync::mpsc::channel::<String>(64);
@@ -626,16 +1233,53 @@ impl PtyHub {
             id: id.clone(),
             owner,
             child_pid: pid,
+            home: self.home.clone(),
             master_fd: unsafe { OwnedFd::from_raw_fd(master) },
             inner: Mutex::new(PtyInner {
                 info,
                 vt: RealVt::new(spec.cols, spec.rows, 6000),
                 exited: false,
+                exit_code: None,
+                exit_signal: None,
                 seen_idempotency: HashSet::new(),
+                transcript_path: None,
+                transcript_reader: IncrementalTranscriptReader::new(),
+                last_transcript_probe: None,
+                auto_approve: auto_approve_norm,
+                auto_trust: auto_trust_flag,
+                last_auto_action: None,
+                has_reached_ready: is_shell_launch,
+                feedback_policy,
+                feedback_hint,
+                stall_sec,
             }),
             changed_tx,
             async_tx,
         });
+
+        // Event-driven deferred prompt delivery (`deliver_after_ready: true` or shell initial prompt):
+        // waits cleanly until the agent transitions out of `booting` into `ready`, then injects prompt.
+        if let Some(prompt_to_send) = deferred_prompt {
+            let sess_del = sess.clone();
+            tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < deadline {
+                    let gt = sess_del.ground_truth(false);
+                    if gt.exited {
+                        return;
+                    }
+                    if gt.state == "ready" {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let _ = sess_del.write_prompt_async(&prompt_to_send, "");
+                        return;
+                    }
+                    tokio::select! {
+                        _ = sess_del.changed_notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                    }
+                }
+            });
+        }
 
         // Per-session FIFO async prompt drain task (non-blocking wait: false ask delivery)
         let sess_async = sess.clone();
@@ -692,14 +1336,63 @@ impl PtyHub {
                 }) {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
-                        let pty_replies = {
+                        let (pty_replies, auto_bytes) = {
                             let mut g = sess_reader.inner.lock().unwrap();
                             let replies = g.vt.feed(&buf[..n]);
                             g.info.updated = now_millis();
-                            replies
+                            let mut auto_send: Option<&'static [u8]> = None;
+                            let want_auto = (g.auto_trust || !g.auto_approve.is_empty())
+                                && !g.exited
+                                && !g.info.shell
+                                && g.last_auto_action
+                                    .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                                    .unwrap_or(true);
+                            if want_auto {
+                                let mut plain = String::with_capacity(2048);
+                                g.vt.render_plain_into(&mut plain);
+                                let tail: Vec<String> = plain
+                                    .lines()
+                                    .map(|l| l.trim_end().to_string())
+                                    .filter(|l| !l.is_empty())
+                                    .rev()
+                                    .take(14)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect();
+                                if g.auto_trust
+                                    && (now_millis() - g.info.started) < 45_000
+                                    && detect_trust_prompt(&tail)
+                                {
+                                    g.last_auto_action = Some(Instant::now());
+                                    auto_send = Some(b"\r");
+                                } else if !g.auto_approve.is_empty()
+                                    && detect_waiting_approval(&tail, false, false)
+                                {
+                                    let joined = tail.join("\n").to_ascii_lowercase();
+                                    let is_destructive = joined.contains("rm -rf")
+                                        || joined.contains("drop table")
+                                        || joined.contains("force push")
+                                        || joined.contains("git push --force")
+                                        || joined.contains("format ")
+                                        || joined.contains("mkfs");
+                                    if g.auto_approve == "all" || !is_destructive {
+                                        g.last_auto_action = Some(Instant::now());
+                                        auto_send = if joined.contains("(y/n)") || joined.contains("[y/n]") {
+                                            Some(b"y\r")
+                                        } else {
+                                            Some(b"\r")
+                                        };
+                                    }
+                                }
+                            }
+                            (replies, auto_send)
                         };
                         for reply in pty_replies {
                             let _ = sess_reader.write_bytes(reply.as_bytes());
+                        }
+                        if let Some(ab) = auto_bytes {
+                            let _ = sess_reader.write_bytes(ab);
                         }
                         sess_reader.notify_changed();
                     }
@@ -707,24 +1400,292 @@ impl PtyHub {
                     Err(_would_block) => continue,
                 }
             }
-            // Reap child without blocking the Tokio runtime threads.
+            // Reap child without blocking the Tokio runtime threads, capturing real exit code / signal.
             let cpid = sess_reader.child_pid;
-            let _ = tokio::task::spawn_blocking(move || {
+            let raw_status = tokio::task::spawn_blocking(move || -> libc::c_int {
                 let mut status: libc::c_int = 0;
                 unsafe {
                     libc::waitpid(cpid, &mut status, 0);
                 }
+                status
             })
-            .await;
-            {
+            .await
+            .unwrap_or(0);
+            let exit_code = if libc::WIFEXITED(raw_status) {
+                Some(libc::WEXITSTATUS(raw_status))
+            } else {
+                None
+            };
+            let exit_signal = if libc::WIFSIGNALED(raw_status) {
+                Some(libc::WTERMSIG(raw_status))
+            } else {
+                None
+            };
+            let (child_name, child_agent, parent_id, policy, fb_hint, tail_summary) = {
                 let mut g = sess_reader.inner.lock().unwrap();
                 g.exited = true;
+                g.exit_code = exit_code;
+                g.exit_signal = exit_signal;
                 g.info.exited = true;
+                g.info.exit_code = exit_code;
+                g.info.exit_signal = exit_signal;
                 g.info.updated = now_millis();
-            }
+                let mut plain = String::with_capacity(1024);
+                g.vt.render_plain_into(&mut plain);
+                let tail: String = plain
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .rev()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (
+                    g.info.launch.name.clone(),
+                    g.info.launch.agent.clone(),
+                    g.info.launch.parent_session.clone(),
+                    g.feedback_policy,
+                    g.feedback_hint.clone(),
+                    tail,
+                )
+            };
             sess_reader.notify_changed();
             hub_reader.events_notify.notify_waiters();
+
+            if policy.is_enabled() && !parent_id.is_empty() {
+                let crashed = exit_signal.is_some() || exit_code.map(|c| c != 0).unwrap_or(false);
+                let kind = if crashed { "error" } else { "exited" };
+                let summary = if let Some(sig) = exit_signal {
+                    if sig == libc::SIGKILL {
+                        "Child process killed by SIGKILL (possible OOM or external kill)".to_string()
+                    } else {
+                        format!("Child process terminated by signal {sig}")
+                    }
+                } else if let Some(code) = exit_code {
+                    if code == 0 {
+                        "Child session exited cleanly (code 0)".to_string()
+                    } else {
+                        format!("Child session exited with non-zero code {code}")
+                    }
+                } else {
+                    "Child session exited".to_string()
+                };
+                hub_reader.emit_child_event(ChildEvent {
+                    child_id: sess_reader.id.clone(),
+                    child_name,
+                    child_agent,
+                    parent_id,
+                    kind: kind.into(),
+                    source: "pty_exit".into(),
+                    summary,
+                    detail: truncate_chars(&tail_summary, 700),
+                    exit_code,
+                    signal: exit_signal,
+                    feedback_hint: fb_hint,
+                    dedup_key: format!("pty_exit:{}:{kind}", sess_reader.id),
+                    ..Default::default()
+                });
+            }
         });
+
+        // Daemon-side catch-all feedback watcher for child sessions: catches approval prompts,
+        // transcript errors/turns (when hooks aren't installed), and silent stalls with zero idle CPU.
+        if has_parent && feedback_policy.is_enabled() {
+            let sess_watch = sess.clone();
+            let hub_watch = self.clone();
+            tokio::spawn(async move {
+                let mut rx = sess_watch.subscribe_changed();
+                let mut prev_waiting = false;
+                let mut prev_in_progress = false;
+                let mut last_tr_lines: u64 = 0;
+                let mut last_reply_seen = String::new();
+                let mut last_error_seen = String::new();
+                let mut last_q_seen = String::new();
+                let mut last_progress_at = Instant::now();
+                let mut stalled_reported = false;
+
+                loop {
+                    let (policy, fb_hint, cur_stall_sec, parent_id) = sess_watch.feedback_settings();
+                    if !policy.is_enabled() || parent_id.is_empty() {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        if sess_watch.snapshot_info(false).exited {
+                            break;
+                        }
+                        continue;
+                    }
+                    let gt = sess_watch.ground_truth(false);
+                    if gt.exited {
+                        break;
+                    }
+                    let snap = sess_watch.snapshot_info(false);
+
+                    // Track real progress for stall detection
+                    if gt.transcript_lines != last_tr_lines {
+                        last_tr_lines = gt.transcript_lines;
+                        last_progress_at = Instant::now();
+                        stalled_reported = false;
+                    }
+
+                    // 1. Transcript pending_question (e.g. AskUserQuestion caught without hook)
+                    if !gt.pending_question.is_empty() && gt.pending_question != last_q_seen {
+                        last_q_seen = gt.pending_question.clone();
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        hub_watch.emit_child_event(ChildEvent {
+                            child_id: sess_watch.id.clone(),
+                            child_name: snap.launch.name.clone(),
+                            child_agent: snap.launch.agent.clone(),
+                            parent_id: parent_id.clone(),
+                            kind: "question".into(),
+                            source: "transcript".into(),
+                            summary: truncate_chars(&gt.pending_question, 260),
+                            detail: truncate_chars(&gt.pending_question, 900),
+                            ctx_pct: gt.ctx_pct,
+                            feedback_hint: fb_hint.clone(),
+                            ..Default::default()
+                        });
+                    }
+
+                    // 2. Transcript error detection (`PLANNER_RESPONSE ERROR` / tool errors)
+                    if !gt.last_error.is_empty() && gt.last_error != last_error_seen {
+                        last_error_seen = gt.last_error.clone();
+                        hub_watch.emit_child_event(ChildEvent {
+                            child_id: sess_watch.id.clone(),
+                            child_name: snap.launch.name.clone(),
+                            child_agent: snap.launch.agent.clone(),
+                            parent_id: parent_id.clone(),
+                            kind: "error".into(),
+                            source: "transcript".into(),
+                            summary: truncate_chars(&gt.last_error, 260),
+                            detail: truncate_chars(&gt.last_error, 900),
+                            ctx_pct: gt.ctx_pct,
+                            feedback_hint: fb_hint.clone(),
+                            ..Default::default()
+                        });
+                    }
+
+                    // 3. VT approval / interactive choice banner catch-all (after 2s grace for auto_approve)
+                    if gt.waiting && !prev_waiting {
+                        prev_waiting = true;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let recheck = sess_watch.ground_truth(false);
+                        if recheck.waiting && !recheck.exited {
+                            let tail = sess_watch.tail_lines(12);
+                            let tail_str = tail.join("\n");
+                            let low = tail_str.to_ascii_lowercase();
+                            let kind = if low.contains("enter to select")
+                                || low.contains("select an option")
+                                || low.contains("choose an option")
+                            {
+                                "question"
+                            } else {
+                                "approval_needed"
+                            };
+                            let summary = tail
+                                .iter()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| "Awaiting user input/approval".into());
+                            hub_watch.emit_child_event(ChildEvent {
+                                child_id: sess_watch.id.clone(),
+                                child_name: snap.launch.name.clone(),
+                                child_agent: snap.launch.agent.clone(),
+                                parent_id: parent_id.clone(),
+                                kind: kind.into(),
+                                source: "vt".into(),
+                                summary: truncate_chars(&summary, 260),
+                                detail: truncate_chars(&tail_str, 900),
+                                ctx_pct: recheck.ctx_pct,
+                                feedback_hint: fb_hint.clone(),
+                                ..Default::default()
+                            });
+                        }
+                    } else if !gt.waiting {
+                        prev_waiting = false;
+                    }
+
+                    // 4. Transcript turn completion fallback (yields 1.2s so native Stop hook wins when active)
+                    if prev_in_progress
+                        && !gt.transcript_in_progress
+                        && !gt.last_reply.is_empty()
+                        && gt.last_reply != last_reply_seen
+                    {
+                        last_reply_seen = gt.last_reply.clone();
+                        let reply_snap = gt.last_reply.clone();
+                        let ctx_snap = gt.ctx_pct;
+                        let dir_snap = snap.launch.dir.clone();
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        let is_q = looks_like_question_reply(&reply_snap);
+                        let kind = if is_q { "question" } else { "turn_done" };
+                        let git_stat = collect_git_summary(PathBuf::from(&dir_snap))
+                            .await
+                            .and_then(|g| g.get("diff_stat").and_then(|v| v.as_str()).map(str::to_string))
+                            .unwrap_or_default();
+                        let summary = reply_snap
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("Turn completed");
+                        hub_watch.emit_child_event(ChildEvent {
+                            child_id: sess_watch.id.clone(),
+                            child_name: snap.launch.name.clone(),
+                            child_agent: snap.launch.agent.clone(),
+                            parent_id: parent_id.clone(),
+                            kind: kind.into(),
+                            source: "transcript".into(),
+                            summary: truncate_chars(summary, 260),
+                            detail: truncate_chars(&reply_snap, 1000),
+                            ctx_pct: ctx_snap,
+                            git_stat,
+                            feedback_hint: fb_hint.clone(),
+                            ..Default::default()
+                        });
+                    }
+                    prev_in_progress = gt.transcript_in_progress;
+
+                    // 5. Silent stall detection (working with zero VT/transcript progress for stall_sec)
+                    if cur_stall_sec > 0
+                        && gt.state == "working"
+                        && !gt.has_active_child
+                        && !stalled_reported
+                        && last_progress_at.elapsed() >= Duration::from_secs(cur_stall_sec)
+                    {
+                        stalled_reported = true;
+                        let tail = sess_watch.tail_lines(8).join("\n");
+                        hub_watch.emit_child_event(ChildEvent {
+                            child_id: sess_watch.id.clone(),
+                            child_name: snap.launch.name.clone(),
+                            child_agent: snap.launch.agent.clone(),
+                            parent_id: parent_id.clone(),
+                            kind: "stalled".into(),
+                            source: "stall".into(),
+                            summary: format!(
+                                "No output or transcript progress for {}s while working",
+                                cur_stall_sec
+                            ),
+                            detail: truncate_chars(&tail, 600),
+                            ctx_pct: gt.ctx_pct,
+                            feedback_hint: fb_hint.clone(),
+                            dedup_key: format!("stall:{}:{}", sess_watch.id, last_tr_lines),
+                            ..Default::default()
+                        });
+                    }
+
+                    tokio::select! {
+                        res = rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            last_progress_at = Instant::now();
+                            stalled_reported = false;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
+                }
+            });
+        }
 
         Ok(sess)
     }
@@ -737,7 +1698,16 @@ impl PtyHub {
         let sessions: Vec<Arc<PtySession>> = self.sessions.read().unwrap().values().cloned().collect();
         let mut out: Vec<SessionInfo> = sessions
             .into_iter()
-            .map(|s| s.snapshot_info(with_preview))
+            .map(|s| {
+                let mut info = s.snapshot_info(with_preview);
+                if let Some(badge) = self.feedback.latest_for_child(&info.id) {
+                    info.last_event_kind = badge.kind;
+                    info.last_event_summary = badge.summary;
+                    info.last_event_ts = badge.ts_ms;
+                }
+                info.unread_child_events = self.feedback.unread_count_for_parent(&info.id);
+                info
+            })
             .collect();
         out.sort_by(|a, b| a.started.cmp(&b.started));
         out
@@ -745,7 +1715,17 @@ impl PtyHub {
 
     pub fn list_compact(&self) -> Vec<CompactSession> {
         let sessions: Vec<Arc<PtySession>> = self.sessions.read().unwrap().values().cloned().collect();
-        sessions.into_iter().map(|s| s.compact_info()).collect()
+        sessions
+            .into_iter()
+            .map(|s| {
+                let mut c = s.compact_info();
+                if let Some(badge) = self.feedback.latest_for_child(&c.id) {
+                    c.last_event_kind = badge.kind;
+                }
+                c.unread_child_events = self.feedback.unread_count_for_parent(&c.id);
+                c
+            })
+            .collect()
     }
 
     pub fn restart_session(
@@ -772,6 +1752,7 @@ impl PtyHub {
     pub fn close(&self, id: &str) -> bool {
         if let Some(sess) = self.sessions.write().unwrap().remove(id) {
             sess.terminate();
+            self.feedback.remove_session_state(id);
             self.events_notify.notify_waiters();
             true
         } else {
@@ -1155,13 +2136,138 @@ pub async fn handle_worker_request_with_peer(
             }
             return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
         }
+        (Method::POST, ["sessions", "handoff"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct HandoffReq {
+                from_session: String,
+                to_session: String,
+                #[serde(default)]
+                note: String,
+                #[serde(default)]
+                turns: usize,
+                #[serde(default = "d_true_handoff")]
+                include_diff: bool,
+                #[serde(default)]
+                wait: bool,
+                #[serde(default)]
+                timeout_sec: u64,
+            }
+            fn d_true_handoff() -> bool { true }
+            let Ok(hreq) = serde_json::from_slice::<HandoffReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let all = hub.list(false);
+            let Ok(from_info) = resolve_session_selector(&all, &hreq.from_session) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "from_session not found"));
+            };
+            let Ok(to_info) = resolve_session_selector(&all, &hreq.to_session) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "to_session not found"));
+            };
+            let (Some(from_sess), Some(to_sess)) = (hub.get(&from_info.id), hub.get(&to_info.id)) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "session vanished"));
+            };
+            let gt = from_sess.ground_truth(false);
+            let turn_n = if hreq.turns == 0 { 4 } else { hreq.turns.min(16) };
+            let mut brief = format!(
+                "[SRV HANDOFF from session {} ({} · {} · {})]\n",
+                &from_info.id[..from_info.id.len().min(8)],
+                from_info.launch.name,
+                from_info.launch.agent,
+                from_info.launch.dir
+            );
+            if !hreq.note.trim().is_empty() {
+                brief.push_str("\nNote:\n");
+                brief.push_str(hreq.note.trim());
+                brief.push('\n');
+            }
+            if !gt.recent_turns.is_empty() {
+                brief.push_str("\nRecent transcript turns:\n");
+                let start = gt.recent_turns.len().saturating_sub(turn_n);
+                for t in &gt.recent_turns[start..] {
+                    let clip: String = t.text.chars().take(1500).collect();
+                    brief.push_str(&format!("- [{}]: {}\n", t.role, clip));
+                }
+            } else {
+                let vt_tail = from_sess.output_text(40);
+                if !vt_tail.trim().is_empty() {
+                    brief.push_str("\nRecent terminal output:\n");
+                    brief.push_str(vt_tail.trim());
+                    brief.push('\n');
+                }
+            }
+            if hreq.include_diff {
+                if let Some(git) = collect_git_summary(PathBuf::from(&from_info.launch.dir)).await {
+                    let branch = git["branch"].as_str().unwrap_or("");
+                    let diff_stat = git["diff_stat"].as_str().unwrap_or("");
+                    let status_arr: Vec<&str> = git["status"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                        .unwrap_or_default();
+                    brief.push_str(&format!("\nGit branch: {branch}\n"));
+                    if !status_arr.is_empty() {
+                        brief.push_str("Modified files:\n");
+                        for line in status_arr.iter().take(25) {
+                            brief.push_str(&format!("  {line}\n"));
+                        }
+                    }
+                    if !diff_stat.is_empty() {
+                        brief.push_str("Diff stat:\n");
+                        brief.push_str(diff_stat);
+                        brief.push('\n');
+                    }
+                }
+            }
+            let areq = AskRequest {
+                prompt: brief.clone(),
+                wait: Some(hreq.wait),
+                timeout_sec: hreq.timeout_sec,
+                ..Default::default()
+            };
+            match ask_session(&to_sess, &areq).await {
+                Ok(ar) => {
+                    return Ok(json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "ok": true,
+                            "from_session": from_info.id,
+                            "to_session": to_info.id,
+                            "brief_bytes": brief.len(),
+                            "ask": ar,
+                        }),
+                    ));
+                }
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+            }
+        }
         (Method::POST, ["sessions"]) => {
             let Ok(body) = req.into_body().collect().await else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
             };
-            let Ok(mut spec) = serde_json::from_slice::<LaunchSpec>(&body.to_bytes()) else {
+            #[derive(Deserialize)]
+            struct CreateSessionBody {
+                #[serde(flatten)]
+                launch: LaunchSpec,
+                #[serde(default)]
+                worktree: Option<WorktreeSpec>,
+            }
+            let Ok(mut cbody) = serde_json::from_slice::<CreateSessionBody>(&body.to_bytes()) else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
             };
+            if let Some(wt) = &cbody.worktree {
+                match prepare_worktree(&hub.home, wt, &cbody.launch.dir).await {
+                    Ok(wt_dir) => {
+                        cbody.launch.dir = wt_dir.clone();
+                        cbody.launch.worktree_repo = wt.repo.clone();
+                        cbody.launch.worktree_branch = wt.branch.clone();
+                        cbody.launch.worktree_path = wt_dir;
+                    }
+                    Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+                }
+            }
+            let mut spec = cbody.launch;
             let (effective_owner, effective_parent) = resolve_effective_owner_and_parent(
                 &hub,
                 &viewer_id,
@@ -1206,6 +2312,7 @@ pub async fn handle_worker_request_with_peer(
                 }
                 let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<CtrlOut>(16);
                 let sess_in = sess.clone();
+                let hub_in = hub.clone();
                 let reader_task = tokio::spawn(async move {
                     while let Ok(msg) = read_ws_frame(&mut r_half, 4 * 1024 * 1024).await {
                         match msg {
@@ -1216,12 +2323,14 @@ pub async fn handle_worker_request_with_peer(
                                     if kind == "ping" {
                                         let _ = pong_tx.try_send(CtrlOut::JsonPong(text.to_string()));
                                     } else if !stream_read_only && kind != "pong" && kind != "ack" {
+                                        hub_in.feedback.record_human_input(&sess_in.id);
                                         let _ = sess_in.write_input(kind, text, "");
                                     }
                                 }
                             }
                             WsMessage::Binary(raw) => {
                                 if !stream_read_only {
+                                    hub_in.feedback.record_human_input(&sess_in.id);
                                     let _ = sess_in.write_bytes(&raw);
                                 }
                             }
@@ -1362,23 +2471,202 @@ pub async fn handle_worker_request_with_peer(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(100)
                 .clamp(1, 6000);
+            let msg_limit = query_param(&query, "messages")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(6)
+                .clamp(1, 32);
+            let source_req = query_param(&query, "source")
+                .unwrap_or_else(|| "auto".into())
+                .to_ascii_lowercase();
             let snap = sess.snapshot_info(true);
-            let text = sess.output_text(lines);
-            let busy = !snap.exited && !snap.waiting && !snap.shell && (now_millis() - snap.updated) < 4000;
-            return Ok(json_resp(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "id": sid,
-                    "name": snap.launch.name,
-                    "agent": snap.launch.agent,
-                    "dir": snap.launch.dir,
-                    "source": "vt",
-                    "text": text,
-                    "exited": snap.exited,
-                    "waiting": snap.waiting,
-                    "busy": busy,
-                }),
-            ));
+            let gt = sess.ground_truth(false);
+            let vt_text = sess.output_text(lines);
+            let has_tr = !gt.recent_turns.is_empty() || !gt.last_reply.is_empty();
+            let use_tr = match source_req.as_str() {
+                "transcript" => true,
+                "vt" => false,
+                _ => has_tr,
+            };
+            let turns_slice = if !gt.recent_turns.is_empty() {
+                let start = gt.recent_turns.len().saturating_sub(msg_limit);
+                gt.recent_turns[start..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let mut obj = serde_json::json!({
+                "id": sid,
+                "name": snap.launch.name,
+                "agent": snap.launch.agent,
+                "dir": snap.launch.dir,
+                "state": gt.state,
+                "source": if use_tr && has_tr { "transcript" } else { "vt" },
+                "text": vt_text,
+                "exited": gt.exited,
+                "waiting": gt.waiting,
+                "busy": gt.busy,
+                "rss_mb": gt.rss_mb,
+                "procs": gt.proc_count,
+            });
+            if let Some(pct) = gt.ctx_pct {
+                obj["ctx_pct"] = serde_json::json!(pct);
+            }
+            if !gt.transcript_path.is_empty() {
+                obj["transcript_path"] = serde_json::json!(gt.transcript_path);
+            }
+            if !gt.last_reply.is_empty() {
+                obj["last_reply"] = serde_json::json!(gt.last_reply);
+            }
+            if !turns_slice.is_empty() {
+                obj["turns"] = serde_json::json!(turns_slice);
+            }
+            return Ok(json_resp(StatusCode::OK, &obj));
+        }
+        (Method::GET, ["sessions", sid, "inspect"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let snap = sess.snapshot_info(true);
+            let gt = sess.ground_truth(true);
+            let (fb_pol, fb_hint, stall_sec, _) = sess.feedback_settings();
+            let last_badge = hub.feedback.latest_for_child(sid);
+            let unread_child_events = hub.feedback.unread_count_for_parent(sid);
+            let git = collect_git_summary(PathBuf::from(&snap.launch.dir)).await;
+            let mut obj = serde_json::json!({
+                "id": sid,
+                "name": snap.launch.name,
+                "agent": snap.launch.agent,
+                "dir": snap.launch.dir,
+                "parent_session": snap.launch.parent_session,
+                "started": snap.started,
+                "updated": snap.updated,
+                "pid": sess.child_pid,
+                "state": gt.state,
+                "busy": gt.busy,
+                "waiting": gt.waiting,
+                "exited": gt.exited,
+                "exit_code": snap.exit_code,
+                "exit_signal": snap.exit_signal,
+                "ctx_pct": gt.ctx_pct,
+                "rss_mb": gt.rss_mb,
+                "proc_count": gt.proc_count,
+                "procs": gt.procs,
+                "has_active_child": gt.has_active_child,
+                "transcript_path": gt.transcript_path,
+                "transcript_status": gt.transcript_status,
+                "transcript_in_progress": gt.transcript_in_progress,
+                "transcript_lines": gt.transcript_lines,
+                "last_reply": gt.last_reply,
+                "last_error": gt.last_error,
+                "recent_turns": gt.recent_turns,
+                "auto_approve": if snap.launch.auto_approve.is_empty() { "off" } else { snap.launch.auto_approve.as_str() },
+                "feedback": fb_pol.as_str(),
+                "feedback_hint": fb_hint,
+                "stall_sec": stall_sec,
+                "unread_child_events": unread_child_events,
+                "last_event": last_badge,
+                "worktree": {
+                    "repo": snap.launch.worktree_repo,
+                    "branch": snap.launch.worktree_branch,
+                    "path": snap.launch.worktree_path,
+                },
+                "preview": snap.preview,
+            });
+            if let Some(g) = git {
+                obj["git"] = g;
+            }
+            return Ok(json_resp(StatusCode::OK, &obj));
+        }
+        (Method::POST, ["sessions", sid, "signal"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct SigReq {
+                #[serde(default)]
+                signal: String,
+            }
+            let Ok(sreq) = serde_json::from_slice::<SigReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let sig = if sreq.signal.trim().is_empty() { "SIGINT" } else { sreq.signal.trim() };
+            match sess.send_signal(sig) {
+                Ok(canon) => {
+                    return Ok(json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({ "ok": true, "id": sid, "signal": canon }),
+                    ))
+                }
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+            }
+        }
+        (Method::POST, ["sessions", sid, "auto-approve"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize)]
+            struct AutoReq {
+                #[serde(default)]
+                mode: String,
+            }
+            let Ok(areq) = serde_json::from_slice::<AutoReq>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            match sess.set_auto_approve(&areq.mode) {
+                Ok(mode) => {
+                    return Ok(json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({ "ok": true, "id": sid, "auto_approve": mode }),
+                    ))
+                }
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+            }
+        }
+        (Method::POST, ["sessions", sid, "worktree-cleanup"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            #[derive(Deserialize, Default)]
+            struct WtCleanReq {
+                #[serde(default)]
+                force: bool,
+                #[serde(default = "d_true_wt")]
+                close_session: bool,
+                #[serde(default)]
+                repo: String,
+                #[serde(default)]
+                path: String,
+            }
+            fn d_true_wt() -> bool { true }
+            let creq = serde_json::from_slice::<WtCleanReq>(&body.to_bytes()).unwrap_or_default();
+            let snap = sess.snapshot_info(false);
+            let wt_path = if !creq.path.trim().is_empty() {
+                creq.path.clone()
+            } else if !snap.launch.worktree_path.is_empty() {
+                snap.launch.worktree_path.clone()
+            } else {
+                snap.launch.dir.clone()
+            };
+            let wt_repo = if !creq.repo.trim().is_empty() {
+                creq.repo.clone()
+            } else {
+                snap.launch.worktree_repo.clone()
+            };
+            if creq.close_session {
+                hub.close(sid);
+            }
+            match remove_worktree(&hub.home, &wt_repo, &wt_path, creq.force).await {
+                Ok(v) => return Ok(json_resp(StatusCode::OK, &v)),
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+            }
         }
         (Method::POST, ["sessions", sid, "png"]) => {
             let Some(sess) = hub.get(sid) else {
@@ -1445,6 +2733,7 @@ pub async fn handle_worker_request_with_peer(
             let Some(sess) = hub.get(sid) else {
                 return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
             };
+            let is_mcp_call = req.headers().get("x-srv-mcp").is_some();
             let Ok(body) = req.into_body().collect().await else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
             };
@@ -1458,10 +2747,183 @@ pub async fn handle_worker_request_with_peer(
             let Ok(inp) = serde_json::from_slice::<InReq>(&body.to_bytes()) else {
                 return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
             };
+            if !is_mcp_call {
+                hub.feedback.record_human_input(sid);
+            }
             if let Err(e) = sess.write_input(&inp.kind, &inp.text, &idem_key) {
                 return Ok(err_resp(StatusCode::CONFLICT, &e.to_string()));
             }
             return Ok(err_resp(StatusCode::NO_CONTENT, ""));
+        }
+        (Method::POST, ["sessions", sid, "events"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(ereq) = serde_json::from_slice::<EventIngestRequest>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let (child_name, child_agent, parent_id, policy, fb_hint, ctx_pct, dir_for_git) =
+                if let Some(sess) = hub.get(sid) {
+                    let snap = sess.snapshot_info(false);
+                    let gt = sess.ground_truth(false);
+                    let (pol, hint, _, stored_parent) = sess.feedback_settings();
+                    let eff_parent = if !stored_parent.is_empty() {
+                        stored_parent
+                    } else if !ereq.parent_id.trim().is_empty() {
+                        ereq.parent_id.trim().to_string()
+                    } else {
+                        parent_session_hdr.clone()
+                    };
+                    (
+                        snap.launch.name,
+                        snap.launch.agent,
+                        eff_parent,
+                        pol,
+                        hint,
+                        gt.ctx_pct,
+                        snap.launch.dir,
+                    )
+                } else {
+                    let eff_parent = if !ereq.parent_id.trim().is_empty() {
+                        ereq.parent_id.trim().to_string()
+                    } else {
+                        parent_session_hdr.clone()
+                    };
+                    (
+                        String::new(),
+                        String::new(),
+                        eff_parent,
+                        FeedbackPolicy::Auto,
+                        String::new(),
+                        None,
+                        String::new(),
+                    )
+                };
+            if !policy.is_enabled() && ereq.source != "manual" {
+                return Ok(json_resp(
+                    StatusCode::OK,
+                    &serde_json::json!({ "ok": true, "ignored": true }),
+                ));
+            }
+            let norm_kind = normalize_event_kind(&ereq.kind);
+            let git_stat = if norm_kind == "turn_done" && !dir_for_git.is_empty() {
+                collect_git_summary(PathBuf::from(&dir_for_git))
+                    .await
+                    .and_then(|g| g.get("diff_stat").and_then(|v| v.as_str()).map(str::to_string))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let published = hub.emit_child_event(ChildEvent {
+                child_id: sid.to_string(),
+                child_name,
+                child_agent,
+                parent_id,
+                kind: norm_kind.to_string(),
+                source: if ereq.source.is_empty() {
+                    "hook".into()
+                } else {
+                    ereq.source
+                },
+                summary: ereq.summary,
+                detail: ereq.detail,
+                options: ereq.options,
+                exit_code: ereq.exit_code,
+                signal: ereq.signal,
+                ctx_pct,
+                git_stat,
+                feedback_hint: fb_hint,
+                dedup_key: ereq.dedup_key,
+                ..Default::default()
+            });
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ok": true,
+                    "deduped": published.is_none(),
+                    "event": published,
+                }),
+            ));
+        }
+        (Method::GET, ["sessions", sid, "inbox"]) => {
+            let only_undel = query_param(&query, "undelivered").as_deref() == Some("1");
+            let events = hub.feedback.list_inbox(sid, only_undel, &[]);
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "parent_id": sid,
+                    "events": events,
+                    "last_seq": hub.feedback.current_seq(),
+                }),
+            ));
+        }
+        (Method::POST, ["sessions", sid, "inbox", "drain"]) => {
+            let events = hub.feedback.drain_inbox(sid, &[]);
+            if !events.is_empty() {
+                hub.events_notify.notify_waiters();
+            }
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "parent_id": sid,
+                    "events": events,
+                    "last_seq": hub.feedback.current_seq(),
+                }),
+            ));
+        }
+        (Method::POST, ["sessions", sid, "inbox", "ack"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let areq = serde_json::from_slice::<InboxAckRequest>(&body.to_bytes()).unwrap_or_default();
+            let acked = hub.feedback.ack_inbox(sid, areq.up_to_seq, &areq.child_id);
+            if acked > 0 {
+                hub.events_notify.notify_waiters();
+            }
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ok": true,
+                    "parent_id": sid,
+                    "acked": acked,
+                    "last_seq": hub.feedback.current_seq(),
+                }),
+            ));
+        }
+        (Method::POST, ["sessions", sid, "feedback"]) => {
+            let Some(sess) = hub.get(sid) else {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "not found"));
+            };
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let Ok(freq) = serde_json::from_slice::<FeedbackConfigRequest>(&body.to_bytes()) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid JSON"));
+            };
+            let (pol, hint, stall) = sess.set_feedback_config(
+                freq.feedback.as_deref(),
+                freq.feedback_hint.as_deref(),
+                freq.stall_sec,
+            );
+            hub.events_notify.notify_waiters();
+            return Ok(json_resp(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ok": true,
+                    "id": sid,
+                    "feedback": pol.as_str(),
+                    "feedback_hint": hint,
+                    "stall_sec": stall,
+                }),
+            ));
+        }
+        (Method::POST, ["inbox", "wait"]) => {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let wreq = serde_json::from_slice::<InboxWaitRequest>(&body.to_bytes()).unwrap_or_default();
+            let resp = hub.feedback.wait_events(&wreq).await;
+            return Ok(json_resp(StatusCode::OK, &resp));
         }
         (Method::POST, ["sessions", sid, "resize"]) => {
             let Some(sess) = hub.get(sid) else {

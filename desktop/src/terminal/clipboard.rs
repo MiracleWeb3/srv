@@ -5,15 +5,17 @@ use std::io::Cursor;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Screenshots up to this size that are already valid PNG/JPEG/WebP and <= MAX_PASSTHROUGH_DIM
-/// bypass decode/re-encode completely (0 ms CPU overhead).
+/// Already-lossy JPEG/WebP screenshots up to this size pass through at 0 ms CPU overhead.
 const FAST_PASSTHROUGH_MAX_BYTES: usize = 220 * 1024;
+/// Lossless PNGs up to 64 KiB pass through untouched; larger opaque PNGs (e.g. 150–400 KiB
+/// desktop captures) shrink 3x–5x to crisp JPEG Q86 so VPN / high-RTT pastes finish in <1s.
+const FAST_PNG_PASSTHROUGH_MAX_BYTES: usize = 64 * 1024;
 const FAST_PASSTHROUGH_MAX_DIM: usize = 2400;
 /// Cap huge Retina / 4K / 5K screenshots to 2048px on the longest edge (AI coding agents
 /// downscale >1568–2048px anyway, and this cuts 4K pixel count by 3.5x before encoding).
 const MAX_UPLOAD_EDGE: u32 = 2048;
-/// Crisp high-quality JPEG target for large screenshots (>220 KiB / full desktop captures).
-const SCREENSHOT_JPEG_QUALITY: u8 = 88;
+/// Crisp high-quality JPEG target for large screenshots (>64 KiB opaque PNG / full captures).
+const SCREENSHOT_JPEG_QUALITY: u8 = 86;
 /// Cache uploaded screenshot paths per `(server_base_url, sha256)` for instant 0 ms repeat pastes.
 const UPLOAD_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const UPLOAD_CACHE_MAX_ENTRIES: usize = 64;
@@ -131,22 +133,27 @@ fn with_clipboard<T>(mut f: impl FnMut(&mut arboard::Clipboard) -> Result<T>) ->
     if guard.is_none() {
         *guard = Some(arboard::Clipboard::new().context("failed to open system clipboard")?);
     }
-    let cb = guard
-        .as_mut()
-        .ok_or_else(|| anyhow!("clipboard unavailable"))?;
-    match f(cb) {
-        Ok(v) => Ok(v),
-        Err(first_err) => {
-            // Re-open clipboard handle once in case the display connection reset.
+    let mut last_err: Option<anyhow::Error> = None;
+    let attempts = if cfg!(target_os = "windows") { 3 } else { 2 };
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            if cfg!(target_os = "windows") {
+                // Snipping Tool / cbdhsvc briefly hold Win32 clipboard lock right after capture.
+                std::thread::sleep(Duration::from_millis(35));
+            }
             if let Ok(fresh) = arboard::Clipboard::new() {
                 *guard = Some(fresh);
-                if let Some(cb2) = guard.as_mut() {
-                    return f(cb2);
-                }
             }
-            Err(first_err)
+        }
+        let Some(cb) = guard.as_mut() else {
+            return Err(anyhow!("clipboard unavailable"));
+        };
+        match f(cb) {
+            Ok(v) => return Ok(v),
+            Err(err) => last_err = Some(err),
         }
     }
+    Err(last_err.unwrap_or_else(|| anyhow!("clipboard unavailable")))
 }
 
 /// Fast header-only dimension probe for PNG, JPEG, and WebP (0 decode cost).
@@ -372,10 +379,10 @@ fn optimize_dynamic_image(
     }
 
     // For compact crops (<= 640x480 from raw RGBA), try lossless RGB PNG first so tiny UI
-    // snippets stay pixel-perfect if already small.
+    // snippets stay pixel-perfect if already compact.
     if original.is_none() && (w as u64) * (h as u64) <= 640 * 480 {
         if let Ok(png_bytes) = encode_rgb_png_fast(&rgb, w, h) {
-            if png_bytes.len() <= FAST_PASSTHROUGH_MAX_BYTES {
+            if png_bytes.len() <= FAST_PNG_PASSTHROUGH_MAX_BYTES {
                 return Ok(PreparedImage {
                     bytes: png_bytes,
                     mime: "image/png",
@@ -456,7 +463,12 @@ pub fn prepare_encoded_image(
     let raw_bytes = bytes.len();
 
     if let Some((mime, w, h)) = read_image_dimensions(&bytes) {
-        if bytes.len() <= FAST_PASSTHROUGH_MAX_BYTES
+        let passthrough_limit = if mime == "image/png" {
+            FAST_PNG_PASSTHROUGH_MAX_BYTES
+        } else {
+            FAST_PASSTHROUGH_MAX_BYTES
+        };
+        if bytes.len() <= passthrough_limit
             && w.max(h) <= FAST_PASSTHROUGH_MAX_DIM
             && (w as u64).saturating_mul(h as u64) <= 16_000_000
         {
@@ -553,18 +565,24 @@ fn run_cmd_with_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<V
 
 #[cfg(target_os = "linux")]
 fn read_linux_cli_image() -> Option<PreparedImage> {
-    const CLI_TIMEOUT: Duration = Duration::from_millis(1500);
+    const CLI_TIMEOUT: Duration = Duration::from_millis(650);
 
-    // Wayland first when WAYLAND_DISPLAY is active.
+    // Wayland first when WAYLAND_DISPLAY is active: list offered types once instead of
+    // timing out 3 sequential `wl-paste --type ...` calls when clipboard has text/nothing.
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        for mime in ["image/png", "image/jpeg", "image/webp"] {
-            if let Some(bytes) = run_cmd_with_timeout(
-                "wl-paste",
-                &["--no-newline", "--type", mime],
-                CLI_TIMEOUT,
-            ) {
-                if let Ok(prep) = prepare_encoded_image(bytes, None) {
-                    return Some(prep);
+        if let Some(targets) = run_cmd_with_timeout("wl-paste", &["--list-types"], CLI_TIMEOUT) {
+            let list = String::from_utf8_lossy(&targets);
+            for mime in ["image/png", "image/jpeg", "image/webp"] {
+                if list.lines().any(|l| l.trim() == mime) {
+                    if let Some(bytes) = run_cmd_with_timeout(
+                        "wl-paste",
+                        &["--no-newline", "--type", mime],
+                        Duration::from_millis(1200),
+                    ) {
+                        if let Ok(prep) = prepare_encoded_image(bytes, None) {
+                            return Some(prep);
+                        }
+                    }
                 }
             }
         }
@@ -583,7 +601,7 @@ fn read_linux_cli_image() -> Option<PreparedImage> {
                     if let Some(bytes) = run_cmd_with_timeout(
                         "xclip",
                         &["-selection", "clipboard", "-t", mime, "-o"],
-                        CLI_TIMEOUT,
+                        Duration::from_millis(1200),
                     ) {
                         if let Ok(prep) = prepare_encoded_image(bytes, None) {
                             return Some(prep);
@@ -652,15 +670,16 @@ pub fn read_clipboard() -> Result<ClipboardPayload> {
 
 /// Reads clipboard text with a Linux PRIMARY fallback (for Shift+Insert).
 pub fn read_clipboard_or_primary() -> Result<ClipboardPayload> {
-    match read_clipboard() {
+    let first = read_clipboard();
+    match &first {
         Ok(ClipboardPayload::Empty) | Err(_) => {
             #[cfg(target_os = "linux")]
             if let Some(text) = read_linux_cli_text(true) {
                 return Ok(ClipboardPayload::Text(text));
             }
-            read_clipboard()
+            first
         }
-        other => other,
+        _ => first,
     }
 }
 
@@ -916,6 +935,27 @@ mod tests {
         assert_eq!(prep.mime, "image/png");
         assert_eq!(prep.bytes, orig);
         assert_eq!((prep.width, prep.height), (64, 32));
+    }
+
+    #[test]
+    fn medium_opaque_png_over_64kib_shrinks_to_jpeg() {
+        let w = 800usize;
+        let h = 600usize;
+        let mut rgba = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                rgba[idx] = ((x * 5 + y * 3) ^ (x >> 1)) as u8;
+                rgba[idx + 1] = ((x * 2 + y * 7) ^ (y >> 1)) as u8;
+                rgba[idx + 2] = ((x + y * 9) ^ ((x ^ y) >> 2)) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let orig = encode_rgba_to_png(&rgba, w, h).expect("encode");
+        assert!(orig.len() > FAST_PNG_PASSTHROUGH_MAX_BYTES);
+        let prep = prepare_encoded_image(orig.clone(), Some(gpui::ImageFormat::Png)).expect("prep");
+        assert_eq!(prep.mime, "image/jpeg");
+        assert!(prep.bytes.len() * 2 < orig.len());
     }
 
     #[test]

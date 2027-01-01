@@ -3433,6 +3433,7 @@ mod tests {
             preview: preview.iter().map(|s| (*s).to_string()).collect(),
             waiting,
             revision: "1".into(),
+            ..Default::default()
         }
     }
 

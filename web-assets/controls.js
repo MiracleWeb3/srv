@@ -175,7 +175,9 @@ function scrollToLiveBottom() {
     applyTerminalTransform(entry);
   }
   const tv = $('terminal-view');
-  if (tv) tv.scrollTop = tv.scrollHeight;
+  if (tv && !(entry && isWideExternalSession(entry))) {
+    tv.scrollTop = tv.scrollHeight;
+  }
   updateScrollFab();
 }
 
@@ -225,11 +227,19 @@ function installTouchScroll() {
   const viewEl = $('terminal-view');
   if (!viewEl) return;
 
-  let mode = 'idle'; // 'idle' | 'pending' | 'vscroll' | 'hscroll' | 'pinch'
+  let mode = 'idle'; // 'idle' | 'pending' | 'vscroll' | 'hscroll' | 'pinch' | 'longpress'
   let startX = 0, startY = 0, lastX = 0, lastY = 0, lastT = 0, startT = 0;
   let accumY = 0, vy = 0, vx = 0;
   let inertiaRaf = 0;
   let pinch = null;
+  let longPressTimer = null;
+
+  function clearLongPress() {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+  }
 
   function stopInertia() {
     if (inertiaRaf) {
@@ -237,7 +247,7 @@ function installTouchScroll() {
       inertiaRaf = 0;
     }
   }
-  cancelTouchInertia = stopInertia;
+  cancelTouchInertia = () => { clearLongPress(); stopInertia(); };
 
   function stepSize(clientX, clientY) {
     const { cellH } = cellCoordsAt(clientX, clientY);
@@ -254,16 +264,19 @@ function installTouchScroll() {
       }
     }
 
-    // When soft keyboard makes #terminal-view shorter than #terminal, scroll container first.
-    const maxOverflow = viewEl.scrollHeight - viewEl.clientHeight;
-    if (maxOverflow > 2) {
-      const wantDelta = -accumY;
-      if ((wantDelta < 0 && viewEl.scrollTop > 0) || (wantDelta > 0 && viewEl.scrollTop < maxOverflow)) {
-        const nextTop = clamp(viewEl.scrollTop + wantDelta, 0, maxOverflow);
-        const consumed = nextTop - viewEl.scrollTop;
-        viewEl.scrollTop = nextTop;
-        accumY += consumed;
-        if (Math.abs(accumY) < 1) return true;
+    // When soft keyboard makes #terminal-view shorter than #terminal, scroll container first
+    // (strictly skipped for wide external sessions which pan exclusively via CSS transform).
+    if (!(entry && isWideExternalSession(entry))) {
+      const maxOverflow = viewEl.scrollHeight - viewEl.clientHeight;
+      if (maxOverflow > 2) {
+        const wantDelta = -accumY;
+        if ((wantDelta < 0 && viewEl.scrollTop > 0) || (wantDelta > 0 && viewEl.scrollTop < maxOverflow)) {
+          const nextTop = clamp(viewEl.scrollTop + wantDelta, 0, maxOverflow);
+          const consumed = nextTop - viewEl.scrollTop;
+          viewEl.scrollTop = nextTop;
+          accumY += consumed;
+          if (Math.abs(accumY) < 1) return true;
+        }
       }
     }
 
@@ -326,6 +339,7 @@ function installTouchScroll() {
       return;
     }
     stopInertia();
+    clearLongPress();
 
     if (e.touches.length === 2) {
       if (window.Fluid?.gesture && !window.Fluid.gesture.claim(scrollOwner)) return;
@@ -362,10 +376,25 @@ function installTouchScroll() {
     accumY = 0;
     vy = 0;
     vx = 0;
+    longPressTimer = setTimeout(() => {
+      longPressTimer = null;
+      if (mode !== 'pending') return;
+      mode = 'longpress';
+      stopInertia();
+      window.Fluid?.gesture?.release(scrollOwner);
+      if (prefs('haptics', true)) navigator.vibrate?.(14);
+      const { row } = cellCoordsAt(startX, startY);
+      if (typeof openCopyOverlay === 'function') openCopyOverlay({ screenRow: row });
+    }, 400);
   }, { passive: false, capture: true });
 
   viewEl.addEventListener('touchmove', e => {
+    if (mode === 'longpress') {
+      if (e.cancelable) e.preventDefault();
+      return;
+    }
     if (mode === 'pinch') {
+      clearLongPress();
       if (e.touches.length === 2 && pinch) {
         e.preventDefault();
         e.stopPropagation();
@@ -394,6 +423,7 @@ function installTouchScroll() {
 
     if (mode === 'pending') {
       if (Math.hypot(totalX, totalY) < 7) return;
+      clearLongPress();
       if (window.Fluid?.gesture && !window.Fluid.gesture.claim(scrollOwner)) {
         mode = 'idle';
         return;
@@ -430,6 +460,12 @@ function installTouchScroll() {
   }, { passive: false, capture: true });
 
   function finishTouch(e) {
+    clearLongPress();
+    if (mode === 'longpress') {
+      if (e.touches.length === 0) mode = 'idle';
+      if (e.cancelable) e.preventDefault();
+      return;
+    }
     if (mode === 'pinch') {
       if (e.touches.length < 2) {
         pinch = null;
@@ -554,15 +590,242 @@ function keyButton(key, label = key, repeatable = false) {
   return el;
 }
 
+// =====================================================================
+// Native Select & Copy Overlay (Phone Long-Press + Desktop Mouse-Mode Bypass)
+// =====================================================================
+let copyOverlayPickedText = '';
+let copyOverlayLastSel = '';
+let copyOverlayLastSelAt = 0;
+
+function extractCopyOverlayLines(screenRow = 0) {
+  if (!term) return { lines: [], pickedIdx: -1 };
+  const buf = term.buffer.active;
+  const maxBufRows = 600;
+  const startBufRow = Math.max(0, buf.length - maxBufRows);
+  const targetBufRow = screenRow > 0
+    ? clamp(buf.viewportY + (screenRow - 1), 0, Math.max(0, buf.length - 1))
+    : -1;
+
+  const prefix = (startBufRow === 0 && historyLines?.length) ? historyLines.slice(-250) : [];
+  const lines = prefix.slice();
+  let pickedIdx = -1;
+  for (let i = startBufRow; i < buf.length; i++) {
+    const line = buf.getLine(i);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    if (line.isWrapped && lines.length > prefix.length) {
+      lines[lines.length - 1] += text;
+    } else {
+      lines.push(text);
+    }
+    if (i === targetBufRow) pickedIdx = lines.length - 1;
+  }
+  while (lines.length && !lines[lines.length - 1].trim() && lines.length - 1 > pickedIdx) {
+    lines.pop();
+  }
+  return { lines, pickedIdx };
+}
+
+function isCopyOverlayOpen() {
+  const ov = $('copy-overlay');
+  return !!(ov && !ov.hidden);
+}
+
+function currentCopyOverlaySelection() {
+  const ov = $('copy-overlay');
+  if (ov && !ov.hidden && nativeSelectionIn(ov)) {
+    const live = window.getSelection().toString();
+    if (live) {
+      copyOverlayLastSel = live;
+      copyOverlayLastSelAt = performance.now();
+      return live;
+    }
+  }
+  // Protect against mobile Chrome/Safari collapsing selection on touchstart before click fires.
+  if (copyOverlayLastSel && (performance.now() - copyOverlayLastSelAt) < 700) {
+    return copyOverlayLastSel;
+  }
+  return '';
+}
+
+function syncCopyOverlaySelection() {
+  const ov = $('copy-overlay');
+  if (!ov || ov.hidden) return;
+  const sel = nativeSelectionIn(ov) ? window.getSelection().toString() : '';
+  if (sel) {
+    copyOverlayLastSel = sel;
+    copyOverlayLastSelAt = performance.now();
+  }
+  const primaryBtn = $('copy-overlay-primary');
+  const hint = $('copy-overlay-hint');
+  if (!primaryBtn || !hint) return;
+  if (sel) {
+    const n = sel.length;
+    primaryBtn.textContent = n > 1 ? `Copy (${n})` : 'Copy';
+    hint.textContent = `${n} selected`;
+  } else if (copyOverlayPickedText) {
+    primaryBtn.textContent = 'Copy Line';
+    hint.textContent = 'Select text';
+  } else {
+    primaryBtn.textContent = 'Copy Screen';
+    hint.textContent = 'Select text';
+  }
+}
+
+function syncTermSelectionFab() {
+  const fab = $('sel-copy-fab');
+  if (!fab) return;
+  if (isCopyOverlayOpen() || !term || appMode !== 'terminal' || view !== 'terminal') {
+    fab.hidden = true;
+    return;
+  }
+  const sel = term.getSelection() || '';
+  if (!sel) {
+    fab.hidden = true;
+    return;
+  }
+  const lbl = $('sel-copy-label');
+  if (lbl) lbl.textContent = sel.length > 1 ? `Copy (${sel.length})` : 'Copy';
+  fab.hidden = false;
+}
+
+function openCopyOverlay(opts = {}) {
+  const ov = $('copy-overlay');
+  const body = $('copy-overlay-body');
+  if (!ov || !body || !term) return;
+
+  const { lines, pickedIdx } = extractCopyOverlayLines(opts.screenRow || 0);
+  if (!lines.length) {
+    notice('No text on screen');
+    return;
+  }
+
+  // Dismiss soft keyboard cleanly so full screen is available for text selection.
+  if (document.activeElement === $('draft')) $('draft').blur();
+
+  const pre = document.createElement('pre');
+  pre.className = 'copy-overlay-pre';
+  const frag = document.createDocumentFragment();
+  let pickedEl = null;
+  for (let i = 0; i < lines.length; i++) {
+    const sp = document.createElement('span');
+    sp.className = 'copy-line';
+    sp.textContent = lines[i] + '\n';
+    if (i === pickedIdx) {
+      sp.classList.add('is-picked');
+      pickedEl = sp;
+    }
+    frag.append(sp);
+  }
+  pre.append(frag);
+  body.replaceChildren(pre);
+
+  copyOverlayPickedText = (pickedIdx >= 0 && lines[pickedIdx]?.trim()) ? lines[pickedIdx].trim() : '';
+  const allBtn = $('copy-overlay-all');
+  if (allBtn) allBtn.textContent = copyOverlayPickedText ? 'Screen' : 'All';
+
+  ov.hidden = false;
+  $('copy-output')?.setAttribute('aria-pressed', 'true');
+  const fab = $('sel-copy-fab');
+  if (fab) fab.hidden = true;
+  syncCopyOverlaySelection();
+  if (typeof armMobileBack === 'function') armMobileBack();
+
+  requestAnimationFrame(() => {
+    if (pickedEl) {
+      pickedEl.scrollIntoView({ block: 'center', behavior: 'instant' });
+      setTimeout(() => pickedEl.classList.remove('is-picked'), 1100);
+    } else {
+      body.scrollTop = body.scrollHeight;
+    }
+  });
+}
+
+function closeCopyOverlay() {
+  const ov = $('copy-overlay');
+  if (!ov || ov.hidden) return;
+  if (nativeSelectionIn(ov)) window.getSelection()?.removeAllRanges();
+  ov.hidden = true;
+  copyOverlayPickedText = '';
+  copyOverlayLastSel = '';
+  copyOverlayLastSelAt = 0;
+  $('copy-output')?.setAttribute('aria-pressed', 'false');
+}
+
 function installControls() {
   document.addEventListener('keydown', handleCShortcut, true);
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !dialog.open && isCopyOverlayOpen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeCopyOverlay();
+    }
+  }, true);
+  document.addEventListener('selectionchange', syncCopyOverlaySelection);
   installTouchScroll();
 
   $('scroll-bottom').onclick = scrollToLiveBottom;
   $('interrupt').onmousedown = e => e.preventDefault();
   $('interrupt').onclick = interrupt;
   $('copy-output').onmousedown = e => e.preventDefault();
-  $('copy-output').onclick = () => copyOutput(outputSelection());
+  $('copy-output').ontouchstart = () => { if (isCopyOverlayOpen()) currentCopyOverlaySelection(); };
+  $('copy-output').onclick = () => {
+    if (isCopyOverlayOpen()) {
+      const sel = currentCopyOverlaySelection();
+      if (sel) {
+        copyText(sel).catch(() => notice('Clipboard permission denied'));
+      }
+      closeCopyOverlay();
+      return;
+    }
+    const sel = outputSelection();
+    if (sel) {
+      copyText(sel).catch(() => notice('Clipboard permission denied'));
+      term?.clearSelection();
+      syncTermSelectionFab();
+    } else {
+      openCopyOverlay();
+    }
+  };
+
+  $('copy-overlay-primary').onmousedown = e => e.preventDefault();
+  $('copy-overlay-primary').ontouchstart = () => { currentCopyOverlaySelection(); };
+  $('copy-overlay-primary').onclick = () => {
+    const sel = currentCopyOverlaySelection();
+    const text = sel || copyOverlayPickedText || (term ? bufferLines(term, true).join('\n') : '');
+    if (!text) { notice('No text to copy'); return; }
+    copyText(text).then(() => closeCopyOverlay()).catch(() => notice('Clipboard permission denied'));
+  };
+  $('copy-overlay-all').onmousedown = e => e.preventDefault();
+  $('copy-overlay-all').onclick = () => {
+    if (!term) return;
+    const text = copyOverlayPickedText
+      ? bufferLines(term, true).join('\n')
+      : historyLines.concat(bufferLines(term, false)).join('\n');
+    if (!text) { notice('No text to copy'); return; }
+    copyText(text).then(() => closeCopyOverlay()).catch(() => notice('Clipboard permission denied'));
+  };
+  $('copy-overlay-close').onclick = closeCopyOverlay;
+
+  $('sel-copy-fab').onmousedown = e => e.preventDefault();
+  $('sel-copy-fab').onclick = () => {
+    const sel = outputSelection();
+    if (!sel) { syncTermSelectionFab(); return; }
+    copyText(sel).catch(() => notice('Clipboard permission denied'));
+    term?.clearSelection();
+    if (nativeSelectionIn($('stage'))) window.getSelection()?.removeAllRanges();
+    syncTermSelectionFab();
+  };
+
+  $('terminal')?.addEventListener('contextmenu', e => {
+    const sel = outputSelection();
+    if (!sel) return;
+    e.preventDefault();
+    copyText(sel).catch(() => notice('Clipboard permission denied'));
+    term?.clearSelection();
+    if (nativeSelectionIn($('terminal'))) window.getSelection()?.removeAllRanges();
+    syncTermSelectionFab();
+  });
 
   const modDefs = [['Ctrl', 'Ctrl'], ['Alt', 'Alt']];
   $('mods').replaceChildren(...modDefs.map(([name, label]) => {

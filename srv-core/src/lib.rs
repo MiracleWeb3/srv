@@ -18,6 +18,7 @@ pub mod cli_client;
 pub mod config;
 pub mod dirs;
 pub mod exec_engine;
+pub mod feedback;
 pub mod files;
 pub mod grants;
 pub mod mcp;

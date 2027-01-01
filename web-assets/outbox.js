@@ -66,17 +66,44 @@ async function drainQueue() {
         continue;
       }
       try {
-        await api(
-          target('input', item.session),
-          { type: 'prompt', text: item.text },
-          false,
-          {
-            'Idempotency-Key': item.id,
-            'X-Srv-Revision': item.revision || '',
-            'X-Srv-Shell': item.shell ? '1' : '0'
-          },
-          AbortSignal.timeout(7000)
-        );
+        const hdrs = {
+          'Idempotency-Key': item.id,
+          'X-Srv-Revision': item.revision || '',
+          'X-Srv-Shell': item.shell ? '1' : '0'
+        };
+        if (item.shell) {
+          await api(
+            target('input', item.session),
+            { type: 'prompt', text: item.text },
+            false,
+            hdrs,
+            AbortSignal.timeout(7000)
+          );
+        } else {
+          // Claude Code / Ink / Bubbletea TUIs swallow `\r` when it arrives in the same PTY
+          // read burst as pasted text. Send bracketed paste first, wait for TUI state commit,
+          // then send a standalone Enter key so every mobile Send submits reliably.
+          await api(
+            target('input', item.session),
+            { type: 'paste', text: item.text },
+            false,
+            hdrs,
+            AbortSignal.timeout(7000)
+          );
+          const settleMs = (item.text.length > 200 || item.text.includes('\n')) ? 150 : 90;
+          await new Promise(r => setTimeout(r, settleMs));
+          await api(
+            target('input', item.session),
+            { type: 'key', text: 'Enter' },
+            false,
+            {
+              'Idempotency-Key': item.id + ':enter',
+              'X-Srv-Revision': item.revision || '',
+              'X-Srv-Shell': '0'
+            },
+            AbortSignal.timeout(7000)
+          );
+        }
         localStorage.removeItem(outboxPrefix() + item.id);
       } catch (e) {
         blocked.add(item.session);

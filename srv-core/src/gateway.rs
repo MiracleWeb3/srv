@@ -1301,6 +1301,16 @@ fn text_resp(status: StatusCode, msg: &'static str) -> Response<RespBody> {
     )
 }
 
+fn text_resp_owned(status: StatusCode, msg: String) -> Response<RespBody> {
+    add_security_headers(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Full::new(Bytes::from(msg.into_bytes())))
+            .unwrap(),
+    )
+}
+
 pub async fn handle_request(
     state: Arc<GatewayState>,
     mut req: Request<Incoming>,
@@ -1355,14 +1365,81 @@ pub async fn handle_request(
                             "read_only": gr.read_only,
                             "allow_web": gr.allow_web,
                             "allow_desktop": gr.allow_desktop,
+                            "used_web": inv.used_web,
+                            "used_desktop": inv.used_desktop,
                             "code": inv.code,
                             "expires_at": inv.expires_at,
+                            "join_url": format!("https://{}/join/{}", state.cfg.domain, inv.code),
                             "deep_link": format!("srv://join?host={}&code={}", state.cfg.domain, inv.code),
                             "download_url": "https://github.com/MiracleWeb3/srv/releases/latest",
                         }),
                     ));
                 }
-                return Ok(text_resp(StatusCode::NOT_FOUND, "invite not found or expired"));
+                // If this browser is ALREADY signed into an active grant session on Web
+                // (e.g. user opened Web Workspace earlier, burned the original link, and came
+                // back after updating SRV Desktop), allow a seamless self-service Desktop handoff.
+                let viewer = state.authenticate(&req);
+                if let Some(gid) = viewer.as_ref().and_then(|v| v.grant_id()) {
+                    if let Some(gr) = snap.get(gid) {
+                        if gr.is_active(now) {
+                            return Ok(json_resp(
+                                StatusCode::OK,
+                                &serde_json::json!({
+                                    "valid": true,
+                                    "already_signed_in": true,
+                                    "can_handoff_desktop": gr.allow_desktop,
+                                    "status": gr.status,
+                                    "host": state.cfg.domain,
+                                    "id": gr.id,
+                                    "label": gr.label,
+                                    "role": gr.role_name(),
+                                    "full_access": gr.full_access,
+                                    "read_only": gr.read_only,
+                                    "allow_web": gr.allow_web,
+                                    "allow_desktop": gr.allow_desktop,
+                                    "download_url": "https://github.com/MiracleWeb3/srv/releases/latest",
+                                }),
+                            ));
+                        }
+                    }
+                }
+                return Ok(text_resp(
+                    StatusCode::NOT_FOUND,
+                    "This invite link has already been used or expired. Ask your admin to issue a fresh invite.",
+                ));
+            }
+        }
+    }
+
+    // 2b. Authenticated Web -> Desktop handoff: POST /api/invite/desktop-handoff
+    if method == Method::POST && raw_path == "/api/invite/desktop-handoff" {
+        let viewer = state.authenticate(&req);
+        let Some(gid) = viewer.as_ref().and_then(|v| v.grant_id()) else {
+            return Ok(text_resp(StatusCode::UNAUTHORIZED, "sign in on Web first"));
+        };
+        match state.grants.issue_desktop_handoff(gid, 900) {
+            Ok(gr) => {
+                let Some(inv) = gr.pending_invite else {
+                    return Ok(text_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to issue desktop invite",
+                    ));
+                };
+                state.notify_events();
+                return Ok(json_resp(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "ok": true,
+                        "host": state.cfg.domain,
+                        "code": inv.code,
+                        "expires_at": inv.expires_at,
+                        "join_url": format!("https://{}/join/{}", state.cfg.domain, inv.code),
+                        "deep_link": format!("srv://join?host={}&code={}", state.cfg.domain, inv.code),
+                    }),
+                ));
+            }
+            Err(e) => {
+                return Ok(text_resp_owned(StatusCode::FORBIDDEN, e.to_string()));
             }
         }
     }
@@ -1428,8 +1505,16 @@ pub async fn handle_request(
                     }),
                 ));
             }
-            Err(_) => {
-                return Ok(text_resp(StatusCode::NOT_FOUND, "invite invalid or expired"));
+            Err(e) => {
+                let msg = e.to_string();
+                let status = if msg.contains("already used") {
+                    StatusCode::CONFLICT
+                } else if msg.contains("paused") || msg.contains("disabled") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                return Ok(text_resp_owned(status, msg));
             }
         }
     }
@@ -1550,7 +1635,8 @@ pub async fn handle_request(
             }
             "login.js" | "viewport.js" | "style.css" | "icon.svg" | "icon-192.png"
             | "icon-512.png" | "manifest.json" | "sw.js" => Some(stripped_path),
-            "app.js"
+            "perf_core.js"
+            | "app.js"
             | "access.js"
             | "reader.js"
             | "ui.js"
@@ -1690,6 +1776,8 @@ pub async fn handle_request(
             let mut last_sessions: Vec<u8> = Vec::new();
             let mut last_grants: Vec<u8> = Vec::new();
             let mut last_reqs: Vec<u8> = Vec::new();
+            let mut seen_event_ts: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
             let mut first = true;
 
             loop {
@@ -1698,6 +1786,32 @@ pub async fn handle_request(
                     break;
                 }
                 let sessions = st.collect_sessions_json(&vw, preview).await;
+                // Push live `child_event` frames whenever any visible session's latest event advances!
+                let mut new_child_events: Vec<Vec<u8>> = Vec::new();
+                for s in &sessions {
+                    let Some(sid) = s.get("id").and_then(|x| x.as_str()) else {
+                        continue;
+                    };
+                    let ts = s.get("last_event_ts").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let kind = s.get("last_event_kind").and_then(|x| x.as_str()).unwrap_or("");
+                    if ts > 0 && !kind.is_empty() {
+                        let prev = seen_event_ts.insert(sid.to_string(), ts).unwrap_or(0);
+                        if !first && ts > prev {
+                            let ev_frame = serde_json::to_vec(&serde_json::json!({
+                                "type": "child_event",
+                                "session_id": sid,
+                                "name": s.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                                "agent": s.get("agent").and_then(|x| x.as_str()).unwrap_or(""),
+                                "parent_session": s.get("parent_session").and_then(|x| x.as_str()).unwrap_or(""),
+                                "kind": kind,
+                                "summary": s.get("last_event_summary").and_then(|x| x.as_str()).unwrap_or(""),
+                                "ts_ms": ts,
+                            }))
+                            .unwrap_or_default();
+                            new_child_events.push(ev_frame);
+                        }
+                    }
+                }
                 let sess_bytes = serde_json::to_vec(&serde_json::json!({
                     "type": "sessions",
                     "sessions": sessions,
@@ -1708,6 +1822,11 @@ pub async fn handle_request(
                         break;
                     }
                     last_sessions = sess_bytes;
+                }
+                for ev_bytes in new_child_events {
+                    if write_ws_text(&mut w_half, &ev_bytes).await.is_err() {
+                        break;
+                    }
                 }
                 if vw.is_root_admin() {
                     let views: Vec<GrantViewOut> = st
@@ -2457,7 +2576,72 @@ pub async fn handle_request(
             }
         }
 
-        if parts.len() == 3 && parts[0] == "sessions" {
+        if route == "inbox/wait" && method == Method::POST {
+            let Ok(body) = req.into_body().collect().await else {
+                return Ok(text_resp(StatusCode::BAD_REQUEST, "invalid body"));
+            };
+            let mut body_bytes = body.to_bytes();
+            if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                let owned = state.collect_sessions_json(&viewer, false).await;
+                let owned_ids: std::collections::HashSet<String> = owned
+                    .iter()
+                    .filter_map(|r| r.get("id").and_then(|x| x.as_str()).map(str::to_string))
+                    .collect();
+                let req_parent = v
+                    .get("parent_session")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !req_parent.is_empty() && !owned_ids.contains(&req_parent) {
+                    return Ok(text_resp(StatusCode::NOT_FOUND, "not found"));
+                }
+                let req_children: Vec<String> = v
+                    .get("child_ids")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .filter(|id| owned_ids.contains(id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(obj) = v.as_object_mut() {
+                    if req_parent.is_empty() && req_children.is_empty() {
+                        let all_owned: Vec<String> = owned_ids.into_iter().collect();
+                        obj.insert("child_ids".into(), serde_json::json!(all_owned));
+                    } else {
+                        obj.insert("child_ids".into(), serde_json::json!(req_children));
+                    }
+                }
+                if let Ok(enc) = serde_json::to_vec(&v) {
+                    body_bytes = Bytes::from(enc);
+                }
+            }
+            let Ok((st, ct, resp_bytes)) = unix_raw_call(
+                &upstream,
+                Method::POST,
+                "/api/inbox/wait",
+                &[
+                    ("X-Srv-Role", "owner"),
+                    ("X-Srv-Viewer", grant_id.as_str()),
+                    ("Content-Type", "application/json"),
+                ],
+                body_bytes,
+                Duration::from_secs(130),
+            )
+            .await
+            else {
+                return Ok(text_resp(StatusCode::BAD_GATEWAY, "upstream unavailable"));
+            };
+            let mut b = Response::builder().status(st);
+            if let Some(c) = ct {
+                b = b.header(header::CONTENT_TYPE, c);
+            }
+            return Ok(add_security_headers(b.body(Full::new(resp_bytes)).unwrap()));
+        }
+
+        if parts.len() >= 3 && parts[0] == "sessions" {
             let sid = parts[1];
             let Some(acc) = state
                 .ensure_grant_session_access(grant_id, sid, &upstream)
@@ -2497,7 +2681,7 @@ pub async fn handle_request(
     let mut proxy_shared_read_only = false;
     let mut proxy_force_owner_role = false;
     if let Some(gid) = viewer.grant_id() {
-        let target_sid = if parts.len() == 3 && parts[0] == "sessions" {
+        let target_sid = if parts.len() >= 3 && parts[0] == "sessions" {
             Some(parts[1])
         } else if parts.len() == 2 && parts[0] == "session-access" {
             Some(parts[1])
@@ -2539,7 +2723,7 @@ pub async fn handle_request(
     }
 
     // Use SessionRouteCache for `/api/sessions/{sid}/*` lookups
-    if !proxy_force_owner_role && parts.len() == 3 && parts[0] == "sessions" {
+    if !proxy_force_owner_role && parts.len() >= 3 && parts[0] == "sessions" {
         if let Some(cached) = state.route_cache.get(parts[1]) {
             upstream = cached;
         }
@@ -3244,6 +3428,73 @@ mod tests {
             serde_json::from_str(claim.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let dev_tok = claimed["token"].as_str().unwrap();
         let dev_id = claimed["device_id"].as_str().unwrap();
+
+        // Companion channel: claiming Desktop leaves Web open once; after Web claims, code burns completely
+        // and an already-signed-in Web session can mint a fresh desktop-only handoff link.
+        let web_claim_body = format!(r#"{{"code":"{code}","channel":"web","device_name":"Chrome"}}"#);
+        let web_claim = http_req(
+            addr,
+            &format!(
+                "POST /api/invite/claim HTTP/1.1\r\nHost: srv.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                web_claim_body.len(),
+                web_claim_body
+            ),
+        )
+        .await;
+        assert!(web_claim.starts_with("HTTP/1.1 200"), "companion web claim resp: {web_claim}");
+        let cookie_val = web_claim
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            .expect("expected Set-Cookie header");
+
+        // Unauthenticated lookup of burned code now returns 404.
+        let burned_anon = http_req(
+            addr,
+            &format!("GET /api/invite/{code} HTTP/1.1\r\nHost: srv.test\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(burned_anon.starts_with("HTTP/1.1 404"), "expected 404 after both channels burned: {burned_anon}");
+
+        // Authenticated Web browser visiting burned code gets already_signed_in + desktop handoff capability.
+        let signed_lookup = http_req(
+            addr,
+            &format!(
+                "GET /api/invite/{code} HTTP/1.1\r\nHost: srv.test\r\nCookie: {cookie_val}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(signed_lookup.starts_with("HTTP/1.1 200"), "signed lookup resp: {signed_lookup}");
+        let signed_v: serde_json::Value =
+            serde_json::from_str(signed_lookup.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(signed_v["already_signed_in"].as_bool(), Some(true));
+        assert_eq!(signed_v["can_handoff_desktop"].as_bool(), Some(true));
+
+        let handoff = http_req(
+            addr,
+            &format!(
+                "POST /api/invite/desktop-handoff HTTP/1.1\r\nHost: srv.test\r\nCookie: {cookie_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(handoff.starts_with("HTTP/1.1 200"), "handoff resp: {handoff}");
+        let handoff_v: serde_json::Value =
+            serde_json::from_str(handoff.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let handoff_code = handoff_v["code"].as_str().unwrap();
+        assert!(handoff_v["deep_link"].as_str().unwrap().starts_with("srv://join?host=srv.test&code="));
+        let handoff_claim_body =
+            format!(r#"{{"code":"{handoff_code}","channel":"desktop","device_name":"WinDesktop"}}"#);
+        let handoff_claim = http_req(
+            addr,
+            &format!(
+                "POST /api/invite/claim HTTP/1.1\r\nHost: srv.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                handoff_claim_body.len(),
+                handoff_claim_body
+            ),
+        )
+        .await;
+        assert!(handoff_claim.starts_with("HTTP/1.1 200"), "handoff desktop claim resp: {handoff_claim}");
 
         // 3. STRICT OWNER PRIVACY: full_access worker MUST NOT see or read owner's PTY!
         let worker_list = http_req(

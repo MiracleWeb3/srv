@@ -408,6 +408,273 @@ impl BrowserManager {
         let _ = cdp_http_req(port, Method::GET, &format!("/json/activate/{tab_id}")).await;
     }
 
+    async fn resolve_tab(&self, port: u16, tab_id: &str) -> Result<BrowserTab> {
+        let mut tabs = self.list_tabs(port).await?;
+        if tabs.is_empty() {
+            let t = self.new_tab(port, "about:blank").await?;
+            tabs.push(t);
+        }
+        let target = if !tab_id.trim().is_empty() {
+            tabs.into_iter()
+                .find(|t| t.id == tab_id.trim())
+                .ok_or_else(|| anyhow!("tab {:?} not found", tab_id))?
+        } else {
+            tabs.into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("no active browser tab"))?
+        };
+        if target.ws_url.is_empty() {
+            return Err(anyhow!("browser tab missing webSocketDebuggerUrl"));
+        }
+        Ok(target)
+    }
+
+    /// Runs a single request/response CDP command against a tab with a bounded timeout.
+    pub async fn cdp_call(
+        &self,
+        tab_id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<(BrowserTab, Value)> {
+        let port = self.ensure_running().await?;
+        let tab = self.resolve_tab(port, tab_id).await?;
+        let mut stream = tokio::time::timeout(timeout, connect_cdp_ws(&tab.ws_url))
+            .await
+            .map_err(|_| anyhow!("CDP WS connect timeout"))??;
+        let call_id = 42u64;
+        let payload = serde_json::to_vec(&json!({
+            "id": call_id,
+            "method": method,
+            "params": params,
+        }))?;
+        write_cdp_ws_text(&mut stream, &payload).await?;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(anyhow!("CDP command {method} timed out"));
+            }
+            let msg = tokio::time::timeout(rem, read_ws_frame(&mut stream, 32 * 1024 * 1024))
+                .await
+                .map_err(|_| anyhow!("CDP command {method} timed out"))??;
+            if let WsMessage::Text(txt) = msg {
+                if let Ok(env) = serde_json::from_str::<Value>(&txt) {
+                    if env["id"].as_u64() == Some(call_id) {
+                        if let Some(err) = env.get("error") {
+                            return Err(anyhow!("CDP error: {err}"));
+                        }
+                        return Ok((tab, env.get("result").cloned().unwrap_or(json!({}))));
+                    }
+                }
+            } else if matches!(msg, WsMessage::Close) {
+                return Err(anyhow!("CDP socket closed before response"));
+            }
+        }
+    }
+
+    /// Evaluates a JavaScript expression in the active (or selected) tab and returns its JSON value.
+    pub async fn eval_js(&self, tab_id: &str, expression: &str, await_promise: bool) -> Result<Value> {
+        let (tab, res) = self
+            .cdp_call(
+                tab_id,
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "returnByValue": true,
+                    "awaitPromise": await_promise,
+                }),
+                Duration::from_secs(20),
+            )
+            .await?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("JS exception");
+            return Err(anyhow!("{msg}"));
+        }
+        Ok(json!({
+            "tab_id": tab.id,
+            "url": tab.url,
+            "title": tab.title,
+            "type": res["result"]["type"],
+            "value": res["result"]["value"],
+        }))
+    }
+
+    /// Captures a PNG/JPEG screenshot from Chrome via CDP and optionally saves it to disk.
+    pub async fn capture_screenshot(
+        &self,
+        tab_id: &str,
+        format: &str,
+        full_page: bool,
+        save_path: &str,
+    ) -> Result<Value> {
+        let fmt = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
+            "jpeg"
+        } else {
+            "png"
+        };
+        let mut params = json!({ "format": fmt });
+        if fmt == "jpeg" {
+            params["quality"] = json!(85);
+        }
+        if full_page {
+            params["captureBeyondViewport"] = json!(true);
+        }
+        let (tab, res) = self
+            .cdp_call(tab_id, "Page.captureScreenshot", params, Duration::from_secs(20))
+            .await?;
+        let b64 = res["data"]
+            .as_str()
+            .ok_or_else(|| anyhow!("CDP screenshot returned no data"))?;
+        let raw = STANDARD.decode(b64)?;
+        let saved = if !save_path.trim().is_empty() {
+            let p = PathBuf::from(save_path.trim());
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&p, &raw)?;
+            p.to_string_lossy().into_owned()
+        } else {
+            let ext = if fmt == "jpeg" { "jpg" } else { "png" };
+            let p = format!(
+                "/tmp/srv_browser_{}.{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
+                ext
+            );
+            std::fs::write(&p, &raw)?;
+            p
+        };
+        Ok(json!({
+            "tab_id": tab.id,
+            "url": tab.url,
+            "title": tab.title,
+            "format": fmt,
+            "mime_type": if fmt == "jpeg" { "image/jpeg" } else { "image/png" },
+            "bytes": raw.len(),
+            "path": saved,
+            "data_base64": b64,
+        }))
+    }
+
+    /// Extracts visible page text, title, URL, and interactive elements summary.
+    pub async fn extract_text(&self, tab_id: &str, max_chars: usize) -> Result<Value> {
+        let cap = if max_chars == 0 { 24_000 } else { max_chars.min(200_000) };
+        let js = format!(
+            "(() => {{\
+                const text = (document.body ? document.body.innerText : '').slice(0, {cap});\
+                const links = Array.from(document.querySelectorAll('a[href],button,input,textarea,select')).slice(0, 60).map(el => ({{\
+                    tag: el.tagName.toLowerCase(),\
+                    text: (el.innerText || el.value || el.placeholder || el.getAttribute('aria-label') || '').trim().slice(0, 80),\
+                    href: el.getAttribute('href') || '',\
+                    id: el.id || '',\
+                    name: el.getAttribute('name') || '',\
+                    type: el.getAttribute('type') || ''\
+                }}));\
+                return {{ title: document.title, url: location.href, text, interactive: links }};\
+            }})()"
+        );
+        self.eval_js(tab_id, &js, false).await
+    }
+
+    /// Performs high-level DOM / browser actions (`navigate`, `click`, `type`, `key`, `wait_selector`, `reload`, `new_tab`, `activate_tab`, `close_tab`).
+    pub async fn act(&self, req: &Value) -> Result<Value> {
+        let action = req["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        let tab_id = req["tab_id"].as_str().unwrap_or("");
+        let port = self.ensure_running().await?;
+        match action.as_str() {
+            "new_tab" => {
+                let u = req["url"].as_str().unwrap_or("about:blank");
+                let tab = self.new_tab(port, u).await?;
+                Ok(json!({ "ok": true, "tab": tab }))
+            }
+            "activate_tab" => {
+                if tab_id.trim().is_empty() {
+                    return Err(anyhow!("tab_id is required"));
+                }
+                self.activate_tab(port, tab_id.trim()).await;
+                Ok(json!({ "ok": true, "tab_id": tab_id }))
+            }
+            "close_tab" => {
+                if tab_id.trim().is_empty() {
+                    return Err(anyhow!("tab_id is required"));
+                }
+                self.close_tab(port, tab_id.trim()).await;
+                Ok(json!({ "ok": true, "closed": tab_id }))
+            }
+            "navigate" => {
+                let url = normalize_browser_url(req["url"].as_str().unwrap_or(""));
+                let (tab, res) = self
+                    .cdp_call(tab_id, "Page.navigate", json!({ "url": url }), Duration::from_secs(20))
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok(json!({ "ok": true, "tab_id": tab.id, "url": url, "frame_id": res["frameId"] }))
+            }
+            "reload" => {
+                let (tab, _) = self
+                    .cdp_call(tab_id, "Page.reload", json!({}), Duration::from_secs(20))
+                    .await?;
+                Ok(json!({ "ok": true, "tab_id": tab.id, "reloaded": true }))
+            }
+            "click" => {
+                if let Some(sel) = req["selector"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let sel_json = serde_json::to_string(sel)?;
+                    let js = format!(
+                        "(() => {{ const el = document.querySelector({sel_json}); if (!el) return {{ ok: false, error: 'selector not found' }}; el.scrollIntoView({{block:'center'}}); el.click(); return {{ ok: true, tag: el.tagName, text: (el.innerText||'').trim().slice(0,80) }}; }})()"
+                    );
+                    return self.eval_js(tab_id, &js, false).await;
+                }
+                let x = req["x"].as_f64().unwrap_or(0.0);
+                let y = req["y"].as_f64().unwrap_or(0.0);
+                self.cdp_call(tab_id, "Input.dispatchMouseEvent", json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}), Duration::from_secs(10)).await?;
+                let (tab, _) = self.cdp_call(tab_id, "Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}), Duration::from_secs(10)).await?;
+                Ok(json!({ "ok": true, "tab_id": tab.id, "clicked": [x, y] }))
+            }
+            "type" | "fill" => {
+                let text = req["text"].as_str().unwrap_or("");
+                if let Some(sel) = req["selector"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let sel_json = serde_json::to_string(sel)?;
+                    let txt_json = serde_json::to_string(text)?;
+                    let clear = req["clear"].as_bool().unwrap_or(true);
+                    let js = format!(
+                        "(() => {{ const el = document.querySelector({sel_json}); if (!el) return {{ ok: false, error: 'selector not found' }}; el.focus(); if ({clear} && 'value' in el) el.value = ''; if ('value' in el) {{ el.value = el.value + {txt_json}; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }} else {{ el.textContent = {txt_json}; }} return {{ ok: true, tag: el.tagName }}; }})()"
+                    );
+                    return self.eval_js(tab_id, &js, false).await;
+                }
+                let (tab, _) = self
+                    .cdp_call(tab_id, "Input.insertText", json!({ "text": text }), Duration::from_secs(10))
+                    .await?;
+                Ok(json!({ "ok": true, "tab_id": tab.id, "typed": text.len() }))
+            }
+            "key" => {
+                let key = req["key"].as_str().unwrap_or("Enter");
+                let text = if key == "Enter" { "\r" } else { "" };
+                self.cdp_call(tab_id, "Input.dispatchKeyEvent", json!({"type":"keyDown","key":key,"text":text}), Duration::from_secs(10)).await?;
+                let (tab, _) = self.cdp_call(tab_id, "Input.dispatchKeyEvent", json!({"type":"keyUp","key":key}), Duration::from_secs(10)).await?;
+                Ok(json!({ "ok": true, "tab_id": tab.id, "key": key }))
+            }
+            "wait_selector" => {
+                let sel = req["selector"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow!("selector is required"))?;
+                let timeout_ms = req["timeout_ms"].as_u64().unwrap_or(10_000).min(30_000);
+                let sel_json = serde_json::to_string(sel)?;
+                let js = format!(
+                    "new Promise((resolve) => {{ const t0 = Date.now(); const check = () => {{ const el = document.querySelector({sel_json}); if (el) return resolve({{ found: true, tag: el.tagName, text: (el.innerText||'').trim().slice(0,120) }}); if (Date.now() - t0 >= {timeout_ms}) return resolve({{ found: false, timeout: true }}); setTimeout(check, 150); }}; check(); }})"
+                );
+                self.eval_js(tab_id, &js, true).await
+            }
+            other => Err(anyhow!("unsupported browser action: {other}")),
+        }
+    }
+
     pub async fn status(&self) -> BrowserStatus {
         let mut st = self.inner.lock().await;
         let port = match self.discover_locked(&mut st).await {
@@ -712,23 +979,70 @@ pub async fn spawn_browser_unix(
                                     .await
                                     .map(|b| b.to_bytes())
                                     .unwrap_or_default();
-                                let url = serde_json::from_slice::<Value>(&body)
-                                    .ok()
-                                    .and_then(|v| v["url"].as_str().map(str::to_string))
-                                    .unwrap_or_default();
-                                match mgr.ensure_running().await {
-                                    Ok(port) => {
-                                        let _ = mgr.new_tab(port, &url).await;
-                                        json_resp(StatusCode::OK, &mgr.status().await)
+                                let v = serde_json::from_slice::<Value>(&body).unwrap_or_else(|_| json!({}));
+                                let url = v["url"].as_str().unwrap_or("").to_string();
+                                let tab_id = v["tab_id"].as_str().unwrap_or("");
+                                if !tab_id.is_empty() {
+                                    match mgr.act(&json!({"action": "navigate", "tab_id": tab_id, "url": url})).await {
+                                        Ok(res) => json_resp(StatusCode::OK, &res),
+                                        Err(e) => json_resp(StatusCode::BAD_REQUEST, &json!({"error": e.to_string()})),
                                     }
-                                    Err(e) => json_resp(
-                                        StatusCode::SERVICE_UNAVAILABLE,
-                                        &BrowserStatus {
-                                            running: false,
-                                            error: e.to_string(),
-                                            ..Default::default()
-                                        },
-                                    ),
+                                } else {
+                                    match mgr.ensure_running().await {
+                                        Ok(port) => {
+                                            let _ = mgr.new_tab(port, &url).await;
+                                            json_resp(StatusCode::OK, &mgr.status().await)
+                                        }
+                                        Err(e) => json_resp(
+                                            StatusCode::SERVICE_UNAVAILABLE,
+                                            &BrowserStatus {
+                                                running: false,
+                                                error: e.to_string(),
+                                                ..Default::default()
+                                            },
+                                        ),
+                                    }
+                                }
+                            }
+                            (Method::POST, "/api/browser/eval") => {
+                                let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+                                let v = serde_json::from_slice::<Value>(&body).unwrap_or_else(|_| json!({}));
+                                let tab_id = v["tab_id"].as_str().unwrap_or("");
+                                let expr = v["expression"].as_str().or_else(|| v["js"].as_str()).unwrap_or("");
+                                let await_p = v["await_promise"].as_bool().unwrap_or(true);
+                                match mgr.eval_js(tab_id, expr, await_p).await {
+                                    Ok(res) => json_resp(StatusCode::OK, &res),
+                                    Err(e) => json_resp(StatusCode::BAD_REQUEST, &json!({"error": e.to_string()})),
+                                }
+                            }
+                            (Method::POST, "/api/browser/screenshot") => {
+                                let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+                                let v = serde_json::from_slice::<Value>(&body).unwrap_or_else(|_| json!({}));
+                                let tab_id = v["tab_id"].as_str().unwrap_or("");
+                                let fmt = v["format"].as_str().unwrap_or("png");
+                                let full_page = v["full_page"].as_bool().unwrap_or(false);
+                                let save_path = v["save_path"].as_str().unwrap_or("");
+                                match mgr.capture_screenshot(tab_id, fmt, full_page, save_path).await {
+                                    Ok(res) => json_resp(StatusCode::OK, &res),
+                                    Err(e) => json_resp(StatusCode::BAD_REQUEST, &json!({"error": e.to_string()})),
+                                }
+                            }
+                            (Method::POST, "/api/browser/text") | (Method::GET, "/api/browser/text") => {
+                                let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+                                let v = serde_json::from_slice::<Value>(&body).unwrap_or_else(|_| json!({}));
+                                let tab_id = v["tab_id"].as_str().unwrap_or("");
+                                let max_chars = v["max_chars"].as_u64().unwrap_or(24_000) as usize;
+                                match mgr.extract_text(tab_id, max_chars).await {
+                                    Ok(res) => json_resp(StatusCode::OK, &res),
+                                    Err(e) => json_resp(StatusCode::BAD_REQUEST, &json!({"error": e.to_string()})),
+                                }
+                            }
+                            (Method::POST, "/api/browser/act") => {
+                                let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+                                let v = serde_json::from_slice::<Value>(&body).unwrap_or_else(|_| json!({}));
+                                match mgr.act(&v).await {
+                                    Ok(res) => json_resp(StatusCode::OK, &res),
+                                    Err(e) => json_resp(StatusCode::BAD_REQUEST, &json!({"error": e.to_string()})),
                                 }
                             }
                             (Method::GET, "/api/browser/stream") => {

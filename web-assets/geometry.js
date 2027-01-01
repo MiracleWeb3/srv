@@ -10,30 +10,67 @@ let sizeDirty = false;
 let sizeForcePending = false;
 let lastStageW = 0;
 let lastStageH = 0;
+let cachedStageW = 0;
+let cachedStageH = 0;
 let stableStageH = 0;
 
 const measureCtx = document.createElement('canvas').getContext('2d');
+const cellWidthStore = window.SrvPerf
+  ? window.SrvPerf.createCellWidthCache(size => {
+      measureCtx.font = size + 'px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+      return measureCtx.measureText('W').width || size * 0.6;
+    })
+  : null;
+const transformGuard = window.SrvPerf ? window.SrvPerf.createTransformGuard() : null;
+let cachedCoarse = matchMedia('(pointer: coarse)').matches;
+let cachedMobile = cachedCoarse || window.innerWidth < 900;
+let cachedNarrow = window.innerWidth <= 520;
+let cachedScreenKey = '';
+let cachedScreenW = 0;
+let cachedScreenH = 0;
+
+function refreshViewportFlags() {
+  cachedCoarse = matchMedia('(pointer: coarse)').matches;
+  cachedMobile = cachedCoarse || window.innerWidth < 900;
+  cachedNarrow = window.innerWidth <= 520;
+}
 
 function isMobileViewport() {
-  return matchMedia('(pointer: coarse)').matches || window.innerWidth < 900;
+  return cachedMobile;
 }
 
 function defaultFontSize() {
-  return matchMedia('(max-width: 520px)').matches ? 11 : 13;
+  return cachedNarrow ? 11 : 13;
 }
 
 function cellWidth(size) {
+  if (cellWidthStore) return cellWidthStore.get(size);
   measureCtx.font = size + 'px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
   return measureCtx.measureText('W').width || size * 0.6;
 }
 
-function geometry() {
+function readStageSize() {
+  if (cachedStageW > 0 && cachedStageH > 0) return { w: cachedStageW, h: cachedStageH };
   const stage = $('stage');
-  const coarse = matchMedia('(pointer: coarse)').matches;
+  cachedStageW = stage?.clientWidth || window.innerWidth;
+  cachedStageH = stage?.clientHeight || window.innerHeight;
+  return { w: cachedStageW, h: cachedStageH };
+}
+
+function invalidateStageMetrics() {
+  cachedStageW = 0;
+  cachedStageH = 0;
+  cachedScreenKey = '';
+  transformGuard?.reset();
+}
+
+function geometry() {
+  const coarse = cachedCoarse;
   const padX = coarse ? 8 : 16;
   const padY = coarse ? 6 : 16;
-  const inner = Math.max(1, (stage?.clientWidth || window.innerWidth) - padX);
-  const rawH = Math.max(1, (stage?.clientHeight || window.innerHeight) - padY);
+  const st = readStageSize();
+  const inner = Math.max(1, st.w - padX);
+  const rawH = Math.max(1, st.h - padY);
 
   const kbOpen = !!(window.srvViewport && window.srvViewport.isKeyboardOpen());
   if (!kbOpen && rawH > 120) {
@@ -51,22 +88,44 @@ function geometry() {
 }
 
 function isWideExternalSession(entry = termPool.get(active)) {
-  if (!entry || !entry.term || !isMobileViewport()) return false;
+  if (!entry || !entry.term || !cachedMobile) return false;
   if (widthMode) return false;
+  if (entry.externalSize) return true;
   const g = geometry();
-  return entry.externalSize || entry.term.cols > g.cols + 8;
+  return entry.term.cols > g.cols + 8;
+}
+
+function readScreenDims(entry) {
+  const t = entry?.term;
+  if (!t) return null;
+  const fz = t.options.fontSize || font;
+  const key = entry.id + ':' + t.cols + 'x' + t.rows + '@' + fz;
+  if (key === cachedScreenKey && cachedScreenW > 1 && cachedScreenH > 1) {
+    return { screenW: cachedScreenW, screenH: cachedScreenH };
+  }
+  const screen = $('terminal')?.querySelector('.xterm-screen');
+  if (!screen) return null;
+  const w = screen.offsetWidth;
+  const h = screen.offsetHeight;
+  if (w > 1 && h > 1) {
+    cachedScreenKey = key;
+    cachedScreenW = w;
+    cachedScreenH = h;
+    return { screenW: w, screenH: h };
+  }
+  return null;
 }
 
 function computeWideMetrics(entry) {
-  const stage = $('stage');
-  const screen = $('terminal')?.querySelector('.xterm-screen');
-  if (!entry || !stage || !screen) return null;
-  const padX = matchMedia('(pointer: coarse)').matches ? 8 : 16;
-  const padY = matchMedia('(pointer: coarse)').matches ? 6 : 16;
-  const viewW = Math.max(1, stage.clientWidth - padX);
-  const viewH = Math.max(1, stage.clientHeight - padY);
-  const screenW = Math.max(1, screen.offsetWidth);
-  const screenH = Math.max(1, screen.offsetHeight);
+  if (!entry) return null;
+  const dims = readScreenDims(entry);
+  if (!dims) return null;
+  const padX = cachedCoarse ? 8 : 16;
+  const padY = cachedCoarse ? 6 : 16;
+  const st = readStageSize();
+  const viewW = Math.max(1, st.w - padX);
+  const viewH = Math.max(1, st.h - padY);
+  const { screenW, screenH } = dims;
   const fitScale = Math.min(1, viewW / screenW);
   const readableScale = Math.min(1, Math.max(fitScale, 9.5 / Math.max(5, entry.term.options.fontSize || font)));
 
@@ -79,27 +138,60 @@ function computeWideMetrics(entry) {
     scale = readableScale;
   }
 
+  const contentH = activeContentBottomPx(entry, screenH);
   const maxPanX = Math.max(0, Math.ceil(screenW * scale - viewW));
-  const maxPanY = Math.max(0, Math.ceil(screenH * scale - viewH));
-  return { viewW, viewH, screenW, screenH, fitScale, readableScale, scale, maxPanX, maxPanY };
+  const maxPanY = Math.max(0, Math.ceil(contentH * scale - viewH + 8));
+  return { viewW, viewH, screenW, screenH, contentH, fitScale, readableScale, scale, maxPanX, maxPanY };
 }
 
 function updateWideBar(entry = termPool.get(active)) {
   const bar = $('wide-bar');
   if (!bar) return;
   const show = appMode === 'terminal' && view === 'terminal' && !!active && isWideExternalSession(entry);
+  const cols = (show && entry?.term) ? entry.term.cols : 0;
+  const rows = (show && entry?.term) ? entry.term.rows : 0;
+  const isFit = !!(show && entry && entry.wideZoomMode === 'fit' && !entry.customScale);
+  if (transformGuard && !transformGuard.shouldUpdateWideBar(show, cols, rows, isFit)) return;
   bar.hidden = !show;
-  if (!show || !entry?.term) return;
-  $('wide-size').textContent = 'PC ' + entry.term.cols + '×' + entry.term.rows;
+  if (!show) return;
+  $('wide-size').textContent = 'PC ' + cols + '×' + rows;
   const zoomBtn = $('wide-zoom');
-  const isFit = entry.wideZoomMode === 'fit' && !entry.customScale;
   zoomBtn.textContent = isFit ? 'Readable' : 'Fit width';
   zoomBtn.setAttribute('aria-pressed', String(isFit));
 }
 
+function activeContentBottomPx(entry, screenH) {
+  const t = entry?.term;
+  if (!t || !t.rows || screenH <= 0) return screenH;
+  const buf = t.buffer?.active;
+  if (!buf) return screenH;
+  const rows = t.rows;
+  let lastActiveRow;
+  if (window.SrvPerf) {
+    if (!entry._reusableCell && typeof buf.getNullCell === 'function') {
+      entry._reusableCell = buf.getNullCell();
+    }
+    lastActiveRow = window.SrvPerf.scanActiveContentBottomRow(buf, rows, entry._reusableCell);
+  } else {
+    const atLiveBottom = (buf.baseY - buf.viewportY) <= 1;
+    const topRow = typeof buf.viewportY === 'number' ? buf.viewportY : (buf.baseY || 0);
+    lastActiveRow = atLiveBottom ? clamp(buf.cursorY || 0, 0, rows - 1) : 0;
+    for (let r = rows - 1; r > lastActiveRow; r--) {
+      const line = buf.getLine(topRow + r);
+      if (line && line.translateToString(true).trim().length > 0) {
+        lastActiveRow = r;
+        break;
+      }
+    }
+  }
+  const rowH = screenH / Math.max(1, rows);
+  return Math.min(screenH, Math.ceil((lastActiveRow + 2.0) * rowH));
+}
+
 function applyTerminalTransform(entry = termPool.get(active)) {
   const termEl = $('terminal');
-  if (!termEl || !entry || !entry.term || $('terminal-view').hidden) {
+  const tv = $('terminal-view');
+  if (!termEl || !entry || !entry.term || tv?.hidden) {
     updateWideBar(entry);
     return;
   }
@@ -109,13 +201,34 @@ function applyTerminalTransform(entry = termPool.get(active)) {
   if (!wide) {
     entry.panX = 0;
     entry.panY = 0;
-    const screen = termEl.querySelector('.xterm-screen');
-    const width = screen?.offsetWidth;
+    const dims = readScreenDims(entry);
     const g = geometry();
-    termEl.style.transform = (width && widthMode)
-      ? 'scaleX(' + Math.min(1, g.inner / width) + ')'
+    const nextTransform = (dims && widthMode)
+      ? 'scaleX(' + Math.min(1, g.inner / dims.screenW) + ')'
       : '';
+    if (!transformGuard || transformGuard.shouldApplyTransform(nextTransform)) {
+      termEl.style.transform = nextTransform;
+    }
+    if (tv && dims && dims.screenH > 0) {
+      const kbOpen = !!(window.srvViewport && window.srvViewport.isKeyboardOpen());
+      const st = readStageSize();
+      const maxScroll = Math.max(0, dims.screenH - st.h + 8);
+      if (maxScroll <= 0) {
+        if (tv.scrollTop !== 0) tv.scrollTop = 0;
+      } else if (kbOpen || entry.followBottom !== false) {
+        const activeBottom = activeContentBottomPx(entry, dims.screenH);
+        const want = clamp(Math.ceil(activeBottom - st.h + 14), 0, maxScroll);
+        if (Math.abs(tv.scrollTop - want) > 1) tv.scrollTop = want;
+      }
+    }
     return;
+  }
+
+  // Wide external PC sessions pan strictly via CSS transform; NEVER allow #terminal-view
+  // scrollTop/scrollLeft to stack a second offset on top (which pushed content into black void).
+  if (tv) {
+    if (tv.scrollTop !== 0) tv.scrollTop = 0;
+    if (tv.scrollLeft !== 0) tv.scrollLeft = 0;
   }
 
   const m = computeWideMetrics(entry);
@@ -127,7 +240,31 @@ function applyTerminalTransform(entry = termPool.get(active)) {
   entry.overshootX = 0;
   entry.rawOvershootX = 0;
   entry.panY = clamp(entry.panY || 0, 0, m.maxPanY);
-  termEl.style.transform = `translate3d(${-Math.round(entry.panX)}px, ${-Math.round(entry.panY)}px, 0) scale(${m.scale.toFixed(4)})`;
+  if (!transformGuard || transformGuard.shouldApplyWideNums(entry.panX, entry.panY, m.scale)) {
+    termEl.style.transform = `translate3d(${-Math.round(entry.panX)}px, ${-Math.round(entry.panY)}px, 0) scale(${m.scale.toFixed(4)})`;
+  }
+}
+
+function syncKeyboardTerminalView() {
+  const entry = termPool.get(active);
+  if (!entry || !entry.term || $('terminal-view')?.hidden) return;
+  const kbOpen = !!(window.srvViewport && window.srvViewport.isKeyboardOpen());
+  if (kbOpen) {
+    if (!(window.visualViewport && window.visualViewport.scale > 1.02) && (window.scrollY || window.scrollX)) {
+      window.scrollTo(0, 0);
+    }
+    entry.followBottom = true;
+    // Reset horizontal pan to left margin where TUI prompts live if user was way out in blank cols.
+    if (isWideExternalSession(entry)) {
+      const m = computeWideMetrics(entry);
+      if (m && (entry.panX || 0) > m.viewW * 0.5) {
+        const buf = entry.term.buffer?.active;
+        const curPx = buf ? (buf.cursorX || 0) * (m.screenW / Math.max(1, entry.term.cols)) * m.scale : 0;
+        if (curPx < m.viewW * 0.9) entry.panX = 0;
+      }
+    }
+  }
+  applyTerminalTransform(entry);
 }
 
 let wideOvershootSpring = null;
@@ -225,12 +362,7 @@ function scheduleSize(force = false) {
   const coarse = matchMedia('(pointer: coarse)').matches;
 
   if (kbOpen && coarse && force !== 'takeover' && force !== 'explicit') {
-    if (entry && isWideExternalSession(entry)) {
-      entry.followBottom = true;
-      applyTerminalTransform(entry);
-    }
-    const tv = $('terminal-view');
-    if (tv) tv.scrollTop = tv.scrollHeight;
+    syncKeyboardTerminalView();
     return;
   }
 
@@ -374,7 +506,21 @@ function installGeometry() {
   const savedFont = prefs('font', null);
   font = clamp(Number(savedFont ?? defaultFontSize()) || defaultFontSize(), 5, 20);
   $('width-mode').value = String(widthMode);
-  new ResizeObserver(() => scheduleSize(false)).observe($('stage'));
+  window.srvSyncKeyboardView = syncKeyboardTerminalView;
+  window.srvInvalidateStageMetrics = invalidateStageMetrics;
+  window.addEventListener('resize', () => { refreshViewportFlags(); invalidateStageMetrics(); }, { passive: true });
+  new ResizeObserver(entries => {
+    const cr = entries && entries[0] && entries[0].contentRect;
+    if (cr && cr.width > 0 && cr.height > 0) {
+      cachedStageW = Math.round(cr.width);
+      cachedStageH = Math.round(cr.height);
+    } else {
+      cachedStageW = 0;
+      cachedStageH = 0;
+    }
+    transformGuard?.reset();
+    scheduleSize(false);
+  }).observe($('stage'));
 
   $('wide-zoom').onclick = () => {
     const entry = termPool.get(active);
@@ -388,7 +534,8 @@ function installGeometry() {
   };
 
   $('wide-reader').onclick = () => {
-    setView('reader');
+    if (typeof openCopyOverlay === 'function') openCopyOverlay();
+    else setView('reader');
   };
 
   $('wide-takeover').onclick = () => {

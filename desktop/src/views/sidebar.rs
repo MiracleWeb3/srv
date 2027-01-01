@@ -72,9 +72,11 @@ pub enum SidebarAction {
     },
     EndSidebarSweep,
     ToggleGroupByPrefix,
+    ToggleSharedFilter,
     TogglePrefixFolder(String),
     KillPrefixGroup(Vec<String>),
     ClosePrefixGroupTabs(Vec<String>),
+    OpenSessionShare(SessionInfo, Point<Pixels>),
     NewSession,
     ToggleSection(SidebarSection),
     ReorderSection {
@@ -144,6 +146,7 @@ pub struct SidebarProps<'a> {
     pub armed_kill_id: Option<&'a str>,
     pub selected_sessions: &'a BTreeSet<String>,
     pub group_by_prefix: bool,
+    pub shared_only_filter: bool,
     pub collapsed_prefix_groups: &'a HashSet<String>,
 }
 
@@ -169,6 +172,10 @@ pub fn session_prefix_key(title: &str) -> Option<String> {
 #[derive(Debug)]
 pub enum SessionListEntry<'a> {
     Single(&'a SessionInfo),
+    TreeBranch {
+        parent: &'a SessionInfo,
+        children: Vec<(&'a SessionInfo, usize)>,
+    },
     PrefixGroup {
         key: String,
         label: String,
@@ -176,20 +183,67 @@ pub enum SessionListEntry<'a> {
     },
 }
 
-/// Group personal sessions sharing a prefix (e.g. `rr_mem`, `rr_view` -> `rr_* (2)`) whenever
-/// `enable_groups` is true and at least 2 sessions share the exact same prefix key.
+/// Group personal sessions into live parent→child trees first (nesting spawned children directly
+/// under their active parent), then group remaining top-level sessions sharing a prefix (e.g.
+/// `rr_mem`, `rr_view` -> `rr_* (2)`) whenever `enable_groups` is true.
 pub fn group_personal_sessions<'a>(
     sessions: &'a [SessionInfo],
     enable_groups: bool,
 ) -> Vec<SessionListEntry<'a>> {
-    if !enable_groups || sessions.len() < 2 {
-        return sessions.iter().map(SessionListEntry::Single).collect();
+    if sessions.is_empty() {
+        return Vec::new();
     }
+
+    let id_set: HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+    let mut children_by_parent: HashMap<&str, Vec<&'a SessionInfo>> = HashMap::new();
+    let mut is_child: HashSet<&str> = HashSet::new();
+    for s in sessions {
+        let p = s.parent_session.trim();
+        if !p.is_empty() && p != s.id && id_set.contains(p) {
+            children_by_parent.entry(p).or_default().push(s);
+            is_child.insert(s.id.as_str());
+        }
+    }
+
+    fn collect_descendants<'a>(
+        pid: &str,
+        depth: usize,
+        map: &HashMap<&str, Vec<&'a SessionInfo>>,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<(&'a SessionInfo, usize)>,
+    ) {
+        if depth > 2 {
+            return;
+        }
+        if let Some(kids) = map.get(pid) {
+            for &k in kids {
+                if visited.insert(k.id.clone()) {
+                    out.push((k, depth));
+                    collect_descendants(&k.id, depth + 1, map, visited, out);
+                }
+            }
+        }
+    }
+
+    // Collect top-level sessions (roots with no live parent in this list)
+    let roots: Vec<&'a SessionInfo> = sessions
+        .iter()
+        .filter(|s| !is_child.contains(s.id.as_str()))
+        .collect();
+
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let keys: Vec<Option<String>> = sessions
+    let root_keys: Vec<Option<String>> = roots
         .iter()
         .map(|s| {
-            let k = session_prefix_key(&s.display_title());
+            // Parents with active children render as TreeBranch rather than collapsing into a prefix folder
+            if children_by_parent.contains_key(s.id.as_str()) {
+                return None;
+            }
+            let k = if enable_groups {
+                session_prefix_key(&s.display_title())
+            } else {
+                None
+            };
             if let Some(ref key) = k {
                 *counts.entry(key.clone()).or_insert(0) += 1;
             }
@@ -197,26 +251,40 @@ pub fn group_personal_sessions<'a>(
         })
         .collect();
 
-    let mut emitted: HashSet<String> = HashSet::new();
-    let mut out = Vec::with_capacity(sessions.len());
-    for (idx, s) in sessions.iter().enumerate() {
-        if let Some(ref key) = keys[idx] {
-            if counts.get(key).copied().unwrap_or(0) >= 2 {
-                if emitted.insert(key.clone()) {
-                    let members: Vec<&SessionInfo> = sessions
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, m)| {
-                            (keys[j].as_deref() == Some(key.as_str())).then_some(m)
-                        })
-                        .collect();
-                    out.push(SessionListEntry::PrefixGroup {
-                        label: format!("{key}*"),
-                        key: key.clone(),
-                        sessions: members,
-                    });
+    let mut emitted_prefix: HashSet<String> = HashSet::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(roots.len());
+
+    for (idx, &s) in roots.iter().enumerate() {
+        if children_by_parent.contains_key(s.id.as_str()) {
+            visited.insert(s.id.clone());
+            let mut kids = Vec::new();
+            collect_descendants(&s.id, 1, &children_by_parent, &mut visited, &mut kids);
+            out.push(SessionListEntry::TreeBranch {
+                parent: s,
+                children: kids,
+            });
+            continue;
+        }
+        if enable_groups {
+            if let Some(ref key) = root_keys[idx] {
+                if counts.get(key).copied().unwrap_or(0) >= 2 {
+                    if emitted_prefix.insert(key.clone()) {
+                        let members: Vec<&SessionInfo> = roots
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(j, &m)| {
+                                (root_keys[j].as_deref() == Some(key.as_str())).then_some(m)
+                            })
+                            .collect();
+                        out.push(SessionListEntry::PrefixGroup {
+                            label: format!("{key}*"),
+                            key: key.clone(),
+                            sessions: members,
+                        });
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         out.push(SessionListEntry::Single(s));
@@ -224,8 +292,8 @@ pub fn group_personal_sessions<'a>(
     out
 }
 
-/// Visible top-to-bottom order of personal session IDs (respecting prefix grouping & collapsed
-/// folders) so `Shift+Click` range selection always matches what the user sees on screen.
+/// Visible top-to-bottom order of personal session IDs (respecting parent→child trees, prefix
+/// grouping & collapsed folders) so `Shift+Click` range selection always matches screen order.
 pub fn visible_personal_session_ids(
     sessions: &[SessionInfo],
     enable_groups: bool,
@@ -235,6 +303,12 @@ pub fn visible_personal_session_ids(
     for entry in group_personal_sessions(sessions, enable_groups) {
         match entry {
             SessionListEntry::Single(s) => ids.push(s.id.clone()),
+            SessionListEntry::TreeBranch { parent, children } => {
+                ids.push(parent.id.clone());
+                for (c, _) in children {
+                    ids.push(c.id.clone());
+                }
+            }
             SessionListEntry::PrefixGroup { key, sessions, .. } => {
                 if !collapsed_groups.contains(&key) {
                     for s in sessions {
@@ -274,7 +348,7 @@ pub fn all_prefix_groups(sessions: &[SessionInfo]) -> Vec<(String, Vec<String>)>
             SessionListEntry::PrefixGroup {
                 label, sessions, ..
             } => Some((label, sessions.into_iter().map(|s| s.id.clone()).collect())),
-            SessionListEntry::Single(_) => None,
+            SessionListEntry::Single(_) | SessionListEntry::TreeBranch { .. } => None,
         })
         .collect()
 }
@@ -633,13 +707,88 @@ pub fn render_sidebar(
                 let act_reord = on_action.clone();
                 let act_team_tog = on_action.clone();
                 let act_team_reord = on_action.clone();
-                let has_prefix_groups = !all_prefix_groups(&personal).is_empty();
-                let personal_entries = group_personal_sessions(&personal, props.group_by_prefix);
-                let selected_visible_count = personal
+                let shared_count = personal
+                    .iter()
+                    .filter(|s| !s.shared_with.is_empty())
+                    .count();
+                let filter_shared = props.shared_only_filter && shared_count > 0;
+                let displayed_personal: Vec<SessionInfo> = if filter_shared {
+                    personal
+                        .iter()
+                        .filter(|s| !s.shared_with.is_empty())
+                        .cloned()
+                        .collect()
+                } else {
+                    personal.clone()
+                };
+                let has_prefix_groups = !all_prefix_groups(&displayed_personal).is_empty();
+                let personal_entries =
+                    group_personal_sessions(&displayed_personal, props.group_by_prefix);
+                let selected_visible_count = displayed_personal
                     .iter()
                     .filter(|s| props.selected_sessions.contains(&s.id))
                     .count();
                 let mut sess_hdr_actions: Vec<AnyElement> = Vec::new();
+                if shared_count > 0 {
+                    let act_sh_flt = on_action.clone();
+                    let tip_text = if filter_shared {
+                        format!("Showing {shared_count} shared — click to show all sessions")
+                    } else {
+                        format!("Filter {shared_count} shared session(s)")
+                    };
+                    sess_hdr_actions.push(
+                        div()
+                            .id("sb-filter-shared")
+                            .h(theme::s(18.0))
+                            .px(theme::s(5.0))
+                            .rounded(theme::s(4.5))
+                            .bg(if filter_shared {
+                                theme::accent_tint()
+                            } else {
+                                theme::bg_elevated()
+                            })
+                            .border_1()
+                            .border_color(if filter_shared {
+                                theme::accent()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .hover(|s| s.border_color(theme::accent_link()))
+                            .active(|s| s.opacity(0.76))
+                            .tooltip(tooltip::tip(tip_text, None))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s(3.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                act_sh_flt(SidebarAction::ToggleSharedFilter, w, cx);
+                            })
+                            .child(icons::icon(
+                                icons::PERSON,
+                                10.5,
+                                if filter_shared {
+                                    theme::accent_link()
+                                } else {
+                                    theme::ink_secondary()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(9.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if filter_shared {
+                                        theme::accent_link()
+                                    } else {
+                                        theme::ink_secondary()
+                                    })
+                                    .child(SharedString::from(shared_count.to_string())),
+                            )
+                            .into_any_element(),
+                    );
+                }
                 if has_prefix_groups {
                     let act_grp_tog = on_action.clone();
                     sess_hdr_actions.push(
@@ -755,6 +904,72 @@ pub fn render_sidebar(
                                             on_action.clone(),
                                         )
                                         .into_any_element()
+                                    }
+                                    SessionListEntry::TreeBranch { parent, children } => {
+                                        let p_act =
+                                            props.active_session_id == Some(parent.id.as_str());
+                                        let p_split = !p_act
+                                            && props
+                                                .split_session_ids
+                                                .iter()
+                                                .any(|id| id == &parent.id);
+                                        let p_sel = props.selected_sessions.contains(&parent.id);
+                                        let p_armed =
+                                            props.armed_kill_id == Some(parent.id.as_str());
+                                        let p_status = props
+                                            .session_statuses
+                                            .get(&parent.id)
+                                            .copied()
+                                            .unwrap_or_else(|| fallback_session_status(parent));
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(theme::s(1.0))
+                                            .child(render_session_row(
+                                                props.active_server,
+                                                parent,
+                                                p_act,
+                                                p_split,
+                                                p_sel,
+                                                p_armed,
+                                                8.0,
+                                                props.session_hover,
+                                                p_status,
+                                                on_action.clone(),
+                                            ))
+                                            .children(children.into_iter().map(|(c, depth)| {
+                                                let c_act = props.active_session_id
+                                                    == Some(c.id.as_str());
+                                                let c_split = !c_act
+                                                    && props
+                                                        .split_session_ids
+                                                        .iter()
+                                                        .any(|id| id == &c.id);
+                                                let c_sel = props.selected_sessions.contains(&c.id);
+                                                let c_armed =
+                                                    props.armed_kill_id == Some(c.id.as_str());
+                                                let c_status = props
+                                                    .session_statuses
+                                                    .get(&c.id)
+                                                    .copied()
+                                                    .unwrap_or_else(|| fallback_session_status(c));
+                                                let indent = 8.0 + (depth.min(2) as f32) * 14.0;
+                                                render_session_row(
+                                                    props.active_server,
+                                                    c,
+                                                    c_act,
+                                                    c_split,
+                                                    c_sel,
+                                                    c_armed,
+                                                    indent,
+                                                    props.session_hover,
+                                                    c_status,
+                                                    on_action.clone(),
+                                                )
+                                            }))
+                                            .into_any_element()
                                     }
                                     SessionListEntry::PrefixGroup {
                                         key,
@@ -2343,8 +2558,10 @@ fn rotated_chevron(
 fn fallback_session_status(s: &SessionInfo) -> SessionLiveStatus {
     if s.exited {
         SessionLiveStatus::Exited
-    } else if s.waiting {
+    } else if s.waiting || matches!(s.last_event_kind.as_str(), "question" | "approval_needed") {
         SessionLiveStatus::Waiting
+    } else if matches!(s.last_event_kind.as_str(), "error" | "stalled") {
+        SessionLiveStatus::Stalled
     } else {
         SessionLiveStatus::Idle { idle_mins: 0 }
     }
@@ -2378,28 +2595,14 @@ fn render_session_row(
     let cur_name = s.name.clone();
     let id_close = s.id.clone();
     let sess_ctx = s.clone();
+    let sess_share = s.clone();
     let title = s.display_title();
     let drag_title = title.clone();
     let drag_host = server_host.to_string();
     let drop_host = server_host.to_string();
-    let sub = if !s.shared_with.is_empty() {
-        let who = if s.shared_with.len() == 1 {
-            let e = &s.shared_with[0];
-            if e.read_only {
-                format!("{} (RO)", e.grant_id)
-            } else {
-                e.grant_id.clone()
-            }
-        } else {
-            format!("{} workers", s.shared_with.len())
-        };
-        format!("{} · {} · shared: {who}", s.agent, s.short_dir())
-    } else if s.shared {
-        let tag = if s.read_only { "shared RO" } else { "shared" };
-        format!("{} · {} · {tag}", s.agent, s.short_dir())
-    } else {
-        format!("{} · {}", s.agent, s.short_dir())
-    };
+    // Keep subtitle crisp (`agent · folder`) — share status lives in its own non-truncating badge pill.
+    let sub = format!("{} · {}", s.agent, s.short_dir());
+    let share_badge = format_session_share_badge(s);
     let hover_entering = session_hover.entering(&s.id);
     let hover_leaving = session_hover.leaving(&s.id);
     let show_actions = hover_entering.is_some() || is_armed;
@@ -2424,9 +2627,11 @@ fn render_session_row(
     let act_mid = on_action.clone();
     let act_move = on_action.clone();
     let act_arm_sw = on_action.clone();
+    let act_share = on_action.clone();
     let act_cls = on_action;
     let sid_ren_btn = SharedString::from(format!("srow-ren-{}", s.id));
     let sid_cls_btn = SharedString::from(format!("srow-cls-{}", s.id));
+    let sid_share_btn = SharedString::from(format!("srow-share-{}", s.id));
     let sid_act_anim = s.id.clone();
 
     div()
@@ -2467,6 +2672,18 @@ fn render_session_row(
         })
         .when(!is_selected && is_split_partner, |el| {
             el.child(ui::left_accent_pill(theme::accent(), theme::s(6.0)))
+        })
+        .when(pad_left > 14.0 && !s.parent_session.is_empty(), |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(theme::s((pad_left - 10.0).max(6.0)))
+                    .top(theme::s(4.0))
+                    .bottom(theme::s(4.0))
+                    .w(px(1.5))
+                    .rounded_full()
+                    .bg(theme::border_subtle()),
+            )
         })
         .drag_over::<DragSession>(|s, _, _, _| {
             s.border_t_2()
@@ -2647,6 +2864,115 @@ fn render_session_row(
                         .child(SharedString::from(sub)),
                 ),
         )
+        .when_some(share_badge.filter(|_| !show_actions), |row_el, sb| {
+            let (bg, border, fg) = if sb.all_read_only {
+                (theme::waiting_tint(), theme::waiting(), theme::waiting())
+            } else {
+                (theme::accent_tint(), theme::accent(), theme::accent_link())
+            };
+            let clickable = sb.owner_manageable;
+            let badge_el = div()
+                .id(sid_share_btn)
+                .flex_shrink_0()
+                .px(theme::s(4.5))
+                .py(px(1.5))
+                .rounded(theme::s(4.5))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .tooltip(tooltip::tip(sb.tooltip, None))
+                .flex()
+                .items_center()
+                .gap(theme::s(3.0))
+                .when(clickable, |el| {
+                    let s_click = sess_share.clone();
+                    let a_click = act_share.clone();
+                    el.cursor_pointer()
+                        .hover(|s| s.opacity(0.88))
+                        .active(|s| s.opacity(0.72))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |ev, w, cx| {
+                            cx.stop_propagation();
+                            a_click(
+                                SidebarAction::OpenSessionShare(s_click.clone(), ev.position()),
+                                w,
+                                cx,
+                            );
+                        })
+                })
+                .child(icons::icon(
+                    if sb.all_read_only {
+                        icons::EYE
+                    } else {
+                        icons::PERSON
+                    },
+                    10.0,
+                    fg,
+                ))
+                .child(
+                    div()
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(9.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(SharedString::from(sb.label)),
+                );
+            row_el.child(badge_el)
+        })
+        .when(!show_actions && s.unread_child_events > 0, |row_el| {
+            row_el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(theme::s(4.5))
+                    .py(px(1.0))
+                    .rounded(theme::s(4.0))
+                    .bg(theme::accent_tint())
+                    .border_1()
+                    .border_color(theme::accent_link())
+                    .font_family(theme::mono_font_family())
+                    .text_size(theme::st(9.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::accent_link())
+                    .child(SharedString::from(format!("+{}", s.unread_child_events))),
+            )
+        })
+        .when(!show_actions && !s.last_event_kind.is_empty(), |row_el| {
+            let badge: Option<(&'static str, gpui::Rgba, gpui::Rgba)> =
+                match s.last_event_kind.as_str() {
+                    "question" => Some(("?", theme::waiting_tint(), theme::waiting())),
+                    "approval_needed" => Some(("!", theme::waiting_tint(), theme::waiting())),
+                    "error" => Some(("×", theme::danger_tint(), theme::danger())),
+                    "stalled" => Some(("⏳", theme::danger_tint(), theme::danger())),
+                    "turn_done" if !matches!(live_status, SessionLiveStatus::Working) => Some((
+                        "✓",
+                        gpui::Rgba {
+                            a: 0.14,
+                            ..theme::ready()
+                        },
+                        theme::ready(),
+                    )),
+                    _ => None,
+                };
+            if let Some((glyph, bg_col, fg_col)) = badge {
+                row_el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(theme::s(4.5))
+                        .py(px(1.0))
+                        .rounded(theme::s(4.0))
+                        .bg(bg_col)
+                        .border_1()
+                        .border_color(fg_col)
+                        .font_family(theme::mono_font_family())
+                        .text_size(theme::st(9.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(fg_col)
+                        .child(glyph),
+                )
+            } else {
+                row_el
+            }
+        })
         .when(!show_actions, |row_el| match live_status {
             SessionLiveStatus::Working => row_el.child(
                 div()
@@ -2841,6 +3167,59 @@ fn render_session_row(
         })
 }
 
+pub(crate) struct SessionShareBadge {
+    pub label: String,
+    pub tooltip: String,
+    pub all_read_only: bool,
+    pub owner_manageable: bool,
+}
+
+/// Formats a compact, non-truncating share pill for sidebar rows so owners immediately see
+/// which sessions are shared (and can click the pill to open the Share Popover).
+pub(crate) fn format_session_share_badge(s: &SessionInfo) -> Option<SessionShareBadge> {
+    if !s.shared_with.is_empty() {
+        let all_ro = s.shared_with.iter().all(|e| e.read_only);
+        let label = if s.shared_with.len() == 1 {
+            let gid = s.shared_with[0].grant_id.trim();
+            if !gid.is_empty() && gid.chars().count() <= 7 {
+                gid.to_string()
+            } else {
+                "1".to_string()
+            }
+        } else {
+            s.shared_with.len().to_string()
+        };
+        let details = s
+            .shared_with
+            .iter()
+            .map(|e| {
+                let mode = if e.read_only { "View Only" } else { "Full" };
+                format!("@{} ({mode})", e.grant_id)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(SessionShareBadge {
+            label,
+            tooltip: format!("Shared with {details} — click to manage"),
+            all_read_only: all_ro,
+            owner_manageable: true,
+        });
+    }
+    if s.shared {
+        return Some(SessionShareBadge {
+            label: if s.read_only { "RO" } else { "Shared" }.into(),
+            tooltip: if s.read_only {
+                "Shared with you (View Only)".into()
+            } else {
+                "Shared with you (Full Control)".into()
+            },
+            all_read_only: s.read_only,
+            owner_manageable: false,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{px, TextLayout};
@@ -3006,5 +3385,112 @@ mod tests {
         collapsed.insert("rr_".to_string());
         let visible = visible_personal_session_ids(&sessions, true, &collapsed);
         assert_eq!(visible, vec!["1", "2", "7", "8", "9"]);
+    }
+
+    #[test]
+    fn parent_child_tree_nests_children_under_live_parent_and_preserves_order() {
+        use super::*;
+        use crate::client::SessionInfo;
+        let p = SessionInfo {
+            id: "parent-1".into(),
+            name: "lead-claude".into(),
+            agent: "claude".into(),
+            dir: "/root/srv".into(),
+            unread_child_events: 1,
+            ..Default::default()
+        };
+        let c1 = SessionInfo {
+            id: "child-1".into(),
+            name: "agy-audit".into(),
+            agent: "agy".into(),
+            dir: "/root/srv".into(),
+            parent_session: "parent-1".into(),
+            last_event_kind: "question".into(),
+            ..Default::default()
+        };
+        let gc1 = SessionInfo {
+            id: "grand-1".into(),
+            name: "sub-shell".into(),
+            agent: "shell".into(),
+            dir: "/root/srv".into(),
+            parent_session: "child-1".into(),
+            ..Default::default()
+        };
+        let orphan = SessionInfo {
+            id: "solo-1".into(),
+            name: "standalone".into(),
+            agent: "agy".into(),
+            dir: "/root/srv".into(),
+            parent_session: "missing-parent".into(),
+            ..Default::default()
+        };
+        let list = vec![p, orphan, c1, gc1];
+        let entries = group_personal_sessions(&list, true);
+        assert_eq!(entries.len(), 2);
+        match &entries[0] {
+            SessionListEntry::TreeBranch { parent, children } => {
+                assert_eq!(parent.id, "parent-1");
+                assert_eq!(children.len(), 2);
+                assert_eq!(children[0].0.id, "child-1");
+                assert_eq!(children[0].1, 1);
+                assert_eq!(children[1].0.id, "grand-1");
+                assert_eq!(children[1].1, 2);
+            }
+            other => panic!("expected TreeBranch, got {other:?}"),
+        }
+        assert!(matches!(entries[1], SessionListEntry::Single(s) if s.id == "solo-1"));
+        let vis = visible_personal_session_ids(&list, true, &HashSet::new());
+        assert_eq!(vis, vec!["parent-1", "child-1", "grand-1", "solo-1"]);
+    }
+
+    #[test]
+    fn share_badge_formats_owner_and_incoming_states_without_truncation() {
+        use super::*;
+        use crate::client::{SessionInfo, SessionShareEntry};
+        let base = SessionInfo {
+            id: "s1".into(),
+            name: "rr_win".into(),
+            agent: "agy".into(),
+            dir: "/tmp/rr_win".into(),
+            ..Default::default()
+        };
+        assert!(format_session_share_badge(&base).is_none());
+
+        let mut one_full = base.clone();
+        one_full.shared = true;
+        one_full.shared_with = vec![SessionShareEntry {
+            grant_id: "hydro".into(),
+            read_only: false,
+        }];
+        let b1 = format_session_share_badge(&one_full).expect("one_full badge");
+        assert_eq!(b1.label, "hydro");
+        assert!(!b1.all_read_only);
+        assert!(b1.owner_manageable);
+        assert!(b1.tooltip.contains("@hydro (Full)"));
+
+        let mut two_ro = base.clone();
+        two_ro.shared = true;
+        two_ro.shared_with = vec![
+            SessionShareEntry {
+                grant_id: "hydro".into(),
+                read_only: true,
+            },
+            SessionShareEntry {
+                grant_id: "pornaldo".into(),
+                read_only: true,
+            },
+        ];
+        let b2 = format_session_share_badge(&two_ro).expect("two_ro badge");
+        assert_eq!(b2.label, "2");
+        assert!(b2.all_read_only);
+        assert!(b2.owner_manageable);
+
+        let mut incoming = base;
+        incoming.shared = true;
+        incoming.read_only = true;
+        let b3 = format_session_share_badge(&incoming).expect("incoming badge");
+        assert_eq!(b3.label, "RO");
+        assert!(b3.all_read_only);
+        assert!(!b3.owner_manageable);
     }
 }

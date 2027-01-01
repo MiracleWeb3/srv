@@ -87,7 +87,11 @@ function rawInput(text) {
 }
 
 function sendSlash(text) {
-  if (!rawInput(text + '\r')) return;
+  if (!rawInput(text)) return;
+  const targetId = active;
+  setTimeout(() => {
+    if (active === targetId && !ended()) rawInput('\r');
+  }, 90);
   modelMenu = false;
   $('draft').value = '';
   if (active) {

@@ -3,11 +3,19 @@
 const $ = id => document.getElementById(id);
 const base = new URL('./', location.href);
 const store = name => 'srv:' + base.pathname + ':' + name;
+const prefsCache = window.SrvPerf ? window.SrvPerf.createPrefsCache(localStorage, store) : null;
 const prefs = (name, fallback) => {
+  if (prefsCache) return prefsCache.get(name, fallback);
   try { return JSON.parse(localStorage.getItem(store(name))) ?? fallback; }
   catch { return fallback; }
 };
-const save = (name, value) => localStorage.setItem(store(name), JSON.stringify(value));
+const save = (name, value) => {
+  if (prefsCache) { prefsCache.set(name, value); return; }
+  localStorage.setItem(store(name), JSON.stringify(value));
+};
+if (prefsCache && typeof window !== 'undefined') {
+  window.addEventListener('storage', e => prefsCache.invalidateKey(e.key || ''));
+}
 
 const dialog = $('dialog');
 const content = $('content');
@@ -48,6 +56,13 @@ let mobileInChat = false;
 let navTransition = null; // null | 'push' | 'pop' | 'swipe'
 let navCleanup = null;
 let hubSignature = '';
+let hubGroupMode = prefs('hubGrouped', true);
+const hubGroupToggles = new Map();
+const mobilePendingCloseIds = new Set();
+let mobilePendingCloseTimer = null;
+let mobilePendingCloseBatch = [];
+let lastAssetCheckAt = 0;
+const CLIENT_ASSET_VER = document.querySelector('meta[name="srv-assets"]')?.content || '';
 let backArmed = false;
 let inPopState = false;
 let pendingSessionId = '';
@@ -326,24 +341,26 @@ const VOICE_CUE_CATEGORIES = {
 };
 
 const VOICE_CUE_POOLS = {
-  boot:          ['srv.boot', 'srv.idle.return', 'srv.session.spawn'],
+  boot:          ['srv.boot'],
   boot_night:    ['srv.boot.night', 'srv.boot'],
-  idle_return:   ['srv.idle.return', 'srv.boot', 'srv.sarcasm'],
-  spawn:         ['srv.session.spawn', 'srv.boot', 'srv.sarcasm'],
-  fleet:         ['srv.fleet.launch', 'srv.session.spawn', 'srv.sarcasm'],
-  done_quick:    ['srv.done.quick', 'task.complete', 'srv.sarcasm'],
-  completed:     ['task.complete', 'srv.done.quick', 'srv.done.marathon', 'srv.done.streak', 'srv.sarcasm'],
-  done_marathon: ['srv.done.marathon', 'task.complete', 'srv.done.streak', 'srv.sarcasm'],
-  done_streak:   ['srv.done.streak', 'task.complete', 'srv.done.marathon', 'srv.sarcasm'],
-  question:      ['input.required', 'srv.approval', 'srv.waiting.nudge', 'srv.sarcasm'],
-  approval:      ['srv.approval', 'input.required', 'srv.sarcasm'],
-  waiting_nudge: ['srv.waiting.nudge', 'input.required', 'srv.sarcasm'],
+  idle_return:   ['srv.idle.return'],
+  spawn:         ['srv.session.spawn'],
+  fleet:         ['srv.fleet.launch', 'srv.session.spawn'],
+  done_quick:    ['srv.done.quick', 'task.complete'],
+  completed:     ['task.complete', 'srv.done.quick', 'srv.done.marathon', 'srv.done.streak'],
+  done_marathon: ['srv.done.marathon', 'task.complete', 'srv.done.streak'],
+  done_streak:   ['srv.done.streak', 'srv.done.marathon', 'task.complete'],
+  question:      ['input.required', 'srv.approval', 'srv.waiting.nudge'],
+  approval:      ['srv.approval', 'input.required'],
+  waiting_nudge: ['srv.waiting.nudge'],
   quota:         ['resource.limit'],
-  error:         ['task.error', 'srv.error.streak', 'srv.sarcasm'],
-  error_streak:  ['srv.error.streak', 'task.error', 'user.spam', 'srv.sarcasm'],
-  exited:        ['srv.session.exited', 'srv.sarcasm'],
-  rage:          ['user.spam', 'srv.error.streak'],
-  update_ready:  ['srv.update.ready', 'srv.boot']
+  error:         ['task.error', 'srv.error.streak'],
+  error_streak:  ['srv.error.streak', 'task.error'],
+  exited:        ['srv.session.exited'],
+  node_offline:  ['srv.node.offline'],
+  node_online:   ['srv.node.online'],
+  rage:          ['user.spam'],
+  update_ready:  ['srv.update.ready']
 };
 
 const VOICE_GLOBAL_RECENT_LIMIT = 40;
@@ -1044,10 +1061,26 @@ function renameSessionModal(s) {
   requestAnimationFrame(() => { input.focus(); input.select(); });
 }
 
+let lastHeaderAgentKey = '';
 function renderStatus() {
   const s = current();
   const label = s ? status(s) : '';
   $('signal').className = dotClass(label);
+  const hdrAgent = $('header-agent-badge');
+  if (hdrAgent) {
+    if (s && appMode === 'terminal') {
+      const aKey = agentBrandKey(s.agent);
+      if (aKey !== lastHeaderAgentKey || hdrAgent.hidden) {
+        lastHeaderAgentKey = aKey;
+        hdrAgent.dataset.agent = aKey;
+        hdrAgent.replaceChildren(agentIcon(s.agent));
+        hdrAgent.hidden = false;
+      }
+    } else {
+      hdrAgent.hidden = true;
+      lastHeaderAgentKey = '';
+    }
+  }
   $('session-name').textContent = s
     ? title(s)
     : (appMode === 'access' ? 'Access' : appMode === 'files' ? 'Files' : appMode === 'grid' ? 'Grid' : 'Chats');
@@ -1070,7 +1103,8 @@ function renderStatus() {
     badge.hidden = !sessions.some(x => x.id !== active && x.waiting);
   }
 
-  $('sessions').title = s ? title(s) + ' · ' + label : 'Chats';
+  const agentLbl = s ? agentDisplayName(s.agent) : '';
+  $('sessions').title = s ? `${title(s)} · ${agentLbl} · ${label}` : 'Chats';
   $('sessions').setAttribute('aria-description', label);
   if (dialog.open && sheetKind === 'sessions') fillSessionSheet();
 }
@@ -1166,6 +1200,26 @@ function disconnectEvents() {
   updateSyncIndicator();
 }
 
+async function checkAssetVersion() {
+  if (authReloading || !navigator.onLine) return;
+  const now = Date.now();
+  if (now - lastAssetCheckAt < 30000) return;
+  lastAssetCheckAt = now;
+  try {
+    const res = await fetch('manifest.json', { cache: 'no-store' });
+    const srvVer = res.headers.get('x-srv-assets') || '';
+    if (!srvVer || srvVer === CLIENT_ASSET_VER) return;
+    const guardKey = 'srv_asset_reloaded_' + srvVer;
+    if (sessionStorage.getItem(guardKey)) return;
+    const onHubIdle = isMobileViewport() && !mobileInChat && appMode === 'terminal' && !dialog.open;
+    const typing = document.activeElement && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+    if (onHubIdle && !typing) {
+      sessionStorage.setItem(guardKey, '1');
+      location.reload();
+    }
+  } catch {}
+}
+
 function connectEvents() {
   if (!navigator.onLine) { disconnectEvents(); return; }
   if (eventsSocket && (eventsSocket.readyState === WebSocket.OPEN || eventsSocket.readyState === WebSocket.CONNECTING)) return;
@@ -1188,6 +1242,7 @@ function connectEvents() {
     eventsLastRxAt = Date.now();
     eventsBackoff = 500;
     updateSyncIndicator();
+    checkAssetVersion();
   };
   ws.onmessage = e => {
     if (ws !== eventsSocket) return;
@@ -1195,6 +1250,9 @@ function connectEvents() {
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
     if (msg.type === 'sessions' && Array.isArray(msg.sessions)) applySessions(msg.sessions);
+    else if (msg.type === 'child_event' && msg.session_id && msg.kind) {
+      if (typeof onChildFeedbackEvent === 'function') onChildFeedbackEvent(msg);
+    }
     else if (msg.type === 'grants' && Array.isArray(msg.grants) && isOwner()) onGrantsUpdate(msg.grants);
     else if (msg.type === 'access_requests' && isOwner() && typeof onAccessRequestsUpdate === 'function') {
       onAccessRequestsUpdate(msg.requests, msg.protected_paths);
@@ -1219,6 +1277,7 @@ if (typeof document !== 'undefined') {
     if (!document.hidden && navigator.onLine) {
       refresh().catch(() => {});
       if (!eventsSocket || eventsSocket.readyState !== WebSocket.OPEN) connectEvents();
+      checkAssetVersion();
     }
   });
 }
@@ -1234,8 +1293,12 @@ function scheduleEventsRetry() {
 // =====================================================================
 // Mobile iOS 26 Shell (Bottom Tab Bar, Chats Hub, NavigationStack & Edge Swipe)
 // =====================================================================
+const desktopWidthMQ = matchMedia('(min-width: 900px)');
+let cachedDesktopWidth = desktopWidthMQ.matches;
+desktopWidthMQ.addEventListener?.('change', e => { cachedDesktopWidth = e.matches; });
+
 function isMobileViewport() {
-  return !matchMedia('(min-width: 900px)').matches;
+  return !cachedDesktopWidth;
 }
 
 function hubRowCopy(s, stLabel) {
@@ -1250,11 +1313,86 @@ function hubRowCopy(s, stLabel) {
     }
   }
   const heading = (s.worker ? '[' + s.worker + '] ' : '') + primary;
+  const cleanDir = (dirName && dirName !== '/' && dirName.toLowerCase() !== primary.toLowerCase()) ? dirName : '';
+  const showAgent = agentName && agentName.toLowerCase() !== primary.toLowerCase();
   const subParts = [];
-  if (dirName && dirName.toLowerCase() !== primary.toLowerCase()) subParts.push(dirName);
+  if (showAgent) subParts.push(agentName);
+  if (cleanDir) subParts.push(cleanDir);
   subParts.push(stLabel);
   if (s.shared) subParts.push('Team');
-  return { heading, subtitle: subParts.join(' · ') };
+  return { heading, agentName: showAgent ? agentName : '', dir: cleanDir, state: stLabel, shared: !!s.shared, subtitle: subParts.join(' · ') };
+}
+
+function hubSessionPrefix(s) {
+  const name = ((s.name && s.name.trim()) || '').trim();
+  const m = /^([A-Za-z][A-Za-z0-9]{0,14}[_\-/:.])/.exec(name);
+  return m ? m[1] : '';
+}
+
+function renderMobileUndoBar() {
+  let bar = document.getElementById('hub-undo-bar');
+  if (!mobilePendingCloseBatch.length) {
+    if (bar) bar.remove();
+    return;
+  }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'hub-undo-bar';
+    bar.className = 'hub-undo-bar';
+    bar.setAttribute('role', 'status');
+    document.body.append(bar);
+  }
+  const n = mobilePendingCloseBatch.length;
+  const label = n === 1
+    ? `Closed “${title(mobilePendingCloseBatch[0])}”`
+    : `Closed ${n} chats`;
+  const txt = document.createElement('span');
+  txt.textContent = label;
+  const undoBtn = button('Undo', () => undoMobileClose());
+  undoBtn.className = 'hub-undo-btn';
+  bar.replaceChildren(txt, undoBtn);
+}
+
+function undoMobileClose() {
+  clearTimeout(mobilePendingCloseTimer);
+  mobilePendingCloseTimer = null;
+  mobilePendingCloseIds.clear();
+  mobilePendingCloseBatch = [];
+  renderMobileUndoBar();
+  hubSignature = '';
+  renderChatsHub();
+}
+
+function queueMobileClose(list) {
+  const items = (Array.isArray(list) ? list : [list]).filter(s => s && !s.read_only);
+  if (!items.length) return;
+  if (items.length === 1 && status(items[0]) === 'Running') {
+    confirmAction('close', items[0]);
+    return;
+  }
+  for (const s of items) {
+    mobilePendingCloseIds.add(s.id);
+    if (!mobilePendingCloseBatch.some(x => x.id === s.id)) mobilePendingCloseBatch.push(s);
+  }
+  clearTimeout(mobilePendingCloseTimer);
+  mobilePendingCloseTimer = setTimeout(async () => {
+    const batch = mobilePendingCloseBatch.slice();
+    mobilePendingCloseBatch = [];
+    mobilePendingCloseTimer = null;
+    renderMobileUndoBar();
+    for (const s of batch) {
+      try {
+        await api(target('close', s.id), {});
+        disposePoolEntry(s.id);
+      } catch {}
+      mobilePendingCloseIds.delete(s.id);
+    }
+    hubSignature = '';
+    refresh().catch(() => {});
+  }, 5000);
+  renderMobileUndoBar();
+  hubSignature = '';
+  renderChatsHub();
 }
 
 function clearNavLayerStyles() {
@@ -1280,12 +1418,18 @@ function cancelNavTransition() {
   clearNavLayerStyles();
 }
 
+let lastMobileShellSig = '';
 function syncMobileShell() {
   const phone = isMobileViewport();
   const inChat = phone && appMode === 'terminal' && mobileInChat && !!active;
   const keepChatLayer = inChat || (phone && appMode === 'terminal' && !!navTransition && !!active);
   const showHub = phone && appMode === 'terminal' && !inChat;
   const keepHubLayer = showHub || (phone && appMode === 'terminal' && !!navTransition);
+  const waitingCnt = sessions.reduce((acc, s) => acc + (s.waiting ? 1 : 0), 0);
+  const ro = !!current()?.read_only;
+  const shellSig = `${phone?1:0}|${inChat?1:0}|${keepChatLayer?1:0}|${showHub?1:0}|${keepHubLayer?1:0}|${appMode}|${view}|${active?1:0}|${ro?1:0}|${navTransition||''}|${waitingCnt}`;
+  if (shellSig === lastMobileShellSig) return;
+  lastMobileShellSig = shellSig;
 
   document.body.classList.toggle('is-mobile-hub', showHub && !navTransition);
   document.body.classList.toggle('is-mobile-top', phone && !keepChatLayer);
@@ -1611,6 +1755,7 @@ function openMobileChat(id, opts = {}) {
 }
 
 function exitMobileChat(opts = {}) {
+  if (typeof closeCopyOverlay === 'function') closeCopyOverlay();
   if (!mobileInChat && !mobileNav.isAnimating()) return;
   const shouldAnimate = opts.animate !== false && isMobileViewport() && appMode === 'terminal' && !window.Fluid?.reduced?.();
   if (!shouldAnimate) cancelNavTransition();
@@ -1630,17 +1775,38 @@ function exitMobileChat(opts = {}) {
 function renderChatsHub() {
   const hub = $('chats-hub');
   if (!hub) return;
+  if (window.SrvPerf && !window.SrvPerf.shouldRenderPanel('hub', {
+    isMobile: isMobileViewport(),
+    appMode,
+    mobileInChat
+  })) return;
 
   const st = window.lastHostStats || null;
   const agents = (catalog?.agents || []).filter(a => a.installed !== false).slice(0, 6);
-  const sig = JSON.stringify([
-    eventsConnected,
-    activeServer || '',
-    active,
-    st ? [st.cpuText, st.ramText, st.diskText] : null,
-    agents.map(a => a.id),
-    sessions.map(s => [s.id, s.name || '', s.worker || '', s.dir, s.agent, status(s), s.waiting, s.shared, uptime(s)])
-  ]);
+  const visibleSessions = sessions.filter(s => !mobilePendingCloseIds.has(s.id));
+  let sig;
+  if (window.SrvPerf) {
+    let h = window.SrvPerf.hashSessionList(
+      visibleSessions,
+      status,
+      uptime,
+      [eventsConnected ? 1 : 0, hubGroupMode ? 1 : 0, agents.length, hubGroupToggles.size],
+      [activeServer || '', active || '', st ? (st.cpuText + '|' + st.ramText + '|' + st.diskText) : '']
+    );
+    for (const [k, v] of hubGroupToggles.entries()) {
+      h = window.SrvPerf.fnv1aStr(h, k);
+      h = window.SrvPerf.fnv1aInt(h, v ? 1 : 0);
+    }
+    for (const s of visibleSessions) {
+      if (s.parent_session) h = window.SrvPerf.fnv1aStr(h, s.parent_session);
+      if (s.last_event_kind) h = window.SrvPerf.fnv1aStr(h, s.last_event_kind);
+      if (s.last_event_ts) h = window.SrvPerf.fnv1aInt(h, s.last_event_ts & 0x7fffffff);
+      if (s.unread_child_events) h = window.SrvPerf.fnv1aInt(h, s.unread_child_events);
+    }
+    sig = h;
+  } else {
+    sig = JSON.stringify([eventsConnected, activeServer || '', active, hubGroupMode, visibleSessions.length]);
+  }
   if (sig === hubSignature) return;
   hubSignature = sig;
 
@@ -1684,72 +1850,291 @@ function renderChatsHub() {
   head.append(titleWrap, actions);
   parts.push(head);
 
-  // Active Conversations — Borderless 22px Apple Grouped List with 1:1 iOS Swipe-Left Actions
-  if (sessions.length) {
+  // Helper to build a clean, non-crushable iOS chat row with honest live status & 5s Undo swipe-close
+  const childEventPill = (s) => {
+    const k = s.last_event_kind || '';
+    if (k === 'question') return ['is-question', '❓ Question'];
+    if (k === 'approval_needed') return ['is-approval', '⚠ Approval'];
+    if (k === 'error') return ['is-error', '💥 Error'];
+    if (k === 'stalled') return ['is-stalled', '⏳ Stalled'];
+    if (k === 'turn_done' && status(s) !== 'Running') return ['is-done', '✅ Done'];
+    return null;
+  };
+
+  const buildChatRow = (s, isChild = false) => {
+    const stLabel = status(s);
+    const wrapRow = document.createElement('div');
+    wrapRow.className = 'swipe-row-wrap hub-swipe-wrap' + (isChild ? ' hub-child-wrap' : '');
+
+    if (!s.read_only) {
+      const tray = document.createElement('div');
+      tray.className = 'swipe-tray';
+      const swRen = button('Rename', () => renameSessionModal(s));
+      swRen.className = 'swipe-act is-blue';
+      const swCls = button('Close', () => queueMobileClose(s));
+      swCls.className = 'swipe-act is-red';
+      tray.append(swRen, swCls);
+      wrapRow.append(tray);
+    }
+
+    const row = button('', () => openMobileChat(s.id));
+    row.className = 'swipe-row-surface hub-chat-row' + (s.waiting ? ' is-waiting' : '') + (s.id === active ? ' is-current' : '');
+    row.dataset.id = s.id;
+
+    const badge = document.createElement('div');
+    badge.className = 'hub-agent-badge';
+    badge.dataset.agent = agentBrandKey(s.agent);
+    badge.append(agentIcon(s.agent));
+    const statusPip = document.createElement('i');
+    const quietPip = stLabel === 'Ready' || stLabel === 'Exited';
+    statusPip.className = 'hub-status-pip ' + dotClass(stLabel) + (quietPip ? ' is-quiet' : '');
+    badge.append(statusPip);
+
+    const copy = hubRowCopy(s, stLabel);
+    const meta = document.createElement('div');
+    meta.className = 'hub-chat-meta';
+    const topLine = document.createElement('div');
+    topLine.className = 'hub-chat-top';
+    const nameEl = document.createElement('strong');
+    nameEl.textContent = copy.heading;
+    const timeEl = document.createElement('span');
+    timeEl.className = 'hub-chat-time';
+    timeEl.textContent = uptime(s);
+    topLine.append(nameEl);
+    if (s.unread_child_events > 0) {
+      const unEl = document.createElement('span');
+      unEl.className = 'hub-unread-pill';
+      unEl.textContent = `+${s.unread_child_events}`;
+      topLine.append(unEl);
+    }
+    const evPill = childEventPill(s);
+    if (evPill) {
+      const evEl = document.createElement('span');
+      evEl.className = 'hub-ev-pill ' + evPill[0];
+      evEl.textContent = evPill[1];
+      if (s.last_event_summary) evEl.title = s.last_event_summary;
+      topLine.append(evEl);
+    }
+    topLine.append(timeEl);
+
+    const subLine = document.createElement('div');
+    subLine.className = 'hub-chat-sub';
+    if (copy.agentName) {
+      const agSpan = document.createElement('span');
+      agSpan.className = 'session-row-agent';
+      agSpan.dataset.agent = agentBrandKey(s.agent);
+      agSpan.textContent = copy.agentName;
+      const sep0 = document.createElement('span');
+      sep0.className = 'hub-sub-sep';
+      sep0.textContent = '·';
+      subLine.append(agSpan, sep0);
+    }
+    if (copy.dir) {
+      const dirSpan = document.createElement('span');
+      dirSpan.className = 'hub-sub-dir';
+      dirSpan.textContent = copy.dir;
+      const sep = document.createElement('span');
+      sep.className = 'hub-sub-sep';
+      sep.textContent = '·';
+      subLine.append(dirSpan, sep);
+    }
+    const stateSpan = document.createElement('span');
+    stateSpan.className = 'hub-sub-state'
+      + (stLabel === 'Running' ? ' is-running' : stLabel === 'Waiting' ? ' is-waiting' : stLabel === 'Exited' ? ' is-exited' : '');
+    stateSpan.textContent = copy.state;
+    subLine.append(stateSpan);
+    if (copy.shared) {
+      const sep2 = document.createElement('span');
+      sep2.className = 'hub-sub-sep';
+      sep2.textContent = '·';
+      const shSpan = document.createElement('span');
+      shSpan.textContent = 'Team';
+      subLine.append(sep2, shSpan);
+    }
+    meta.append(topLine, subLine);
+
+    const chev = document.createElement('span');
+    chev.className = 'hub-row-chev';
+    chev.append(ico('chevron'));
+
+    row.append(badge, meta, chev);
+    wrapRow.append(row);
+    if (!s.read_only && window.Fluid?.attachSwipeRow) {
+      window.Fluid.attachSwipeRow(wrapRow, row, 148);
+    }
+    return wrapRow;
+  };
+
+  // Active Conversations — Block Grouped iOS Card with smart prefix folders (e.g. rr_* · 5)
+  if (visibleSessions.length) {
+    const prefixCounts = new Map();
+    for (const s of visibleSessions) {
+      const p = hubSessionPrefix(s);
+      if (p) prefixCounts.set(p, (prefixCounts.get(p) || 0) + 1);
+    }
+    const hasGroups = [...prefixCounts.values()].some(c => c >= 2);
+    const runningCnt = visibleSessions.filter(s => status(s) === 'Running').length;
+    const waitingCnt = visibleSessions.filter(s => s.waiting).length;
+
     const secLabel = document.createElement('div');
     secLabel.className = 'hub-sec-label';
     const secName = document.createElement('span');
     secName.textContent = 'Active Chats';
-    secLabel.append(secName);
+    const secTools = document.createElement('div');
+    secTools.className = 'hub-sec-tools';
+
+    const statEl = document.createElement('span');
+    statEl.className = 'hub-sec-stat' + (waitingCnt ? ' is-wait' : runningCnt ? ' is-live' : '');
+    if (waitingCnt) statEl.textContent = `${visibleSessions.length} · ${waitingCnt} waiting`;
+    else if (runningCnt) statEl.textContent = `${visibleSessions.length} · ${runningCnt} running`;
+    else statEl.textContent = String(visibleSessions.length);
+    secTools.append(statEl);
+
+    if (hasGroups) {
+      const grpBtn = button(hubGroupMode ? 'Grouped' : 'Flat', () => {
+        hubGroupMode = !hubGroupMode;
+        save('hubGrouped', hubGroupMode);
+        hubSignature = '';
+        renderChatsHub();
+      });
+      grpBtn.className = 'hub-sec-chip' + (hubGroupMode ? ' is-active' : '');
+      secTools.append(grpBtn);
+    }
+    secLabel.append(secName, secTools);
     parts.push(secLabel);
 
     const listCard = document.createElement('div');
     listCard.className = 'hub-list-card';
-    for (const s of sessions) {
-      const stLabel = status(s);
-      const wrapRow = document.createElement('div');
-      wrapRow.className = 'swipe-row-wrap hub-swipe-wrap';
 
-      if (!s.read_only) {
-        const tray = document.createElement('div');
-        tray.className = 'swipe-tray';
-        const swRen = button('Rename', () => renameSessionModal(s));
-        swRen.className = 'swipe-act is-blue';
-        const swCls = button('Close', () => confirmAction('close', s));
-        swCls.className = 'swipe-act is-red';
-        tray.append(swRen, swCls);
-        wrapRow.append(tray);
+    // Build live parent→children lineage map so child sessions nest directly under their parent
+    const visibleIdSet = new Set(visibleSessions.map(x => x.id));
+    const childrenByParent = new Map();
+    const childIdSet = new Set();
+    for (const s of visibleSessions) {
+      const pid = (s.parent_session || '').trim();
+      if (pid && pid !== s.id && visibleIdSet.has(pid)) {
+        if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+        childrenByParent.get(pid).push(s);
+        childIdSet.add(s.id);
       }
-
-      const row = button('', () => openMobileChat(s.id));
-      row.className = 'swipe-row-surface hub-chat-row' + (s.waiting ? ' is-waiting' : '') + (s.id === active ? ' is-current' : '');
-      row.dataset.id = s.id;
-
-      const badge = document.createElement('div');
-      badge.className = 'hub-agent-badge';
-      badge.dataset.agent = agentBrandKey(s.agent);
-      badge.append(agentIcon(s.agent));
-      const statusPip = document.createElement('i');
-      statusPip.className = 'hub-status-pip ' + dotClass(stLabel);
-      badge.append(statusPip);
-
-      const copy = hubRowCopy(s, stLabel);
-      const meta = document.createElement('div');
-      meta.className = 'hub-chat-meta';
-      const topLine = document.createElement('div');
-      topLine.className = 'hub-chat-top';
-      const nameEl = document.createElement('strong');
-      nameEl.textContent = copy.heading;
-      const timeEl = document.createElement('span');
-      timeEl.className = 'hub-chat-time';
-      timeEl.textContent = uptime(s);
-      topLine.append(nameEl, timeEl);
-
-      const subLine = document.createElement('div');
-      subLine.className = 'hub-chat-sub';
-      subLine.textContent = copy.subtitle;
-      meta.append(topLine, subLine);
-
-      const chev = document.createElement('span');
-      chev.className = 'hub-row-chev';
-      chev.append(ico('chevron'));
-
-      row.append(badge, meta, chev);
-      wrapRow.append(row);
-      if (!s.read_only && window.Fluid?.attachSwipeRow) {
-        window.Fluid.attachSwipeRow(wrapRow, row, 148);
+    }
+    const appendTreeChildren = (parentId, seen = new Set()) => {
+      const kids = childrenByParent.get(parentId) || [];
+      for (const k of kids) {
+        if (seen.has(k.id)) continue;
+        seen.add(k.id);
+        listCard.append(buildChatRow(k, true));
+        appendTreeChildren(k.id, seen);
       }
-      listCard.append(wrapRow);
+    };
+    const rootSessions = visibleSessions.filter(s => !childIdSet.has(s.id));
+
+    if (hubGroupMode && hasGroups) {
+      const emittedPrefixes = new Set();
+      for (const s of rootSessions) {
+        if (childrenByParent.has(s.id)) {
+          listCard.append(buildChatRow(s, false));
+          appendTreeChildren(s.id, new Set([s.id]));
+          continue;
+        }
+        const pref = hubSessionPrefix(s);
+        const grpSize = pref ? (prefixCounts.get(pref) || 0) : 0;
+        if (grpSize < 2) {
+          listCard.append(buildChatRow(s, false));
+          continue;
+        }
+        if (emittedPrefixes.has(pref)) continue;
+        emittedPrefixes.add(pref);
+
+        const members = rootSessions.filter(x => !childrenByParent.has(x.id) && hubSessionPrefix(x) === pref);
+        const grpWait = members.filter(x => x.waiting).length;
+        const grpRun = members.filter(x => status(x) === 'Running').length;
+        const grpReady = members.length - grpWait - grpRun;
+        const defaultExpanded = members.length < 3;
+        const expanded = hubGroupToggles.has(pref) ? hubGroupToggles.get(pref) : defaultExpanded;
+        const closable = members.filter(x => !x.read_only);
+
+        const wrapGrp = document.createElement('div');
+        wrapGrp.className = 'swipe-row-wrap hub-swipe-wrap';
+        if (closable.length) {
+          const tray = document.createElement('div');
+          tray.className = 'swipe-tray';
+          tray.style.gridTemplateColumns = '1fr';
+          tray.style.width = '92px';
+          const swClsAll = button('Close All', () => queueMobileClose(closable));
+          swClsAll.className = 'swipe-act is-red';
+          tray.append(swClsAll);
+          wrapGrp.append(tray);
+        }
+
+        const gRow = button('', () => {
+          hubGroupToggles.set(pref, !expanded);
+          hubSignature = '';
+          renderChatsHub();
+        });
+        gRow.className = 'swipe-row-surface hub-group-row' + (expanded ? ' is-open' : '') + (grpWait ? ' is-waiting' : '');
+
+        const gBadge = document.createElement('div');
+        gBadge.className = 'hub-group-badge' + (grpWait ? ' is-waiting' : grpRun ? ' is-running' : '');
+        gBadge.append(ico('folder'));
+
+        const gMeta = document.createElement('div');
+        gMeta.className = 'hub-chat-meta';
+        const gTop = document.createElement('div');
+        gTop.className = 'hub-chat-top';
+        const gTitleWrap = document.createElement('div');
+        gTitleWrap.className = 'hub-group-title-wrap';
+        const gName = document.createElement('strong');
+        gName.textContent = pref + '*';
+        const gCount = document.createElement('span');
+        gCount.className = 'hub-group-count';
+        gCount.textContent = String(members.length);
+        gTitleWrap.append(gName, gCount);
+        const gTime = document.createElement('span');
+        gTime.className = 'hub-chat-time';
+        gTime.textContent = uptime(members[members.length - 1]);
+        gTop.append(gTitleWrap, gTime);
+
+        const gSub = document.createElement('div');
+        gSub.className = 'hub-chat-sub';
+        const subChunks = [];
+        if (grpWait) subChunks.push([`${grpWait} waiting`, 'is-waiting']);
+        if (grpRun) subChunks.push([`${grpRun} running`, 'is-running']);
+        if (grpReady > 0 || !subChunks.length) subChunks.push([`${Math.max(0, grpReady)} ready`, '']);
+        subChunks.forEach(([txt, cls], i) => {
+          if (i > 0) {
+            const sep = document.createElement('span');
+            sep.className = 'hub-sub-sep';
+            sep.textContent = '·';
+            gSub.append(sep);
+          }
+          const sp = document.createElement('span');
+          sp.className = 'hub-sub-state' + (cls ? ' ' + cls : '');
+          sp.textContent = txt;
+          gSub.append(sp);
+        });
+        gMeta.append(gTop, gSub);
+
+        const gChev = document.createElement('span');
+        gChev.className = 'hub-group-chev';
+        gChev.append(ico('chevron'));
+
+        gRow.append(gBadge, gMeta, gChev);
+        wrapGrp.append(gRow);
+        if (closable.length && window.Fluid?.attachSwipeRow) {
+          window.Fluid.attachSwipeRow(wrapGrp, gRow, 92);
+        }
+        listCard.append(wrapGrp);
+
+        if (expanded) {
+          for (const m of members) listCard.append(buildChatRow(m, true));
+        }
+      }
+    } else {
+      for (const s of rootSessions) {
+        listCard.append(buildChatRow(s, false));
+        if (childrenByParent.has(s.id)) appendTreeChildren(s.id, new Set([s.id]));
+      }
     }
     parts.push(listCard);
   } else {
@@ -1771,20 +2156,28 @@ function renderChatsHub() {
     parts.push(hero);
   }
 
-  // Quick Launch Agent Deck (1-tap launch in remembered/default folder)
+  // Quick Launch Agent Deck (1-tap launch + tappable folder pill, never showing a bare "/")
   if (agents.length) {
     const hostList = Object.keys(catalog?.hosts || { local: ['~'] });
     const host = hostList[0] || 'local';
     const savedDirs = prefs('recent:' + launchKey(host, 'personal'), []);
-    const defaultDir = savedDirs[0] || catalog?.hosts?.[host]?.[0] || '~';
+    const recentSessionDir = visibleSessions.find(s => s.dir && s.dir !== '/')?.dir || '';
+    const rawDefault = savedDirs.find(d => d && d !== '/')
+      || recentSessionDir
+      || (catalog?.hosts?.[host] || []).find(d => d && d !== '/')
+      || '~';
+    const defaultDir = rawDefault || '~';
 
     const qlLabel = document.createElement('div');
     qlLabel.className = 'hub-sec-label';
     const qlName = document.createElement('span');
     qlName.textContent = 'Quick Launch';
-    const qlDir = document.createElement('span');
-    qlDir.className = 'hub-sec-dir';
-    qlDir.textContent = folderBase(defaultDir);
+    const qlDir = button('', () => newSession(false, defaultDir));
+    qlDir.className = 'hub-dir-btn';
+    qlDir.setAttribute('aria-label', 'Choose launch folder');
+    const qlDirText = document.createElement('span');
+    qlDirText.textContent = folderBase(defaultDir) === '/' ? '~' : folderBase(defaultDir);
+    qlDir.append(ico('folder'), qlDirText);
     qlLabel.append(qlName, qlDir);
     parts.push(qlLabel);
 
@@ -1823,13 +2216,15 @@ const drawerCtl = window.Fluid?.attachDrawer
       onOpenChange(isOpen) {
         drawerOpen = isOpen;
         $('drawer-toggle')?.setAttribute('aria-expanded', String(drawerOpen));
+        if (drawerOpen) renderSidebar();
       }
     })
   : null;
 
 function setDrawer(open) {
-  const next = !!open && !matchMedia('(min-width: 900px)').matches;
+  const next = !!open && isMobileViewport();
   drawerOpen = next;
+  if (drawerOpen) renderSidebar();
   if (drawerCtl) {
     drawerCtl.setOpen(next);
   } else {
@@ -1849,13 +2244,14 @@ window.addEventListener('popstate', () => {
       if (sheetStack.length > 0) popSheet();
       else dialog.close();
     }
+    else if (typeof isCopyOverlayOpen === 'function' && isCopyOverlayOpen()) closeCopyOverlay();
     else if (drawerOpen) setDrawer(false);
     else if (mobileInChat) exitMobileChat({ animate: false });
     else if (appMode !== 'terminal') setMode('terminal');
   } finally {
     inPopState = false;
   }
-  if (dialog.open || drawerOpen || mobileInChat || appMode !== 'terminal') armMobileBack();
+  if (dialog.open || drawerOpen || mobileInChat || appMode !== 'terminal' || (typeof isCopyOverlayOpen === 'function' && isCopyOverlayOpen())) armMobileBack();
 });
 
 matchMedia('(min-width: 900px)').addEventListener?.('change', e => {
@@ -1870,6 +2266,7 @@ matchMedia('(min-width: 900px)').addEventListener?.('change', e => {
 // =====================================================================
 function setMode(nextMode) {
   cancelNavTransition();
+  if (typeof closeCopyOverlay === 'function') closeCopyOverlay();
   if (nextMode === 'access' && !isOwner() && !panelMode) nextMode = 'terminal';
   setDrawer(false);
   appMode = nextMode;
@@ -1917,12 +2314,31 @@ function setBoard(on) {
   setMode(on ? 'grid' : 'terminal');
 }
 
+function onChildFeedbackEvent(msg) {
+  const kind = msg.kind || '';
+  const name = msg.name || (msg.session_id || '').slice(0, 8);
+  const summary = msg.summary || kind;
+  if (kind === 'question' || kind === 'approval_needed') {
+    if (typeof playNotificationSound === 'function') playNotificationSound('question');
+    else if (typeof playSound === 'function') playSound('question');
+    if (typeof toast === 'function') toast(`❓ ${name}: ${summary}`, 4500);
+  } else if (kind === 'error' || kind === 'stalled') {
+    if (typeof playNotificationSound === 'function') playNotificationSound('error');
+    else if (typeof playSound === 'function') playSound('error');
+    if (typeof toast === 'function') toast(`💥 ${name}: ${summary}`, 5000);
+  } else if (kind === 'turn_done') {
+    if (typeof playNotificationSound === 'function') playNotificationSound('done');
+    else if (typeof playSound === 'function') playSound('done');
+  }
+}
+
 function renderBoard() {
-  const sig = JSON.stringify(sessions.map(s => [s.id, s.name || '', s.worker || '', s.updated, s.preview, s.waiting, s.shared, uptime(s)]));
+  const sig = JSON.stringify(sessions.map(s => [s.id, s.name || '', s.worker || '', s.updated, s.preview, s.waiting, s.shared, s.parent_session || '', s.last_event_kind || '', s.unread_child_events || 0, uptime(s)]));
   if (sig === boardSignature) return;
   boardSignature = sig;
   const grid = $('session-grid');
   const keep = grid.scrollTop;
+  const nameById = new Map(sessions.map(x => [x.id, title(x)]));
 
   const cards = sessions.map((s, idx) => {
     const isAct = s.id === active;
@@ -1978,9 +2394,35 @@ function renderBoard() {
       chip.textContent = s.worker;
       head.append(chip);
     }
+    if (s.last_event_kind) {
+      const evMap = {
+        question: ['is-question', '❓'],
+        approval_needed: ['is-approval', '⚠'],
+        error: ['is-error', '💥'],
+        stalled: ['is-stalled', '⏳'],
+        turn_done: ['is-done', '✅'],
+      };
+      const pair = evMap[s.last_event_kind];
+      if (pair) {
+        const ep = document.createElement('span');
+        ep.className = 'hub-ev-pill ' + pair[0];
+        ep.textContent = pair[1];
+        if (s.last_event_summary) ep.title = s.last_event_summary;
+        head.append(ep);
+      }
+    }
+    if (s.unread_child_events > 0) {
+      const uc = document.createElement('span');
+      uc.className = 'hub-unread-pill';
+      uc.textContent = `+${s.unread_child_events}`;
+      head.append(uc);
+    }
 
     const meta = document.createElement('small');
-    meta.textContent = st + ' · ' + uptime(s) + (s.shared ? ' · Team' : ' · Personal');
+    const parentTag = s.parent_session && nameById.has(s.parent_session)
+      ? ` · ↳ ${nameById.get(s.parent_session)}`
+      : '';
+    meta.textContent = st + ' · ' + uptime(s) + (s.shared ? ' · Team' : ' · Personal') + parentTag;
 
     const preview = document.createElement('pre');
     preview.textContent = (s.preview || []).slice(-8).join('\n') || 'Waiting for output…';
@@ -2106,14 +2548,32 @@ function makeSidebarItem(s) {
 function renderSidebar() {
   const container = $('sidebar-sessions');
   if (!container) return;
+  if (window.SrvPerf && !window.SrvPerf.shouldRenderPanel('sidebar', {
+    isMobile: isMobileViewport(),
+    drawerOpen
+  })) return;
 
   const owner = isOwner();
-  const sig = JSON.stringify([
-    owner,
-    active,
-    sessions.map(s => [s.id, s.name || '', s.worker || '', s.dir, s.agent, status(s), s.waiting, s.shared, uptime(s)]),
-    owner ? grants.map(g => [g.id, g.label || '', g.status]) : []
-  ]);
+  let sig;
+  if (window.SrvPerf) {
+    let h = window.SrvPerf.hashSessionList(
+      sessions,
+      status,
+      uptime,
+      [owner ? 1 : 0, owner ? grants.length : 0],
+      [active || '']
+    );
+    if (owner) {
+      for (let i = 0; i < grants.length; i++) {
+        h = window.SrvPerf.fnv1aStr(h, grants[i].id);
+        h = window.SrvPerf.fnv1aStr(h, grants[i].label || '');
+        h = window.SrvPerf.fnv1aStr(h, grants[i].status || '');
+      }
+    }
+    sig = h;
+  } else {
+    sig = JSON.stringify([owner, active, sessions.length]);
+  }
   if (sig === sidebarSignature) return;
   sidebarSignature = sig;
 
@@ -2262,6 +2722,7 @@ function disconnectEntry(entry) {
 function disposePoolEntry(id) {
   const entry = termPool.get(id);
   if (!entry) return;
+  entry.coalescer?.cancel();
   disconnectEntry(entry);
   try { entry.term.dispose(); } catch {}
   entry.container.remove();
@@ -2297,12 +2758,15 @@ function restoreActiveScroll(entry) {
     if (entry.id !== active) return;
     if (entry.atBottom) entry.term.scrollToBottom();
     else if (typeof entry.viewportY === 'number') entry.term.scrollToLine(entry.viewportY);
-    $('terminal-view').scrollTop = entry.viewScrollTop || 0;
+    $('terminal-view').scrollTop = (typeof isWideExternalSession === 'function' && isWideExternalSession(entry))
+      ? 0
+      : (entry.viewScrollTop || 0);
     updateScrollFab();
   });
 }
 
 function setView(value, remember = true) {
+  if (typeof closeCopyOverlay === 'function') closeCopyOverlay();
   view = value;
   // Never persist temporary Reader view across reloads or chat switches.
   if (remember && value !== 'reader') save('view', value);
@@ -2345,6 +2809,7 @@ function createPoolEntry(id) {
     lineHeight: 1.22,
     minimumContrastRatio: 4.5,
     scrollback: termScrollbackLimit(),
+    macOptionClickForcesSelection: true,
     theme: currentTermTheme()
   });
 
@@ -2395,6 +2860,10 @@ function createPoolEntry(id) {
     if (entry.id === active) updateScrollFab();
   });
 
+  t.onSelectionChange(() => {
+    if (entry.id === active && typeof syncTermSelectionFab === 'function') syncTermSelectionFab();
+  });
+
   t.attachCustomKeyEventHandler(ev => {
     if (ev.type === 'keydown' && ev.key === 'Enter' && !ev.altKey && !ev.metaKey) {
       if (ev.ctrlKey) {
@@ -2428,6 +2897,8 @@ function createPoolEntry(id) {
 
 function select(id, force = false) {
   if (id === active && term && !force) return;
+  if (typeof closeCopyOverlay === 'function') closeCopyOverlay();
+  if (typeof syncTermSelectionFab === 'function') syncTermSelectionFab();
   awaitingSession = false;
   cancelPadTap();
   cancelTouchInertia();
@@ -2601,6 +3072,19 @@ function writeEntryFrame(entry, f) {
   }
 }
 
+function enqueueEntryFrame(entry, f) {
+  if (!window.SrvPerf) {
+    writeEntryFrame(entry, f);
+    return;
+  }
+  if (!entry.coalescer) {
+    entry.coalescer = window.SrvPerf.createFrameCoalescer(batch => {
+      if (termPool.get(entry.id) === entry) writeEntryFrame(entry, batch);
+    });
+  }
+  entry.coalescer.push(f);
+}
+
 function connectEntry(entry) {
   if (!entry || !termPool.has(entry.id)) return;
   disconnectEntry(entry);
@@ -2678,7 +3162,7 @@ function connectEntry(entry) {
       return;
     }
 
-    writeEntryFrame(entry, f);
+    enqueueEntryFrame(entry, f);
 
     if (f.exited) {
       clearTimeout(entry.heartbeat);
@@ -2843,68 +3327,175 @@ function popSheet() {
 
 $('sheet-back')?.addEventListener('click', () => popSheet());
 
-function fillSessionSheet() {
-  const sig = JSON.stringify(sessions.map(s => [s.id, s.worker || '', s.id === active, title(s), status(s), uptime(s), s.shared, s.read_only]));
-  if (sig === rowSignature) return;
-  rowSignature = sig;
-  const keepScroll = content.scrollTop;
+function makeSessionSheetRow(s) {
+  const row = document.createElement('div');
+  row.className = 'session-row';
 
-  const items = sessions.map(s => {
-    const row = document.createElement('div');
-    row.className = 'session-row';
-    row.dataset.id = s.id;
-    if (s.id === active) row.setAttribute('data-current', 'true');
-
-    const mainBtn = button('', () => {
-      openMobileChat(s.id);
-      dialog.close();
-    });
-    mainBtn.className = 'session-row-main';
-    mainBtn.setAttribute('aria-current', String(s.id === active));
-
-    const dot = document.createElement('i');
-    dot.className = dotClass(status(s));
-
-    const copy = hubRowCopy(s, status(s));
-    const info = document.createElement('div');
-    info.className = 'session-row-info';
-    const name = document.createElement('strong');
-    name.textContent = copy.heading;
-    const detail = document.createElement('small');
-    detail.textContent = copy.subtitle;
-    info.append(name, detail);
-    mainBtn.append(dot, info);
-
-    const side = document.createElement('div');
-    side.className = 'session-row-side';
-    const up = document.createElement('span');
-    up.className = 'session-row-time';
-    up.textContent = uptime(s);
-    side.append(up);
-
-    if (!s.read_only) {
-      const ren = button('', () => renameSessionModal(s));
-      ren.className = 'session-row-act';
-      ren.setAttribute('aria-label', 'Rename ' + title(s));
-      ren.title = 'Rename';
-      ren.append(ico('edit'));
-
-      const cls = button('', () => confirmAction('close', s));
-      cls.className = 'session-row-act danger';
-      cls.setAttribute('aria-label', 'Close ' + title(s));
-      cls.title = 'Close';
-      cls.append(ico('close'));
-
-      side.append(ren, cls);
-    }
-
-    row.append(mainBtn, side);
-    return row;
+  const mainBtn = button('', () => {
+    const cur = row._sess;
+    if (!cur) return;
+    openMobileChat(cur.id);
+    dialog.close();
   });
+  mainBtn.className = 'session-row-main';
 
+  const badge = document.createElement('span');
+  badge.className = 'session-agent-badge';
+  const badgeIconWrap = document.createElement('span');
+  badgeIconWrap.style.display = 'inline-flex';
+  const pip = document.createElement('i');
+  badge.append(badgeIconWrap, pip);
+
+  const info = document.createElement('div');
+  info.className = 'session-row-info';
+  const name = document.createElement('strong');
+  const detail = document.createElement('small');
+  const agSpan = document.createElement('span');
+  agSpan.className = 'session-row-agent';
+  const sep1 = document.createElement('span');
+  sep1.className = 'hub-sub-sep session-row-dir-sep';
+  sep1.textContent = '·';
+  const dSpan = document.createElement('span');
+  dSpan.className = 'hub-sub-dir session-row-dir';
+  const sep2 = document.createElement('span');
+  sep2.className = 'hub-sub-sep';
+  sep2.textContent = '·';
+  const stSpan = document.createElement('span');
+  detail.append(agSpan, sep1, dSpan, sep2, stSpan);
+  info.append(name, detail);
+  mainBtn.append(badge, info);
+
+  const side = document.createElement('div');
+  side.className = 'session-row-side';
+  const up = document.createElement('span');
+  up.className = 'session-row-time';
+  side.append(up);
+
+  const ren = button('', () => { if (row._sess) renameSessionModal(row._sess); });
+  ren.className = 'session-row-act';
+  ren.title = 'Rename';
+  ren.append(ico('edit'));
+
+  const cls = button('', () => {
+    const cur = row._sess;
+    if (!cur) return;
+    if (isMobileViewport() && status(cur) !== 'Running') {
+      dialog.close();
+      queueMobileClose(cur);
+    } else {
+      confirmAction('close', cur);
+    }
+  });
+  cls.className = 'session-row-act danger';
+  cls.title = 'Close';
+  cls.append(ico('trash'));
+  side.append(ren, cls);
+
+  row.append(mainBtn, side);
+  row._refs = { mainBtn, badge, badgeIconWrap, pip, name, agSpan, sep1, dSpan, stSpan, up, ren, cls };
+  row._state = {};
+  updateSessionSheetRow(row, s);
+  return row;
+}
+
+function updateSessionSheetRow(row, s) {
+  row._sess = s;
+  const r = row._refs;
+  const prev = row._state;
+  const stLabel = status(s);
+  const aKey = agentBrandKey(s.agent);
+  const copy = hubRowCopy(s, stLabel);
+  const upTxt = uptime(s);
+  const isCur = s.id === active;
+  const ro = !!s.read_only;
+  let changed = false;
+
+  if (prev.id !== s.id) { row.dataset.id = s.id; prev.id = s.id; changed = true; }
+  if (prev.isCur !== isCur) {
+    if (isCur) row.setAttribute('data-current', 'true');
+    else row.removeAttribute('data-current');
+    r.mainBtn.setAttribute('aria-current', String(isCur));
+    prev.isCur = isCur;
+    changed = true;
+  }
+  if (prev.aKey !== aKey) {
+    r.badge.dataset.agent = aKey;
+    r.badgeIconWrap.replaceChildren(agentIcon(s.agent));
+    r.agSpan.dataset.agent = aKey;
+    r.agSpan.textContent = agentDisplayName(s.agent);
+    prev.aKey = aKey;
+    changed = true;
+  }
+  if (prev.stLabel !== stLabel) {
+    const quiet = stLabel === 'Ready' || stLabel === 'Exited';
+    r.pip.className = 'session-agent-pip ' + dotClass(stLabel) + (quiet ? ' is-quiet' : '');
+    r.stSpan.className = 'hub-sub-state'
+      + (stLabel === 'Running' ? ' is-running' : stLabel === 'Waiting' ? ' is-waiting' : stLabel === 'Exited' ? ' is-exited' : '');
+    r.stSpan.textContent = stLabel;
+    prev.stLabel = stLabel;
+    changed = true;
+  }
+  if (prev.heading !== copy.heading) {
+    r.name.textContent = copy.heading;
+    r.ren.setAttribute('aria-label', 'Rename ' + copy.heading);
+    r.cls.setAttribute('aria-label', 'Close ' + copy.heading);
+    prev.heading = copy.heading;
+    changed = true;
+  }
+  if (prev.dir !== copy.dir) {
+    r.sep1.hidden = !copy.dir;
+    r.dSpan.hidden = !copy.dir;
+    r.dSpan.textContent = copy.dir;
+    prev.dir = copy.dir;
+    changed = true;
+  }
+  if (prev.upTxt !== upTxt) {
+    r.up.textContent = upTxt;
+    prev.upTxt = upTxt;
+    changed = true;
+  }
+  if (prev.ro !== ro) {
+    r.ren.hidden = ro;
+    r.cls.hidden = ro;
+    prev.ro = ro;
+    changed = true;
+  }
+  return changed;
+}
+
+const sessionSheetMatcher = window.SrvPerf ? window.SrvPerf.createSessionListMatcher() : null;
+
+function fillSessionSheet() {
+  const visible = sessions.filter(s => !mobilePendingCloseIds.has(s.id));
+  if (sessionSheetMatcher) {
+    if (content.querySelector('.sheet-group') && sessionSheetMatcher.isSame(visible, status, uptime, active || '', visible.length)) {
+      return;
+    }
+    sessionSheetMatcher.commit(visible, status, uptime, active || '', visible.length);
+  } else {
+    const sig = JSON.stringify(visible.map(s => [s.id, s.worker || '', s.id === active, title(s), status(s), uptime(s), s.shared, s.read_only]));
+    if (sig === rowSignature) return;
+    rowSignature = sig;
+  }
+
+  let group = content.querySelector('#sessions-sheet-group');
+  if (visible.length && group && window.SrvPerf) {
+    window.SrvPerf.patchKeyedRows(group, visible, s => s.id, makeSessionSheetRow, updateSessionSheetRow);
+    return;
+  }
+
+  const keepScroll = content.scrollTop;
   const out = [];
-  if (items.length) {
-    out.push(makeSheetGroup('', items));
+  if (visible.length) {
+    const grp = document.createElement('div');
+    grp.id = 'sessions-sheet-group';
+    grp.className = 'sheet-group';
+    if (window.SrvPerf) {
+      window.SrvPerf.patchKeyedRows(grp, visible, s => s.id, makeSessionSheetRow, updateSessionSheetRow);
+    } else {
+      for (const s of visible) grp.append(makeSessionSheetRow(s));
+    }
+    out.push(grp);
   }
   const add = button('New Chat', () => newSession(false));
   add.className = 'primary nc-start-btn';
@@ -3371,22 +3962,32 @@ $('first').onclick = $('new-session').onclick = () => newSession(false);
 // Clipboard & Actions Sheet
 // =====================================================================
 async function copyText(text) {
+  let ok = false;
   if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-  } else {
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {}
+  }
+  if (!ok) {
     const ta = document.createElement('textarea');
     ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;width:2em;height:2em;padding:0;border:none;outline:none;box-shadow:none;background:transparent;opacity:0;font-size:16px;';
     document.body.append(ta);
+    ta.focus({ preventScroll: true });
     ta.select();
-    document.execCommand('copy');
+    ta.setSelectionRange(0, text.length);
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
     ta.remove();
   }
+  if (!ok) throw new Error('Clipboard copy failed');
   notice('Copied');
 }
 
 function outputSelection() {
+  const ov = $('copy-overlay');
+  if (ov && !ov.hidden && nativeSelectionIn(ov)) return window.getSelection().toString();
   const area = $(view === 'reader' ? 'reader' : 'terminal');
   if (nativeSelectionIn(area)) return window.getSelection().toString();
   return view === 'terminal' ? (term?.getSelection() || '') : '';

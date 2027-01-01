@@ -55,6 +55,7 @@ Name: "{autodesktop}\SRV"; Filename: "{app}\srv-desktop.exe"; Tasks: desktopicon
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\srv"; ValueType: string; ValueName: ""; ValueData: "URL:SRV Workspace Invite"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\srv"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\srv\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\srv-desktop.exe"",0"
 Root: HKCU; Subkey: "Software\Classes\srv\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\srv-desktop.exe"" ""%1"""
 
 [Run]

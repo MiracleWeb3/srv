@@ -582,6 +582,14 @@ struct PaneSettingsPopover {
     anim_seq: u64,
 }
 
+struct SessionSharePopover {
+    server_host: String,
+    session_id: String,
+    position: Point<Pixels>,
+    window: AnyWindowHandle,
+    anim_seq: u64,
+}
+
 struct PaneGroup {
     role: GroupRole,
     tabs: Vec<OpenTab>,
@@ -1553,6 +1561,9 @@ pub struct Workspace {
     split_drag_active: bool,
     pane_settings_popover: Option<PaneSettingsPopover>,
     pane_settings_anim_seq: u64,
+    session_share_popover: Option<SessionSharePopover>,
+    session_share_anim_seq: u64,
+    shared_only_filter: bool,
     pub(crate) settings: DesktopSettings,
     settings_path: PathBuf,
     pub(crate) settings_tab: SettingsTab,
@@ -2153,6 +2164,9 @@ impl Workspace {
             split_drag_active: false,
             pane_settings_popover: None,
             pane_settings_anim_seq: 0,
+            session_share_popover: None,
+            session_share_anim_seq: 0,
+            shared_only_filter: false,
             settings: desktop_settings,
             settings_path,
             settings_tab: SettingsTab::All,
@@ -3084,6 +3098,8 @@ impl Workspace {
                                 || a.shell != b.shell
                                 || a.waiting != b.waiting
                                 || a.read_only != b.read_only
+                                || a.shared != b.shared
+                                || a.shared_with != b.shared_with
                         })
                 })
                 .unwrap_or(true);
@@ -3099,6 +3115,15 @@ impl Workspace {
             .or_else(|| list.first())
             .cloned();
         self.sessions_by_server.insert(ev_host.to_string(), list);
+        if self.shared_only_filter
+            && ev_host == self.active_server
+            && !self
+                .sessions_by_server
+                .get(ev_host)
+                .is_some_and(|l| l.iter().any(|s| !s.shared_with.is_empty()))
+        {
+            self.shared_only_filter = false;
+        }
         let status_changed = prev_live_statuses.is_some_and(|prev_map| {
             let next_map = self.compute_session_statuses(ev_host, cx);
             prev_map != next_map
@@ -4317,6 +4342,28 @@ impl Workspace {
             position: pos,
             window: window.window_handle(),
             anim_seq: self.pane_settings_anim_seq,
+        });
+        cx.notify();
+    }
+
+    fn open_session_share_popover(
+        &mut self,
+        server_host: String,
+        session_id: String,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu.close();
+        self.context_menu_window = None;
+        self.pane_settings_popover = None;
+        self.session_share_anim_seq = self.session_share_anim_seq.wrapping_add(1);
+        self.session_share_popover = Some(SessionSharePopover {
+            server_host,
+            session_id,
+            position: pos,
+            window: window.window_handle(),
+            anim_seq: self.session_share_anim_seq,
         });
         cx.notify();
     }
@@ -9266,8 +9313,15 @@ impl Workspace {
                 return;
             }
         }
+        let is_progress = !is_err
+            && (msg.ends_with('…')
+                || msg.ends_with("...")
+                || msg.starts_with("Uploading ")
+                || msg.starts_with("Screenshot still uploading"));
         let tone = if is_err {
             ToastTone::Error
+        } else if is_progress {
+            ToastTone::Info
         } else {
             ToastTone::Success
         };
@@ -10436,6 +10490,8 @@ impl Workspace {
                 self.selected_sessions.clear();
                 self.last_selected_session = None;
                 self.armed_kill = None;
+                self.session_share_popover = None;
+                self.shared_only_filter = false;
                 self.set_view_mode(ViewMode::Terminal, Some(window), cx);
                 if self.settings.show_files_in_explorer {
                     self.file_tree.reset_for_server(&host);
@@ -10620,6 +10676,14 @@ impl Workspace {
             SidebarAction::ToggleGroupByPrefix => {
                 self.group_sessions_by_prefix = !self.group_sessions_by_prefix;
                 cx.notify();
+            }
+            SidebarAction::ToggleSharedFilter => {
+                self.shared_only_filter = !self.shared_only_filter;
+                cx.notify();
+            }
+            SidebarAction::OpenSessionShare(sess, pos) => {
+                let host = self.active_server.clone();
+                self.open_session_share_popover(host, sess.id, pos, window, cx);
             }
             SidebarAction::TogglePrefixFolder(key) => {
                 if !self.collapsed_prefix_groups.remove(&key) {
@@ -11528,112 +11592,39 @@ impl Workspace {
                 w5.update(cx, |ws, cx| ws.copy_to_clipboard("session ID", &s5, cx));
             }),
         ];
-        // Per-session sharing actions right in the right-click menu when workers exist on this server.
+        // Single clean entry point opening the stay-open Share Popover (replaces 2xN flat rows).
         let mut items = items;
         if let Some(grants) = self.grants_by_server.get(&h6) {
-            let shareable_workers: Vec<_> = grants
+            let has_shareable = grants
                 .iter()
-                .filter(|g| g.status == "active" && g.id != sess.worker)
-                .cloned()
-                .collect();
-            if !shareable_workers.is_empty() && !sess.exited {
+                .any(|g| g.status == "active" && g.id != sess.worker);
+            if has_shareable && !sess.exited {
                 items.push(ContextEntry::Divider);
-                for g in shareable_workers.iter().take(6) {
-                    let who = if g.label.trim().is_empty() {
-                        g.id.clone()
-                    } else {
-                        g.label.clone()
-                    };
-                    let existing = sess.shared_with.iter().find(|e| e.grant_id == g.id);
-                    if let Some(entry) = existing {
-                        let w_mode = w6.clone();
-                        let h_mode = h6.clone();
-                        let s_mode = s6.clone();
-                        let g_mode = g.id.clone();
-                        let next_ro = !entry.read_only;
-                        let mode_lbl = if next_ro {
-                            format!("Share with {who}: Switch to View Only")
-                        } else {
-                            format!("Share with {who}: Switch to Full Control")
-                        };
-                        items.push(ContextEntry::item(icons::EYE, mode_lbl, None, move |_, cx| {
-                            w_mode.update(cx, |ws, cx| {
-                                ws.toggle_session_share(
-                                    h_mode.clone(),
-                                    s_mode.clone(),
-                                    g_mode.clone(),
-                                    true,
-                                    next_ro,
-                                    cx,
-                                );
-                            });
-                        }));
-                        let w_off = w6.clone();
-                        let h_off = h6.clone();
-                        let s_off = s6.clone();
-                        let g_off = g.id.clone();
-                        items.push(ContextEntry::item(
-                            icons::PERSON,
-                            format!("Unshare from {who}"),
-                            Some("Shared"),
-                            move |_, cx| {
-                                w_off.update(cx, |ws, cx| {
-                                    ws.toggle_session_share(
-                                        h_off.clone(),
-                                        s_off.clone(),
-                                        g_off.clone(),
-                                        false,
-                                        false,
-                                        cx,
-                                    );
-                                });
-                            },
-                        ));
-                    } else {
-                        let w_on = w6.clone();
-                        let h_on = h6.clone();
-                        let s_on = s6.clone();
-                        let g_on = g.id.clone();
-                        items.push(ContextEntry::item(
-                            icons::PERSON,
-                            format!("Share with {who}"),
-                            Some("Full"),
-                            move |_, cx| {
-                                w_on.update(cx, |ws, cx| {
-                                    ws.toggle_session_share(
-                                        h_on.clone(),
-                                        s_on.clone(),
-                                        g_on.clone(),
-                                        true,
-                                        false,
-                                        cx,
-                                    );
-                                });
-                            },
-                        ));
-                        let w_ro = w6.clone();
-                        let h_ro = h6.clone();
-                        let s_ro = s6.clone();
-                        let g_ro = g.id.clone();
-                        items.push(ContextEntry::item(
-                            icons::EYE,
-                            format!("Share with {who} (View Only)"),
-                            Some("RO"),
-                            move |_, cx| {
-                                w_ro.update(cx, |ws, cx| {
-                                    ws.toggle_session_share(
-                                        h_ro.clone(),
-                                        s_ro.clone(),
-                                        g_ro.clone(),
-                                        true,
-                                        true,
-                                        cx,
-                                    );
-                                });
-                            },
-                        ));
-                    }
-                }
+                let live_shares = self
+                    .sessions_by_server
+                    .get(&h6)
+                    .and_then(|l| l.iter().find(|s| s.id == s6))
+                    .map(|s| s.shared_with.len())
+                    .unwrap_or(sess.shared_with.len());
+                let badge = if live_shares > 0 {
+                    Some(format!("{live_shares} shared"))
+                } else {
+                    None
+                };
+                let w_sh = w6.clone();
+                let h_sh = h6.clone();
+                let s_sh = s6.clone();
+                items.push(ContextEntry::item_badge(
+                    icons::PERSON,
+                    "Share Session…",
+                    badge,
+                    live_shares > 0,
+                    move |w, cx| {
+                        w_sh.update(cx, |ws, cx| {
+                            ws.open_session_share_popover(h_sh.clone(), s_sh.clone(), pos, w, cx);
+                        });
+                    },
+                ));
             }
         }
         items.push(ContextEntry::Divider);
@@ -11643,7 +11634,7 @@ impl Workspace {
             let w_one = w6.clone();
             items.push(ContextEntry::danger(
                 icons::TRASH,
-                "Terminate Session",
+                "Terminate",
                 Some("5s Undo"),
                 move |_, cx| {
                     w_one.update(cx, |ws, cx| {
@@ -11673,7 +11664,7 @@ impl Workspace {
                 items.push(ContextEntry::danger(
                     icons::TRASH,
                     format!("Terminate Selected ({n})"),
-                    Some("5s Undo"),
+                    None,
                     move |_, cx| {
                         w_sel.update(cx, |ws, cx| {
                             ws.selected_sessions.clear();
@@ -11691,8 +11682,8 @@ impl Workspace {
             let w_grp = w6.clone();
             items.push(ContextEntry::danger(
                 icons::TRASH,
-                format!("Terminate all \"{grp_label}\" ({n})"),
-                Some("5s Undo"),
+                format!("Terminate \"{grp_label}\" ({n})"),
+                None,
                 move |_, cx| {
                     w_grp.update(cx, |ws, cx| {
                         ws.queue_deferred_kills(h_grp.clone(), grp_ids.clone(), cx);
@@ -11708,8 +11699,8 @@ impl Workspace {
                 let w_bel = w6.clone();
                 items.push(ContextEntry::danger(
                     icons::TRASH,
-                    format!("Terminate Sessions Below ({n})"),
-                    Some("5s Undo"),
+                    format!("Terminate Below ({n})"),
+                    None,
                     move |_, cx| {
                         w_bel.update(cx, |ws, cx| {
                             ws.queue_deferred_kills(h_bel.clone(), below_ids.clone(), cx);
@@ -11728,8 +11719,8 @@ impl Workspace {
                 let w_oth = w6;
                 items.push(ContextEntry::danger(
                     icons::TRASH,
-                    format!("Terminate Other Sessions ({n})"),
-                    Some("5s Undo"),
+                    format!("Terminate Others ({n})"),
+                    None,
                     move |_, cx| {
                         w_oth.update(cx, |ws, cx| {
                             ws.queue_deferred_kills(h_oth.clone(), other_ids.clone(), cx);
@@ -12003,10 +11994,49 @@ impl Workspace {
         match &tab.kind {
             TabKind::Terminal { session_id, pane, .. } => {
                 let sid = session_id.clone();
-                let cur_name = pane.read(cx).session.name.clone();
+                let sess_snap = pane.read(cx).session.clone();
+                let cur_name = sess_snap.name.clone();
                 let h_ren = host.clone();
                 let w_ren = ws.clone();
                 let w_new = ws.clone();
+                if let Some(grants) = self.grants_by_server.get(&host) {
+                    let has_shareable = grants
+                        .iter()
+                        .any(|g| g.status == "active" && g.id != sess_snap.worker);
+                    if has_shareable && !sess_snap.exited {
+                        let live_shares = self
+                            .sessions_by_server
+                            .get(&host)
+                            .and_then(|l| l.iter().find(|s| s.id == sid))
+                            .map(|s| s.shared_with.len())
+                            .unwrap_or(sess_snap.shared_with.len());
+                        let badge = if live_shares > 0 {
+                            Some(format!("{live_shares} shared"))
+                        } else {
+                            None
+                        };
+                        let w_sh = ws.clone();
+                        let h_sh = host.clone();
+                        let s_sh = sid.clone();
+                        items.push(ContextEntry::item_badge(
+                            icons::PERSON,
+                            "Share Session…",
+                            badge,
+                            live_shares > 0,
+                            move |w, cx| {
+                                w_sh.update(cx, |ws, cx| {
+                                    ws.open_session_share_popover(
+                                        h_sh.clone(),
+                                        s_sh.clone(),
+                                        pos,
+                                        w,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ));
+                    }
+                }
                 items.push(ContextEntry::item(
                     icons::EDIT,
                     "Rename Session...",
@@ -13984,6 +14014,44 @@ impl Workspace {
         }
     }
 
+    fn sync_session_shares_local(
+        &mut self,
+        host: &str,
+        session_id: &str,
+        shares: Vec<crate::client::SessionShareEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut updated_sess: Option<SessionInfo> = None;
+        if let Some(list) = self.sessions_by_server.get_mut(host) {
+            if let Some(s) = list.iter_mut().find(|x| x.id == session_id) {
+                s.shared = !shares.is_empty();
+                s.shared_with = shares;
+                updated_sess = Some(s.clone());
+            }
+        }
+        if let Some(u) = updated_sess {
+            for group in &self.groups {
+                for tab in &group.tabs {
+                    if tab.server_host == host && tab.session_id() == Some(session_id) {
+                        if let Some(pane) = tab.terminal_pane() {
+                            let uc = u.clone();
+                            pane.update(cx, |p, cx| p.update_session_meta(uc, cx));
+                        }
+                    }
+                }
+            }
+        }
+        if self.shared_only_filter
+            && host == self.active_server
+            && !self
+                .sessions_by_server
+                .get(host)
+                .is_some_and(|l| l.iter().any(|s| !s.shared_with.is_empty()))
+        {
+            self.shared_only_filter = false;
+        }
+    }
+
     fn toggle_session_share(
         &mut self,
         host: String,
@@ -13996,6 +14064,24 @@ impl Workspace {
         let Some(client) = self.clients.get(&host).cloned() else {
             return;
         };
+        // Optimistic update so the Share Popover, sidebar pill, and header chip respond at 0 ms.
+        let prev_shares = self
+            .sessions_by_server
+            .get(&host)
+            .and_then(|l| l.iter().find(|x| x.id == session_id))
+            .map(|s| s.shared_with.clone())
+            .unwrap_or_default();
+        let mut optimistic = prev_shares.clone();
+        optimistic.retain(|e| e.grant_id != grant_id);
+        if enabled {
+            optimistic.push(crate::client::SessionShareEntry {
+                grant_id: grant_id.clone(),
+                read_only,
+            });
+        }
+        self.sync_session_shares_local(&host, &session_id, optimistic, cx);
+        cx.notify();
+
         let (tx, rx) = tokio::sync::oneshot::channel();
         let sid_req = session_id.clone();
         let gid_req = grant_id.clone();
@@ -14014,12 +14100,7 @@ impl Workspace {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |ws, cx| match res {
                     Ok(shares) => {
-                        if let Some(list) = ws.sessions_by_server.get_mut(&h_done) {
-                            if let Some(s) = list.iter_mut().find(|x| x.id == sid_done) {
-                                s.shared = !shares.is_empty();
-                                s.shared_with = shares;
-                            }
-                        }
+                        ws.sync_session_shares_local(&h_done, &sid_done, shares, cx);
                         let msg = if enabled {
                             if read_only {
                                 format!("Shared with @{gid_done} (View Only)")
@@ -14034,9 +14115,67 @@ impl Workspace {
                         cx.notify();
                     }
                     Err(e) => {
+                        ws.sync_session_shares_local(&h_done, &sid_done, prev_shares, cx);
                         let err = format!("Share update failed: {e}");
                         ws.set_access_toast(err.clone(), cx);
                         ws.show_toast(err, true, cx);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn clear_session_shares(
+        &mut self,
+        host: String,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.clients.get(&host).cloned() else {
+            return;
+        };
+        let prev_shares = self
+            .sessions_by_server
+            .get(&host)
+            .and_then(|l| l.iter().find(|x| x.id == session_id))
+            .map(|s| s.shared_with.clone())
+            .unwrap_or_default();
+        if prev_shares.is_empty() {
+            return;
+        }
+        self.sync_session_shares_local(&host, &session_id, Vec::new(), cx);
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sid_req = session_id.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(
+                client
+                    .set_session_shares(&sid_req, &[])
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        let h_done = host;
+        let sid_done = session_id;
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |ws, cx| match res {
+                    Ok(shares) => {
+                        ws.sync_session_shares_local(&h_done, &sid_done, shares, cx);
+                        let msg = "Removed all session shares".to_string();
+                        ws.set_access_toast(msg.clone(), cx);
+                        ws.show_toast(msg, false, cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        ws.sync_session_shares_local(&h_done, &sid_done, prev_shares, cx);
+                        let err = format!("Unshare failed: {e}");
+                        ws.set_access_toast(err.clone(), cx);
+                        ws.show_toast(err, true, cx);
+                        cx.notify();
                     }
                 });
             }
@@ -15254,7 +15393,9 @@ impl Workspace {
                 self.onboard.open,
                 self.invite_modal.is_some(),
                 self.access_modal.open,
-                self.context_menu.open || self.pane_settings_popover.is_some(),
+                self.context_menu.open
+                    || self.pane_settings_popover.is_some()
+                    || self.session_share_popover.is_some(),
                 self.transfers_open,
             )
     }
@@ -15262,6 +15403,9 @@ impl Workspace {
     fn dismiss_top_overlay(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         if self.settings_ui_state.popup_menu.open {
             self.settings_ui_state.popup_menu.close();
+            true
+        } else if self.session_share_popover.is_some() {
+            self.session_share_popover = None;
             true
         } else if self.pane_settings_popover.is_some() {
             self.pane_settings_popover = None;
@@ -20129,10 +20273,67 @@ impl Workspace {
         let pane = tab.terminal_pane()?;
         let pr = pane.read(cx);
         let host = pr.server_host.clone();
+        let sess_id = pr.session.id.clone();
+        let sess_worker = pr.session.worker.clone();
+        let sess_exited = pr.session.exited;
         let title = pr.session.display_title();
         let short_dir = pr.session.short_dir();
         let agent = pr.session.agent.clone();
         let lat_str = pr.latency_ms.map(|ms| format!("{ms}ms")).unwrap_or_default();
+        let live_sess = self
+            .sessions_by_server
+            .get(&host)
+            .and_then(|l| l.iter().find(|s| s.id == sess_id));
+        let shared_with = live_sess
+            .map(|s| s.shared_with.clone())
+            .unwrap_or_else(|| pr.session.shared_with.clone());
+        let is_shared_incoming = live_sess
+            .map(|s| s.shared && s.shared_with.is_empty())
+            .unwrap_or(pr.session.shared && pr.session.shared_with.is_empty());
+        let incoming_ro = live_sess
+            .map(|s| s.read_only)
+            .unwrap_or(pr.session.read_only);
+        let has_shareable_workers = !sess_exited
+            && self.grants_by_server.get(&host).is_some_and(|grants| {
+                grants
+                    .iter()
+                    .any(|g| g.status == "active" && g.id != sess_worker)
+            });
+        let share_pill_host = host.clone();
+        let share_pill_sid = sess_id.clone();
+        let share_pill_summary: Option<(String, String, bool)> = if !shared_with.is_empty() {
+            let all_ro = shared_with.iter().all(|e| e.read_only);
+            let label = if shared_with.len() == 1 {
+                let e = &shared_with[0];
+                let name = self
+                    .grants_by_server
+                    .get(&host)
+                    .and_then(|gs| gs.iter().find(|g| g.id == e.grant_id))
+                    .map(|g| {
+                        if g.label.trim().is_empty() {
+                            g.id.clone()
+                        } else {
+                            g.label.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| e.grant_id.clone());
+                let mode = if e.read_only { "RO" } else { "Full" };
+                format!("{name} · {mode}")
+            } else {
+                format!("{} shared", shared_with.len())
+            };
+            let tip = shared_with
+                .iter()
+                .map(|e| {
+                    let mode = if e.read_only { "View Only" } else { "Full Control" };
+                    format!("@{} ({mode})", e.grant_id)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some((label, format!("Shared with {tip} — click to manage"), all_ro))
+        } else {
+            None
+        };
 
         let show_dir = !short_dir.is_empty() && short_dir != title;
         let show_agent_cmds = is_ai_coding_agent(&agent);
@@ -20217,7 +20418,163 @@ impl Workspace {
                                     .text_color(theme::ink_muted())
                                     .child(SharedString::from(lat_str)),
                             )
-                        }),
+                        })
+                        .when_some(share_pill_summary, |el, (lbl, tip, all_ro)| {
+                            let h_click = share_pill_host.clone();
+                            let s_click = share_pill_sid.clone();
+                            let (bg, border, fg) = if all_ro {
+                                (theme::waiting_tint(), theme::waiting(), theme::waiting())
+                            } else {
+                                (theme::accent_tint(), theme::accent(), theme::accent_link())
+                            };
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("bc-shared-{id_scope}")))
+                                    .ml(theme::s(4.0))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .h(theme::s(20.0))
+                                    .px(theme::s(7.0))
+                                    .rounded(theme::s(5.0))
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .hover(|s| s.opacity(0.88))
+                                    .active(|s| s.opacity(0.75))
+                                    .tooltip(tooltip::tip(tip, None))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::s(4.0))
+                                    .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, w, cx| {
+                                        cx.stop_propagation();
+                                        ws.open_session_share_popover(
+                                            h_click.clone(),
+                                            s_click.clone(),
+                                            ev.position(),
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icons::icon(
+                                        if all_ro { icons::EYE } else { icons::PERSON },
+                                        11.0,
+                                        fg,
+                                    ))
+                                    .child(
+                                        div()
+                                            .font_family(theme::mono_font_family())
+                                            .text_size(theme::st(10.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child(SharedString::from(lbl)),
+                                    ),
+                            )
+                        })
+                        .when(
+                            shared_with.is_empty() && is_shared_incoming,
+                            |el| {
+                                let (bg, border, fg, lbl) = if incoming_ro {
+                                    (
+                                        theme::waiting_tint(),
+                                        theme::waiting(),
+                                        theme::waiting(),
+                                        "Shared · View Only",
+                                    )
+                                } else {
+                                    (
+                                        theme::accent_tint(),
+                                        theme::accent(),
+                                        theme::accent_link(),
+                                        "Shared",
+                                    )
+                                };
+                                el.child(
+                                    div()
+                                        .ml(theme::s(4.0))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .h(theme::s(20.0))
+                                        .px(theme::s(7.0))
+                                        .rounded(theme::s(5.0))
+                                        .bg(bg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::s(4.0))
+                                        .child(icons::icon(
+                                            if incoming_ro {
+                                                icons::EYE
+                                            } else {
+                                                icons::PERSON
+                                            },
+                                            11.0,
+                                            fg,
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_family(theme::mono_font_family())
+                                                .text_size(theme::st(10.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(fg)
+                                                .child(lbl),
+                                        ),
+                                )
+                            },
+                        )
+                        .when(
+                            shared_with.is_empty() && !is_shared_incoming && has_shareable_workers,
+                            |el| {
+                                let h_click = share_pill_host.clone();
+                                let s_click = share_pill_sid.clone();
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("bc-share-btn-{id_scope}")))
+                                        .ml(theme::s(4.0))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .h(theme::s(20.0))
+                                        .px(theme::s(6.5))
+                                        .rounded(theme::s(5.0))
+                                        .bg(theme::bg_rail())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .hover(|s| {
+                                            s.bg(theme::bg_elevated())
+                                                .border_color(theme::border_strong())
+                                                .text_color(theme::ink_bright())
+                                        })
+                                        .active(|s| s.opacity(0.75))
+                                        .tooltip(tooltip::tip("Share this session with team workers", None))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::s(4.0))
+                                        .on_click(cx.listener(
+                                            move |ws, ev: &gpui::ClickEvent, w, cx| {
+                                                cx.stop_propagation();
+                                                ws.open_session_share_popover(
+                                                    h_click.clone(),
+                                                    s_click.clone(),
+                                                    ev.position(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child(icons::icon(icons::PERSON, 10.5, theme::ink_muted()))
+                                        .when(!in_split, |btn| {
+                                            btn.child(
+                                                div()
+                                                    .text_size(theme::st(10.5))
+                                                    .text_color(theme::ink_secondary())
+                                                    .child("Share"),
+                                            )
+                                        }),
+                                )
+                            },
+                        ),
                 )
                 .child(
                     div()
@@ -24202,6 +24559,7 @@ impl Render for Workspace {
                     armed_kill_id: armed_kill_id.as_deref(),
                     selected_sessions: &self.selected_sessions,
                     group_by_prefix: self.group_sessions_by_prefix,
+                    shared_only_filter: self.shared_only_filter,
                     collapsed_prefix_groups: &self.collapsed_prefix_groups,
                 },
                 move |act, w, cx| {
@@ -25527,6 +25885,7 @@ impl Render for Workspace {
         let animated_main = main_stage_dock.into_any_element();
 
         let pane_settings_el = render_pane_settings_popover(self, ws_entity.clone(), window, cx);
+        let session_share_el = render_session_share_popover(self, ws_entity.clone(), window);
         let music_deck_el = if self.music_deck_open {
             let ws_m = ws_entity.downgrade();
             let query_text = self.music_search_input.read(cx).value.clone();
@@ -25679,8 +26038,521 @@ impl Render for Workspace {
             .when_some(global_toast_el, |root, t| root.child(t))
             .when_some(settings_popup_el, |root, p| root.child(p))
             .when_some(pane_settings_el, |root, p| root.child(p))
+            .when_some(session_share_el, |root, p| root.child(p))
             .when_some(context_menu_el, |root, cm| root.child(cm))
     }
+}
+
+fn render_session_share_popover(
+    ws: &Workspace,
+    ws_entity: Entity<Workspace>,
+    window: &Window,
+) -> Option<AnyElement> {
+    let pop = ws.session_share_popover.as_ref()?;
+    if pop.window != window.window_handle() {
+        return None;
+    }
+    let host = pop.server_host.clone();
+    let sid = pop.session_id.clone();
+    let seq = pop.anim_seq;
+    let sess = ws
+        .sessions_by_server
+        .get(&host)
+        .and_then(|l| l.iter().find(|s| s.id == sid))?;
+    let title = sess.display_title();
+    let (_, agent_fg) = theme::agent_semantic_colors(&sess.agent);
+    let agent_ic = icons::agent_icon(&sess.agent);
+    let shares = &sess.shared_with;
+    let workers: Vec<GrantView> = ws
+        .grants_by_server
+        .get(&host)
+        .map(|gs| {
+            gs.iter()
+                .filter(|g| g.status == "active" && g.id != sess.worker)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let shared_count = shares.len();
+    let total_workers = workers.len();
+    let reduced_motion = ws.settings.reduced_motion || theme::reduced_motion();
+
+    let viewport = window.viewport_size();
+    let card_w = theme::sf(324.0).min((f32::from(viewport.width) - 16.0).max(240.0));
+    let rows_h = if workers.is_empty() {
+        68.0
+    } else {
+        (workers.len().min(6) as f32) * 40.0
+    };
+    let est_h = theme::sf(108.0 + rows_h);
+    let vh = f32::from(viewport.height).max(240.0);
+    let (x, y) = context_menu::clamp_menu_origin(pop.position, card_w, est_h.min(vh - 16.0), viewport);
+
+    let ws_close = ws_entity.clone();
+    let ws_close_l = ws_entity.clone();
+    let ws_close_r = ws_entity.clone();
+    let ws_clear = ws_entity.clone();
+    let ws_access = ws_entity.clone();
+    let host_clear = host.clone();
+    let sid_clear = sid.clone();
+
+    let summary_text = if total_workers == 0 {
+        "No active team workers on this server".to_string()
+    } else if shared_count == 0 {
+        "Private — only visible to you".to_string()
+    } else {
+        format!(
+            "Shared with {shared_count} of {total_workers} worker{}",
+            if total_workers == 1 { "" } else { "s" }
+        )
+    };
+
+    let card = div()
+        .id(SharedString::from(format!("share-pop-card-{seq}")))
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(card_w))
+        .max_h(px((vh - 16.0).max(180.0)))
+        .p(theme::s(12.0))
+        .rounded(theme::s(14.0))
+        .bg(theme::glass_surface())
+        .border_1()
+        .border_color(theme::glass_rim())
+        .shadow(crate::views::ui::elevation_popover())
+        .flex()
+        .flex_col()
+        .gap(theme::s(8.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        // Header
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(6.0))
+                .pb(theme::s(8.0))
+                .border_b_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(6.0))
+                        .overflow_hidden()
+                        .child(icons::icon(agent_ic, 13.5, agent_fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::st(12.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::ink_bright())
+                                .child(SharedString::from(format!("Share \"{title}\""))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s(4.0))
+                        .when(shared_count > 0, |row| {
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!("share-unshare-all-{seq}")))
+                                    .px(theme::s(7.0))
+                                    .py(theme::s(2.5))
+                                    .rounded(theme::s(5.0))
+                                    .bg(theme::danger_tint())
+                                    .border_1()
+                                    .border_color(theme::danger())
+                                    .hover(|s| s.opacity(0.88))
+                                    .active(|s| s.opacity(0.74))
+                                    .cursor_pointer()
+                                    .text_size(theme::st(10.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::danger())
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        ws_clear.update(cx, |ws, cx| {
+                                            ws.clear_session_shares(
+                                                host_clear.clone(),
+                                                sid_clear.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child("Unshare all"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("share-pop-close-{seq}")))
+                                .w(theme::s(20.0))
+                                .h(theme::s(20.0))
+                                .rounded(theme::s(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .active(|s| s.opacity(0.75))
+                                .tooltip(tooltip::tip("Close", Some("Esc")))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    ws_close.update(cx, |ws, cx| {
+                                        ws.session_share_popover = None;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icons::icon(icons::CLOSE, 12.0, theme::ink_muted())),
+                        ),
+                ),
+        )
+        // Summary line
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::s(6.0))
+                .child(
+                    div()
+                        .w(theme::s(6.0))
+                        .h(theme::s(6.0))
+                        .rounded_full()
+                        .bg(if shared_count > 0 {
+                            theme::ready()
+                        } else {
+                            theme::ink_muted()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(theme::st(11.0))
+                        .text_color(if shared_count > 0 {
+                            theme::ink_primary()
+                        } else {
+                            theme::ink_muted()
+                        })
+                        .child(SharedString::from(summary_text)),
+                ),
+        )
+        // Worker rows or empty state
+        .child(if workers.is_empty() {
+            div()
+                .py(theme::s(10.0))
+                .px(theme::s(8.0))
+                .rounded(theme::s(8.0))
+                .bg(theme::bg_rail())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::s(8.0))
+                .child(
+                    div()
+                        .text_size(theme::st(11.0))
+                        .text_color(theme::ink_muted())
+                        .child("Invite a teammate first to share sessions."),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("share-open-access-{seq}")))
+                        .flex_shrink_0()
+                        .px(theme::s(8.0))
+                        .py(theme::s(4.0))
+                        .rounded(theme::s(5.0))
+                        .bg(theme::btn_primary_bg())
+                        .hover(|s| s.bg(theme::btn_primary_hover()))
+                        .cursor_pointer()
+                        .text_size(theme::st(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::btn_primary_fg())
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            cx.stop_propagation();
+                            ws_access.update(cx, |ws, cx| {
+                                ws.session_share_popover = None;
+                                ws.set_view_mode(ViewMode::Access, Some(w), cx);
+                            });
+                        })
+                        .child("Access Control"),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!("share-pop-list-{seq}")))
+                .max_h(theme::s(260.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(theme::s(4.0))
+                .children(workers.into_iter().enumerate().map(|(widx, g)| {
+                    let existing = shares.iter().find(|e| e.grant_id == g.id);
+                    // 0 = Off, 1 = View Only, 2 = Full Control
+                    let cur_mode: u8 = match existing {
+                        None => 0,
+                        Some(e) if e.read_only => 1,
+                        Some(_) => 2,
+                    };
+                    let display = if g.label.trim().is_empty() {
+                        g.id.clone()
+                    } else {
+                        g.label.clone()
+                    };
+                    let show_handle = !g.label.trim().is_empty()
+                        && !g.label.trim().eq_ignore_ascii_case(&g.id);
+                    let dot_color = match cur_mode {
+                        2 => theme::ready(),
+                        1 => theme::waiting(),
+                        _ => theme::border_strong(),
+                    };
+
+                    let seg_btn = |mode_id: &'static str,
+                                   label: &'static str,
+                                   target_mode: u8,
+                                   ws_c: Entity<Workspace>,
+                                   h_c: String,
+                                   s_c: String,
+                                   g_c: String| {
+                        let active = cur_mode == target_mode;
+                        let (bg, fg, border) = if active {
+                            match target_mode {
+                                2 => (theme::accent_tint(), theme::accent_link(), theme::accent()),
+                                1 => (theme::waiting_tint(), theme::waiting(), theme::waiting()),
+                                _ => (
+                                    theme::bg_elevated(),
+                                    theme::ink_primary(),
+                                    theme::border_strong(),
+                                ),
+                            }
+                        } else {
+                            (
+                                gpui::rgba(0x0000_0000),
+                                theme::ink_muted(),
+                                gpui::rgba(0x0000_0000),
+                            )
+                        };
+                        div()
+                            .id(SharedString::from(format!(
+                                "share-seg-{seq}-{widx}-{mode_id}"
+                            )))
+                            .h(theme::s(22.0))
+                            .px(theme::s(8.0))
+                            .rounded(theme::s(5.0))
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .when(!active, |el| {
+                                el.hover(|s| {
+                                    s.bg(theme::bg_elevated()).text_color(theme::ink_primary())
+                                })
+                            })
+                            .active(|s| s.opacity(0.76))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(theme::st(10.5))
+                            .font_weight(if active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(fg)
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                if cur_mode == target_mode {
+                                    return;
+                                }
+                                let (enabled, ro) = match target_mode {
+                                    0 => (false, false),
+                                    1 => (true, true),
+                                    _ => (true, false),
+                                };
+                                ws_c.update(cx, |ws, cx| {
+                                    ws.toggle_session_share(
+                                        h_c.clone(),
+                                        s_c.clone(),
+                                        g_c.clone(),
+                                        enabled,
+                                        ro,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child(label)
+                    };
+
+                    div()
+                        .px(theme::s(8.0))
+                        .py(theme::s(6.0))
+                        .rounded(theme::s(8.0))
+                        .bg(if cur_mode > 0 {
+                            theme::bg_elevated()
+                        } else {
+                            theme::bg_rail()
+                        })
+                        .border_1()
+                        .border_color(if cur_mode > 0 {
+                            theme::border_strong()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme::s(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme::s(7.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(theme::s(7.0))
+                                        .h(theme::s(7.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(dot_color),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(theme::st(12.0))
+                                                .font_weight(if cur_mode > 0 {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::MEDIUM
+                                                })
+                                                .text_color(if cur_mode > 0 {
+                                                    theme::ink_bright()
+                                                } else {
+                                                    theme::ink_primary()
+                                                })
+                                                .child(SharedString::from(display)),
+                                        )
+                                        .when(show_handle, |col| {
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(theme::mono_font_family())
+                                                    .text_size(theme::st(9.5))
+                                                    .text_color(theme::ink_muted())
+                                                    .child(SharedString::from(format!(
+                                                        "@{}",
+                                                        g.id
+                                                    ))),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .p(px(2.0))
+                                .rounded(theme::s(7.0))
+                                .bg(theme::bg_canvas())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(seg_btn(
+                                    "off",
+                                    "Off",
+                                    0,
+                                    ws_entity.clone(),
+                                    host.clone(),
+                                    sid.clone(),
+                                    g.id.clone(),
+                                ))
+                                .child(seg_btn(
+                                    "ro",
+                                    "View",
+                                    1,
+                                    ws_entity.clone(),
+                                    host.clone(),
+                                    sid.clone(),
+                                    g.id.clone(),
+                                ))
+                                .child(seg_btn(
+                                    "full",
+                                    "Full",
+                                    2,
+                                    ws_entity.clone(),
+                                    host.clone(),
+                                    sid.clone(),
+                                    g.id.clone(),
+                                )),
+                        )
+                }))
+                .into_any_element()
+        })
+        // Footer hint
+        .child(
+            div()
+                .pt(theme::s(4.0))
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .text_size(theme::st(10.0))
+                .text_color(theme::ink_muted())
+                .child("Workers only see this session — changes apply live."),
+        );
+
+    let animated_card: AnyElement = if reduced_motion {
+        card.into_any_element()
+    } else {
+        card.with_animation(
+            SharedString::from(format!("share-pop-anim-{seq}")),
+            Animation::new(Duration::from_millis(145)).with_easing(theme::ease_apple_spring),
+            move |el, d| el.opacity(0.15 + 0.85 * d).top(px(y + theme::sf((1.0 - d) * -5.0))),
+        )
+        .into_any_element()
+    };
+
+    Some(
+        div()
+            .id(SharedString::from(format!("share-pop-backdrop-{seq}")))
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                ws_close_l.update(cx, |ws, cx| {
+                    ws.session_share_popover = None;
+                    cx.notify();
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                cx.stop_propagation();
+                ws_close_r.update(cx, |ws, cx| {
+                    ws.session_share_popover = None;
+                    cx.notify();
+                });
+            })
+            .child(animated_card)
+            .into_any_element(),
+    )
 }
 
 fn render_pane_settings_popover(
@@ -27856,7 +28728,12 @@ fn infer_toast_dedup_key(
     {
         return "srv-update".to_string();
     }
-    if lo.contains("screenshot") || lo.contains("clipboard image") || lo.contains("pasted image") {
+    if lo.contains("screenshot")
+        || lo.contains("clipboard image")
+        || lo.contains("pasted image")
+        || lo.starts_with("pasted ")
+        || lo.contains("image upload")
+    {
         return "clip-upload".to_string();
     }
     if lo.starts_with("copied") {

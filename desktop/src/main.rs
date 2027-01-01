@@ -389,12 +389,184 @@ fn register_native_menus(main_win: WindowHandle<Workspace>, cx: &mut App) {
     update_native_menus(sidebar_open, is_fullscreen, cx);
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DeepLinkIpcEndpoint {
+    port: u16,
+    secret: String,
+    pid: u32,
+}
+
+fn deep_link_ipc_path() -> std::path::PathBuf {
+    config::default_config_dir().join("desktop-ipc.json")
+}
+
+fn random_ipc_secret() -> String {
+    use sha2::{Digest, Sha256};
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.update(d.as_nanos().to_le_bytes());
+    }
+    for i in 0..4u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        hasher.update(h.finish().to_le_bytes());
+    }
+    hex::encode(&hasher.finalize()[..16])
+}
+
+/// Forwards a `srv://` or invite URL to an already-running `srv-desktop` instance on localhost,
+/// returning `true` when delivered so the helper process can exit cleanly without spawning a
+/// duplicate desktop window.
+fn forward_deep_link_to_endpoint(ep: &DeepLinkIpcEndpoint, url: &str) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    if ep.port == 0 || ep.secret.is_empty() {
+        return false;
+    }
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let clean_url = url.trim().replace(['\r', '\n'], "");
+    if write!(stream, "{} {}\n", ep.secret, clean_url).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut line).is_ok() && line.trim() == "OK"
+}
+
+fn try_forward_deep_link_to_running_instance(url: &str) -> bool {
+    let raw = match std::fs::read_to_string(deep_link_ipc_path()) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let ep: DeepLinkIpcEndpoint = match serde_json::from_str(&raw) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    if ep.pid == std::process::id() {
+        return false;
+    }
+    forward_deep_link_to_endpoint(&ep, url)
+}
+
+fn bind_deep_link_ipc_listener(
+    url_tx: tokio::sync::mpsc::UnboundedSender<String>,
+) -> Option<DeepLinkIpcEndpoint> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+    let local_addr = listener.local_addr().ok()?;
+    let secret = random_ipc_secret();
+    let ep = DeepLinkIpcEndpoint {
+        port: local_addr.port(),
+        secret: secret.clone(),
+        pid: std::process::id(),
+    };
+    let _ = std::thread::Builder::new()
+        .name("srv-deeplink-ipc".into())
+        .spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = conn.set_write_timeout(Some(Duration::from_millis(500)));
+                let mut reader = BufReader::new(conn);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    let trimmed = line.trim();
+                    if let Some((tok, url)) = trimmed.split_once(' ') {
+                        if tok == secret && !url.trim().is_empty() {
+                            let _ = url_tx.send(url.trim().to_string());
+                            let mut stream = reader.into_inner();
+                            let _ = stream.write_all(b"OK\n");
+                            let _ = stream.flush();
+                        }
+                    }
+                }
+            }
+        });
+    Some(ep)
+}
+
+fn spawn_deep_link_ipc_listener(url_tx: tokio::sync::mpsc::UnboundedSender<String>) {
+    let Some(ep) = bind_deep_link_ipc_listener(url_tx) else {
+        return;
+    };
+    let ipc_path = deep_link_ipc_path();
+    if let Some(parent) = ipc_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec(&ep) {
+        let tmp = ipc_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &ipc_path);
+        }
+    }
+}
+
+/// Ensures the OS `srv://` URL protocol points to the currently running `srv-desktop` binary
+/// even when installed via `install.ps1`, portable `.exe`, or after self-update.
+fn ensure_url_protocol_registered() {
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if updater::is_dev_build_exe(&exe) {
+            return;
+        }
+        let exe_str = exe.to_string_lossy();
+        let exe_clean = exe_str.strip_prefix(r"\\?\").unwrap_or(&exe_str);
+        let cmd = format!("\"{exe_clean}\" \"%1\"");
+        if let Ok(root) = windows_registry::CURRENT_USER.create(r"Software\Classes\srv") {
+            let _ = root.set_string("", "URL:SRV Workspace Invite");
+            let _ = root.set_string("URL Protocol", "");
+            if let Ok(icon) = root.create("DefaultIcon") {
+                let _ = icon.set_string("", format!("\"{exe_clean}\",0"));
+            }
+            if let Ok(open_cmd) = root.create(r"shell\open\command") {
+                let _ = open_cmd.set_string("", cmd);
+            }
+        }
+    }
+}
+
 fn main() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     configure_linux_allocator();
 
     updater::maybe_handoff_to_user_update();
     updater::cleanup_stale_update_artifacts();
+
+    let initial_invite_url = std::env::args().skip(1).find(|a| {
+        let low = a.to_ascii_lowercase();
+        low.starts_with("srv://") || low.starts_with("https://") || low.starts_with("http://")
+    });
+    if let Some(ref url) = initial_invite_url {
+        if try_forward_deep_link_to_running_instance(url) {
+            return;
+        }
+    }
+
+    ensure_url_protocol_registered();
+
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -404,13 +576,8 @@ fn main() {
             .expect("failed to start tokio runtime"),
     );
 
-    let initial_invite_url = std::env::args()
-        .skip(1)
-        .find(|a| {
-            let low = a.to_ascii_lowercase();
-            low.starts_with("srv://") || low.starts_with("https://") || low.starts_with("http://")
-        });
     let (url_tx, mut url_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    spawn_deep_link_ipc_listener(url_tx.clone());
     if let Some(u) = initial_invite_url {
         let _ = url_tx.send(u);
     }
@@ -450,6 +617,7 @@ fn main() {
         cx.spawn(async move |cx| {
             while let Some(url) = url_rx.recv().await {
                 let _ = cx.update(|cx| {
+                    cx.activate(true);
                     let _ = win_url.update(cx, |ws, window, cx| {
                         ws.handle_deep_link_url(url, window, cx);
                     });
@@ -458,4 +626,26 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod deep_link_ipc_tests {
+    use super::*;
+
+    #[test]
+    fn deep_link_ipc_delivers_valid_secret_and_rejects_wrong_secret() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ep = bind_deep_link_ipc_listener(tx).expect("bind ipc");
+        let bad = DeepLinkIpcEndpoint {
+            port: ep.port,
+            secret: "wrong-secret".into(),
+            pid: 0,
+        };
+        assert!(!forward_deep_link_to_endpoint(&bad, "srv://join?host=a&code=1234"));
+        assert!(rx.try_recv().is_err());
+
+        let link = "srv://join?host=srv.example.com&code=ABCD-EF23";
+        assert!(forward_deep_link_to_endpoint(&ep, link));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some(link));
+    }
 }

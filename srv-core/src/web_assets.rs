@@ -83,6 +83,7 @@ embedded_assets! {
     "join.js" => ("../../web-assets/join.js", "text/javascript; charset=utf-8", true, true),
     "login.js" => ("../../web-assets/login.js", "text/javascript; charset=utf-8", true, true),
     "viewport.js" => ("../../web-assets/viewport.js", "text/javascript; charset=utf-8", true, true),
+    "perf_core.js" => ("../../web-assets/perf_core.js", "text/javascript; charset=utf-8", true, true),
     "style.css" => ("../../web-assets/style.css", "text/css; charset=utf-8", true, true),
     "app.js" => ("../../web-assets/app.js", "text/javascript; charset=utf-8", true, true),
     "access.js" => ("../../web-assets/access.js", "text/javascript; charset=utf-8", true, true),
@@ -119,13 +120,141 @@ pub fn etag_matches(header_val: &str, etag: &str) -> bool {
     false
 }
 
-/// Serves an embedded asset with gzip pre-compression, `Vary: Accept-Encoding`, and `304 Not Modified`.
+/// Deterministic 12-hex content hash across all embedded Web UI assets so browsers, PWAs,
+/// and long-lived mobile tabs immediately bust stale CSS/JS caches after any server update.
+pub fn assets_bundle_version() -> &'static str {
+    static VER: OnceLock<String> = OnceLock::new();
+    VER.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        for name in [
+            "index.html",
+            "join.html",
+            "join.js",
+            "style.css",
+            "perf_core.js",
+            "app.js",
+            "ui.js",
+            "controls.js",
+            "composer.js",
+            "files.js",
+            "access.js",
+            "reader.js",
+            "viewport.js",
+            "outbox.js",
+            "geometry.js",
+            "panel.js",
+            "onboard.js",
+        ] {
+            if let Some(a) = get_asset(name) {
+                hasher.update(name.as_bytes());
+                hasher.update(b":");
+                hasher.update(a.raw);
+            }
+        }
+        hex::encode(&hasher.finalize()[..6])
+    })
+}
+
+fn versioned_index_html() -> (&'static [u8], Option<&'static Bytes>) {
+    struct VersionedIndex {
+        raw: Vec<u8>,
+        gz: Option<Bytes>,
+    }
+    static IDX: OnceLock<VersionedIndex> = OnceLock::new();
+    let v = IDX.get_or_init(|| {
+        let ver = assets_bundle_version();
+        let src = std::str::from_utf8(get_asset("index.html").map(|a| a.raw).unwrap_or(b""))
+            .unwrap_or("");
+        let mut out = src.replace(
+            "href=\"style.css\"",
+            &format!("href=\"style.css?v={ver}\""),
+        );
+        for js in [
+            "viewport.js",
+            "perf_core.js",
+            "reader.js",
+            "ui.js",
+            "controls.js",
+            "composer.js",
+            "outbox.js",
+            "geometry.js",
+            "panel.js",
+            "files.js",
+            "onboard.js",
+            "access.js",
+            "app.js",
+        ] {
+            out = out.replace(
+                &format!("src=\"{js}\""),
+                &format!("src=\"{js}?v={ver}\""),
+            );
+        }
+        out = out.replace(
+            "</head>",
+            &format!("<meta name=\"srv-assets\" content=\"{ver}\">\n</head>"),
+        );
+        let raw = out.into_bytes();
+        let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::best());
+        let gz = if enc.write_all(&raw).is_ok() {
+            enc.finish()
+                .ok()
+                .filter(|done| done.len() < raw.len())
+                .map(Bytes::from)
+        } else {
+            None
+        };
+        VersionedIndex { raw, gz }
+    });
+    (&v.raw, v.gz.as_ref())
+}
+
+fn versioned_join_html() -> (&'static [u8], Option<&'static Bytes>) {
+    struct VersionedJoin {
+        raw: Vec<u8>,
+        gz: Option<Bytes>,
+    }
+    static JOIN: OnceLock<VersionedJoin> = OnceLock::new();
+    let v = JOIN.get_or_init(|| {
+        let ver = assets_bundle_version();
+        let src = std::str::from_utf8(get_asset("join.html").map(|a| a.raw).unwrap_or(b""))
+            .unwrap_or("");
+        let out = src
+            .replace(
+                "href=\"/join/style.css\"",
+                &format!("href=\"/join/style.css?v={ver}\""),
+            )
+            .replace(
+                "src=\"/join/viewport.js\"",
+                &format!("src=\"/join/viewport.js?v={ver}\""),
+            )
+            .replace(
+                "src=\"/join/join.js\"",
+                &format!("src=\"/join/join.js?v={ver}\""),
+            );
+        let raw = out.into_bytes();
+        let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::best());
+        let gz = if enc.write_all(&raw).is_ok() {
+            enc.finish()
+                .ok()
+                .filter(|done| done.len() < raw.len())
+                .map(Bytes::from)
+        } else {
+            None
+        };
+        VersionedJoin { raw, gz }
+    });
+    (&v.raw, v.gz.as_ref())
+}
+
+/// Serves an embedded asset with gzip pre-compression, `Vary: Accept-Encoding`, `X-Srv-Assets`,
+/// and `304 Not Modified`.
 pub fn serve_asset(
     name: &str,
     accept_encoding: &str,
     if_none_match: &str,
 ) -> Option<Response<Full<Bytes>>> {
     let entry = get_asset(name)?;
+    let bundle_ver = assets_bundle_version();
     if entry.cacheable && etag_matches(if_none_match, &entry.etag) {
         return Some(
             Response::builder()
@@ -134,6 +263,7 @@ pub fn serve_asset(
                 .header(header::VARY, "Accept-Encoding")
                 .header(header::CACHE_CONTROL, "private, no-cache")
                 .header(header::ETAG, entry.etag.as_str())
+                .header("x-srv-assets", bundle_ver)
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         );
@@ -142,7 +272,8 @@ pub fn serve_asset(
     let mut b = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, entry.content_type)
-        .header(header::VARY, "Accept-Encoding");
+        .header(header::VARY, "Accept-Encoding")
+        .header("x-srv-assets", bundle_ver);
     if entry.cacheable {
         b = b
             .header(header::CACHE_CONTROL, "private, no-cache")
@@ -151,7 +282,31 @@ pub fn serve_asset(
         b = b.header(header::CACHE_CONTROL, "no-store");
     }
 
-    let body = if accept_encoding.contains("gzip") {
+    let body = if name == "index.html" {
+        let (raw, gz) = versioned_index_html();
+        if accept_encoding.contains("gzip") {
+            if let Some(gz_bytes) = gz {
+                b = b.header(header::CONTENT_ENCODING, "gzip");
+                gz_bytes.clone()
+            } else {
+                Bytes::from_static(raw)
+            }
+        } else {
+            Bytes::from_static(raw)
+        }
+    } else if name == "join.html" {
+        let (raw, gz) = versioned_join_html();
+        if accept_encoding.contains("gzip") {
+            if let Some(gz_bytes) = gz {
+                b = b.header(header::CONTENT_ENCODING, "gzip");
+                gz_bytes.clone()
+            } else {
+                Bytes::from_static(raw)
+            }
+        } else {
+            Bytes::from_static(raw)
+        }
+    } else if accept_encoding.contains("gzip") {
         if let Some(gz) = &entry.gz {
             b = b.header(header::CONTENT_ENCODING, "gzip");
             gz.clone()
@@ -187,5 +342,20 @@ mod tests {
 
         let not_mod = serve_asset("vendor/xterm.js", "gzip", etag).unwrap();
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            not_mod.headers().get("x-srv-assets").unwrap().to_str().unwrap(),
+            assets_bundle_version()
+        );
+
+        let idx = serve_asset("index.html", "", "").unwrap();
+        assert_eq!(idx.status(), StatusCode::OK);
+        let ver = assets_bundle_version();
+        let html = std::str::from_utf8(versioned_index_html().0).unwrap_or("");
+        let perf = serve_asset("perf_core.js", "gzip", "").unwrap();
+        assert_eq!(perf.status(), StatusCode::OK);
+        assert!(html.contains(&format!("href=\"style.css?v={ver}\"")));
+        assert!(html.contains(&format!("src=\"perf_core.js?v={ver}\"")));
+        assert!(html.contains(&format!("src=\"app.js?v={ver}\"")));
+        assert!(html.contains(&format!("<meta name=\"srv-assets\" content=\"{ver}\">")));
     }
 }

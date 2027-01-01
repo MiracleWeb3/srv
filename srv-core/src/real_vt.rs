@@ -531,12 +531,32 @@ impl RealVt {
         }
     }
 
-    /// Extracts up to `max_lines` of scrollback + visible screen plain text.
+    /// Extracts up to `max_lines` of scrollback + visible screen plain text,
+    /// trimming trailing empty screen rows so `lines=20` on a 40-row PTY never
+    /// returns 20 blank lines.
     pub fn render_output_text(&self, max_lines: usize) -> String {
         let grid = self.term.grid();
         let hist = grid.history_size();
-        let total = hist + self.rows;
-        let want = max_lines.min(total);
+        // Find the last non-blank visible row (fall back to row 0 if completely empty).
+        let mut last_non_empty_vis: Option<usize> = None;
+        let mut probe = String::with_capacity(self.cols.min(160));
+        for r in (0..self.rows).rev() {
+            probe.clear();
+            self.render_grid_line_plain(Line(r as i32), &mut probe);
+            if !probe.is_empty() {
+                last_non_empty_vis = Some(r);
+                break;
+            }
+        }
+        let effective_vis = match last_non_empty_vis {
+            Some(r) => r + 1,
+            None => 0,
+        };
+        let total = hist + effective_vis;
+        if total == 0 {
+            return String::new();
+        }
+        let want = max_lines.max(1).min(total);
         let start_idx = total.saturating_sub(want);
         let mut out = String::with_capacity(want * (self.cols.min(120) + 2));
         for idx in start_idx..total {

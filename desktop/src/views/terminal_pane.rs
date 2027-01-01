@@ -264,7 +264,8 @@ pub struct TerminalPane {
     last_bg_activity_ping: Option<Instant>,
     motion_ticking: bool,
     last_motion_tick: Instant,
-    paste_in_flight: bool,
+    paste_in_flight: Option<(u64, Instant)>,
+    paste_gen: u64,
 }
 
 impl TerminalPane {
@@ -388,7 +389,8 @@ impl TerminalPane {
             last_bg_activity_ping: None,
             motion_ticking: false,
             last_motion_tick: Instant::now(),
-            paste_in_flight: false,
+            paste_in_flight: None,
+            paste_gen: 0,
         };
 
         pane.connect_stream(cx);
@@ -1193,14 +1195,20 @@ impl TerminalPane {
             return;
         }
 
-        // Single-flight guard prevents key-repeat or impatient retries from spawning duplicate uploads.
-        if self.paste_in_flight {
-            self.set_toast("Still uploading previous screenshot…".into(), false, cx);
-            return;
+        // Single-flight guard prevents key-repeat or impatient retries from spawning duplicate
+        // uploads, with a hard 18s watchdog so a wedged OS clipboard/socket can never lock paste.
+        if let Some((_, started_at)) = self.paste_in_flight {
+            if started_at.elapsed() < Duration::from_secs(18) {
+                self.set_toast("Screenshot still uploading…".into(), false, cx);
+                return;
+            }
         }
-        self.paste_in_flight = true;
+        self.paste_gen = self.paste_gen.wrapping_add(1);
+        let gen = self.paste_gen;
+        self.paste_in_flight = Some((gen, Instant::now()));
 
-        if matches!(gpui_clip, Some(GpuiClipboardSnapshot::Image { .. })) {
+        let showed_uploading = matches!(gpui_clip, Some(GpuiClipboardSnapshot::Image { .. }));
+        if showed_uploading {
             self.set_toast("Uploading screenshot…".into(), false, cx);
         }
 
@@ -1210,115 +1218,156 @@ impl TerminalPane {
         let bracketed = self.emulator.bracketed_paste();
         let out_tx = self.out_tx.clone();
         let rt = self.rt.clone();
-        let (res_tx, res_rx) = tokio::sync::oneshot::channel::<Result<Option<String>, String>>();
+        enum PasteEvent {
+            Progress(String),
+            Done(Result<Option<String>, String>),
+        }
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<PasteEvent>();
 
         rt.spawn(async move {
             let started = Instant::now();
-            let payload: Result<ClipboardPayload, String> = match gpui_clip {
-                Some(GpuiClipboardSnapshot::Image { bytes, format }) => {
-                    tokio::task::spawn_blocking(move || {
-                        clipboard::prepare_encoded_image(bytes, Some(format))
-                    })
+            let ev_tx_inner = ev_tx.clone();
+            let run = async move {
+                let payload: Result<ClipboardPayload, String> = match gpui_clip {
+                    Some(GpuiClipboardSnapshot::Image { bytes, format }) => {
+                        tokio::task::spawn_blocking(move || {
+                            clipboard::prepare_encoded_image(bytes, Some(format))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                        .map(|prep| ClipboardPayload::Image {
+                            bytes: prep.bytes,
+                            mime: prep.mime,
+                            width: prep.width,
+                            height: prep.height,
+                            raw_bytes: prep.raw_bytes,
+                            sha256: prep.sha256,
+                        })
+                    }
+                    _ => match tokio::time::timeout(
+                        Duration::from_secs(4),
+                        tokio::task::spawn_blocking(clipboard::read_clipboard_or_primary),
+                    )
                     .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()))
-                    .map(|prep| ClipboardPayload::Image {
-                        bytes: prep.bytes,
-                        mime: prep.mime,
-                        width: prep.width,
-                        height: prep.height,
-                        raw_bytes: prep.raw_bytes,
-                        sha256: prep.sha256,
-                    })
+                    {
+                        Ok(joined) => joined
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| e.to_string())),
+                        Err(_) => Err("OS clipboard timed out".into()),
+                    },
+                };
+
+                match payload {
+                    Ok(ClipboardPayload::Image {
+                        bytes,
+                        mime,
+                        width,
+                        height,
+                        raw_bytes,
+                        sha256,
+                    }) => {
+                        let kb = (bytes.len() + 1023) / 1024;
+                        if let Some(cached_path) =
+                            clipboard::lookup_cached_upload(&server_base, &sha256)
+                        {
+                            if let Some(tx) = out_tx {
+                                let insert = format!("{cached_path} ");
+                                let _ = tx.send(TerminalOutbound::RawBytes(insert.into_bytes()));
+                            }
+                            let ms = started.elapsed().as_millis();
+                            return Ok(Some(format!(
+                                "Pasted {kb} KB ({width}x{height}, cached) in {ms} ms"
+                            )));
+                        }
+
+                        if !showed_uploading {
+                            let _ = ev_tx_inner
+                                .send(PasteEvent::Progress("Uploading screenshot…".into()));
+                        }
+
+                        match client
+                            .upload_image_with_paste(&sid, bytes.clone(), mime, true)
+                            .await
+                        {
+                            Ok(uploaded) => {
+                                let ms = started.elapsed().as_millis();
+                                clipboard::remember_cached_upload(
+                                    &server_base,
+                                    sha256,
+                                    uploaded.path.clone(),
+                                );
+                                if !uploaded.pasted {
+                                    if let Some(tx) = out_tx {
+                                        let insert = format!("{} ", uploaded.path);
+                                        let _ = tx.send(TerminalOutbound::RawBytes(
+                                            insert.into_bytes(),
+                                        ));
+                                    }
+                                }
+                                let saved_note = if raw_bytes > bytes.len() + 32 * 1024 {
+                                    let pct = 100u64.saturating_sub(
+                                        ((bytes.len() as u64) * 100) / (raw_bytes.max(1) as u64),
+                                    );
+                                    format!(", -{pct}%")
+                                } else {
+                                    String::new()
+                                };
+                                Ok(Some(format!(
+                                    "Pasted {kb} KB ({width}x{height}{saved_note}) in {ms} ms"
+                                )))
+                            }
+                            Err(e) => Err(format!("Image upload failed: {e}")),
+                        }
+                    }
+                    Ok(ClipboardPayload::Text(text)) => {
+                        if let Some(tx) = out_tx {
+                            let bytes = clipboard::format_paste_bytes(&text, bracketed);
+                            let _ = tx.send(TerminalOutbound::RawBytes(bytes));
+                        }
+                        Ok(None)
+                    }
+                    Ok(ClipboardPayload::Empty) => Ok(Some("Clipboard is empty".into())),
+                    Err(e) => Err(format!("Clipboard error: {e}")),
                 }
-                _ => tokio::task::spawn_blocking(clipboard::read_clipboard_or_primary)
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string())),
             };
 
-            match payload {
-                Ok(ClipboardPayload::Image {
-                    bytes,
-                    mime,
-                    width,
-                    height,
-                    raw_bytes,
-                    sha256,
-                }) => {
-                    let kb = (bytes.len() + 1023) / 1024;
-                    if let Some(cached_path) = clipboard::lookup_cached_upload(&server_base, &sha256) {
-                        if let Some(tx) = out_tx {
-                            let insert = format!("{cached_path} ");
-                            let _ = tx.send(TerminalOutbound::RawBytes(insert.into_bytes()));
-                        }
-                        let ms = started.elapsed().as_millis();
-                        let _ = res_tx.send(Ok(Some(format!(
-                            "Pasted {kb} KB ({width}x{height}, cached) in {ms} ms"
-                        ))));
-                        return;
-                    }
-
-                    match client
-                        .upload_image_with_paste(&sid, bytes.clone(), mime, true)
-                        .await
-                    {
-                        Ok(uploaded) => {
-                            let ms = started.elapsed().as_millis();
-                            clipboard::remember_cached_upload(
-                                &server_base,
-                                sha256,
-                                uploaded.path.clone(),
-                            );
-                            if !uploaded.pasted {
-                                if let Some(tx) = out_tx {
-                                    let insert = format!("{} ", uploaded.path);
-                                    let _ = tx.send(TerminalOutbound::RawBytes(insert.into_bytes()));
-                                }
-                            }
-                            let saved_note = if raw_bytes > bytes.len() + 32 * 1024 {
-                                let pct = 100u64.saturating_sub(
-                                    ((bytes.len() as u64) * 100) / (raw_bytes.max(1) as u64),
-                                );
-                                format!(", -{pct}%")
-                            } else {
-                                String::new()
-                            };
-                            let _ = res_tx.send(Ok(Some(format!(
-                                "Pasted {kb} KB ({width}x{height}{saved_note}) in {ms} ms"
-                            ))));
-                        }
-                        Err(e) => {
-                            let _ = res_tx.send(Err(format!("Image upload failed: {e}")));
-                        }
-                    }
-                }
-                Ok(ClipboardPayload::Text(text)) => {
-                    if let Some(tx) = out_tx {
-                        let bytes = clipboard::format_paste_bytes(&text, bracketed);
-                        let _ = tx.send(TerminalOutbound::RawBytes(bytes));
-                    }
-                    let _ = res_tx.send(Ok(None));
-                }
-                Ok(ClipboardPayload::Empty) => {
-                    let _ = res_tx.send(Ok(Some("Clipboard is empty".into())));
-                }
-                Err(e) => {
-                    let _ = res_tx.send(Err(format!("Clipboard error: {e}")));
-                }
-            }
+            let final_res = match tokio::time::timeout(Duration::from_secs(18), run).await {
+                Ok(r) => r,
+                Err(_) => Err("Image upload timed out (18s)".into()),
+            };
+            let _ = ev_tx.send(PasteEvent::Done(final_res));
         });
 
         cx.spawn(async move |this, cx| {
-            let result = res_rx.await;
-            let _ = this.update(cx, |pane, cx| {
-                pane.paste_in_flight = false;
-                if let Ok(res) = result {
-                    match res {
-                        Ok(Some(msg)) => pane.set_toast(msg, false, cx),
-                        Ok(None) => {}
-                        Err(err) => pane.set_toast(err, true, cx),
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    PasteEvent::Progress(msg) => {
+                        let _ = this.update(cx, |pane, cx| {
+                            if pane.paste_in_flight.is_some_and(|(g, _)| g == gen) {
+                                pane.set_toast(msg, false, cx);
+                            }
+                        });
                     }
+                    PasteEvent::Done(res) => {
+                        let _ = this.update(cx, |pane, cx| {
+                            if pane.paste_in_flight.is_some_and(|(g, _)| g == gen) {
+                                pane.paste_in_flight = None;
+                            }
+                            match res {
+                                Ok(Some(msg)) => pane.set_toast(msg, false, cx),
+                                Ok(None) => {}
+                                Err(err) => pane.set_toast(err, true, cx),
+                            }
+                        });
+                        break;
+                    }
+                }
+            }
+            // Safety clear if task exited/dropped without emitting Done.
+            let _ = this.update(cx, |pane, _| {
+                if pane.paste_in_flight.is_some_and(|(g, _)| g == gen) {
+                    pane.paste_in_flight = None;
                 }
             });
         })

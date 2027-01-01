@@ -1,6 +1,6 @@
 [package]
 name = "srv-desktop"
-version = "0.9.50"
+version = "0.9.51"
 edition = "2021"
 description = "Native GPUI desktop workspace for SRV"
 
@@ -32,6 +32,9 @@ symphonia = { version = "0.5.4", default-features = false, features = ["aac", "f
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 x11rb = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.5"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

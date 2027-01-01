@@ -32,6 +32,9 @@
     if (h !== lastH) {
       lastH = h;
       root.style.setProperty('--vvh', h + 'px');
+      if (kbOpen) {
+        requestAnimationFrame(() => window.srvSyncKeyboardView?.());
+      }
     }
     if (top !== lastT) {
       lastT = top;
@@ -40,9 +43,9 @@
     if (kbOpen !== lastKb) {
       lastKb = kbOpen;
       root.dataset.kb = kbOpen ? '1' : '0';
+      requestAnimationFrame(() => window.srvSyncKeyboardView?.());
       if (kbOpen) {
-        const tv = document.getElementById('terminal-view');
-        if (tv) requestAnimationFrame(() => { tv.scrollTop = tv.scrollHeight; });
+        setTimeout(() => window.srvSyncKeyboardView?.(), 120);
       }
       window.dispatchEvent(new CustomEvent('srv:keyboard', { detail: { open: kbOpen } }));
     }

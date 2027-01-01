@@ -1,12 +1,5 @@
-//! Dual-Plane Agent Bridge, Zero-Polling Barrier Wait, Ask-Batch & Parallel Fleet Spawner.
-//!
-//! Direct Rust port of Go `internal/web/agent_bridge.go` (1,392 LOC) + `internal/web/fleet.go` (1,190 LOC):
-//! - Zero-regex approval prompt detection (`detect_waiting_approval`) & compact state extraction (`<1 KiB`).
-//! - Dual-Plane `POST /api/sessions/{id}/ask` (fire-and-forget `wait: false` async FIFO queue in `<20µs`,
-//!   or event-driven `wait: true` waiting on `Notify` + `done_marker` + `X-Srv-Hop` anti-loop budget).
-//! - Single-RTT `POST /api/sessions/ask-batch` (up to 32 concurrent prompts).
-//! - Event-driven `POST /api/sessions/wait` (`any` / `all` + `marker`, zero blind polling).
-//! - Parallel `POST /api/sessions/fleet` with atomic per-repo-locked `git worktree add`.
+//! Dual-Plane Agent Bridge, 3-Signal State Detectors, Zero-Polling Barrier Wait,
+//! Concurrent Ask-Batch, Worktree Lifecycle & Parallel Fleet Spawner.
 
 use crate::ansi::clean;
 use crate::pty_worker::{LaunchSpec, PtyHub, PtySession, SessionInfo};
@@ -59,12 +52,16 @@ pub struct AskResponse {
     pub agent: String,
     pub dir: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state: String,
     pub source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reply: String,
     pub waiting: bool,
     pub exited: bool,
     pub busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_pct: Option<u8>,
     pub hop: i32,
     pub elapsed_ms: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -76,12 +73,28 @@ pub struct AskBatchItem {
     pub session: String,
     pub prompt: String,
     #[serde(default)]
+    pub wait: Option<bool>,
+    #[serde(default)]
+    pub timeout_sec: u64,
+    #[serde(default)]
+    pub idle_ms: u64,
+    #[serde(default)]
+    pub done_marker: String,
+    #[serde(default)]
     pub idempotency_key: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AskBatchRequest {
     pub prompts: Vec<AskBatchItem>,
+    #[serde(default)]
+    pub wait: bool,
+    #[serde(default)]
+    pub timeout_sec: u64,
+    #[serde(default)]
+    pub idle_ms: u64,
+    #[serde(default)]
+    pub done_marker: String,
     #[serde(default)]
     pub hop: i32,
     #[serde(default)]
@@ -96,6 +109,16 @@ pub struct AskBatchItemResult {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reply: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exited: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
 }
@@ -126,6 +149,8 @@ pub struct WaitMatchItem {
     pub name: String,
     pub state: String,
     pub matched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_line: String,
 }
@@ -175,12 +200,12 @@ pub struct FleetResponse {
     pub elapsed_ms: i64,
 }
 
-/// Zero-regex approval prompt detector matching all 18 Go patterns in `internal/web/access.go`.
+/// Zero-regex approval prompt detector matching all standard CLI agent confirmation banners.
 pub fn detect_waiting_approval(preview_lines: &[String], is_shell: bool, exited: bool) -> bool {
     if is_shell || exited || preview_lines.is_empty() {
         return false;
     }
-    let start = preview_lines.len().saturating_sub(12);
+    let start = preview_lines.len().saturating_sub(14);
     let mut lower = String::with_capacity(512);
     for l in &preview_lines[start..] {
         for ch in l.chars() {
@@ -198,6 +223,9 @@ pub fn detect_waiting_approval(preview_lines: &[String], is_shell: bool, exited:
         "allow this action",
         "waiting for approval",
         "do you want to proceed",
+        "do you trust the files",
+        "trust this folder",
+        "yes, i trust",
         "yes, allow",
         "allow once",
         "enter to select",
@@ -211,6 +239,107 @@ pub fn detect_waiting_approval(preview_lines: &[String], is_shell: bool, exited:
         "login to openai?",
     ];
     NEEDLES.iter().any(|n| lower.contains(n))
+}
+
+/// Detects initial workspace/folder trust prompts (used by `auto_trust` on fresh sessions).
+pub fn detect_trust_prompt(preview_lines: &[String]) -> bool {
+    if preview_lines.is_empty() {
+        return false;
+    }
+    let start = preview_lines.len().saturating_sub(14);
+    let joined = preview_lines[start..].join("\n").to_ascii_lowercase();
+    joined.contains("trust this folder")
+        || joined.contains("do you trust the files")
+        || joined.contains("yes, i trust")
+        || joined.contains("quick safety check")
+        || joined.contains("trust workspace")
+}
+
+/// Detects whether an AI coding agent's VT output indicates active thinking/tool execution.
+pub fn detect_agent_working_vt(preview_lines: &[String]) -> bool {
+    if preview_lines.is_empty() {
+        return false;
+    }
+    let start = preview_lines.len().saturating_sub(10);
+    for raw in &preview_lines[start..] {
+        let low = raw.to_ascii_lowercase();
+        if low.contains("esc to interrupt")
+            || low.contains("ctrl+c to interrupt")
+            || low.contains("ctrl-c to cancel")
+            || low.contains("thinking...")
+            || low.contains("thinking…")
+            || low.contains("generating...")
+            || low.contains("working...")
+            || low.contains("running tool")
+            || low.contains("executing ")
+            || raw.contains('⠋')
+            || raw.contains('⠙')
+            || raw.contains('⠹')
+            || raw.contains('⠸')
+            || raw.contains('⠼')
+            || raw.contains('⠴')
+            || raw.contains('⠦')
+            || raw.contains('⠧')
+            || raw.contains('⠇')
+            || raw.contains('⠏')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects whether a freshly-spawned interactive agent has finished booting and shows an input prompt.
+pub fn detect_agent_ready_vt(agent: &str, preview_lines: &[String]) -> bool {
+    if preview_lines.is_empty() {
+        return false;
+    }
+    let joined = preview_lines.join("\n");
+    let low = joined.to_ascii_lowercase();
+    let ag = agent.trim().to_ascii_lowercase();
+
+    // Still showing startup splash/loading banner -> definitely booting
+    if low.contains("initializing") || low.contains("starting up") || low.contains("connecting...") {
+        return false;
+    }
+    if ag == "agy" || ag.contains("antigravity") {
+        // Agy shows `Introducing ...` while loading plugins/MCPs, then `READY` or `❯` / `>` prompt.
+        if joined.contains("Introducing") && !joined.contains("READY") {
+            return false;
+        }
+        return joined.contains("READY")
+            || preview_lines
+                .iter()
+                .rev()
+                .take(6)
+                .any(|l| {
+                    let t = l.trim();
+                    t.starts_with('❯') || t.starts_with("> ") || t == ">" || t.contains("Type a message")
+                });
+    }
+    if ag == "claude" {
+        return preview_lines.iter().rev().take(8).any(|l| {
+            let t = l.trim();
+            t.starts_with('❯')
+                || t.starts_with("> ")
+                || t == ">"
+                || t.contains("Try \"")
+                || t.contains("? for shortcuts")
+                || t.contains("bypass permissions")
+        });
+    }
+    if ag == "codex" || ag == "gemini" || ag == "opencode" || ag == "jcode" {
+        return preview_lines.iter().rev().take(6).any(|l| {
+            let t = l.trim();
+            t.starts_with('❯')
+                || t.starts_with('>')
+                || t.starts_with("›")
+                || t.contains("Type your message")
+                || t.contains("READY")
+        });
+    }
+    // Generic agent fallback: non-empty output that is not a spinner.
+    !detect_agent_working_vt(preview_lines)
 }
 
 /// Extracts `ctx_pct` (0..=100) from terminal status lines with zero regex overhead.
@@ -295,21 +424,22 @@ fn repo_worktree_lock(repo: &Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
-/// Atomically creates (or idempotently reuses) a git worktree for a fleet session.
+fn expand_home(home: &Path, raw: &str) -> PathBuf {
+    let t = raw.trim();
+    if t == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = t.strip_prefix("~/") {
+        home.join(rest)
+    } else if Path::new(t).is_absolute() {
+        PathBuf::from(t)
+    } else {
+        home.join(t)
+    }
+}
+
+/// Atomically creates (or idempotently reuses) a git worktree for a session.
 pub async fn prepare_worktree(home: &Path, spec: &WorktreeSpec, fallback_dir: &str) -> Result<String> {
-    let expand = |p: &str| -> PathBuf {
-        let t = p.trim();
-        if t == "~" {
-            home.to_path_buf()
-        } else if let Some(rest) = t.strip_prefix("~/") {
-            home.join(rest)
-        } else if Path::new(t).is_absolute() {
-            PathBuf::from(t)
-        } else {
-            home.join(t)
-        }
-    };
-    let repo = expand(&spec.repo);
+    let repo = expand_home(home, &spec.repo);
     let branch = spec.branch.trim();
     if spec.repo.trim().is_empty() || branch.is_empty() {
         return Err(anyhow!("worktree requires non-empty repo and branch"));
@@ -318,13 +448,19 @@ pub async fn prepare_worktree(home: &Path, spec: &WorktreeSpec, fallback_dir: &s
         return Err(anyhow!("invalid worktree branch name"));
     }
     let target = if !spec.path.trim().is_empty() {
-        expand(&spec.path)
+        expand_home(home, &spec.path)
     } else if !fallback_dir.trim().is_empty() && fallback_dir.trim() != "~" {
-        expand(fallback_dir)
+        expand_home(home, fallback_dir)
     } else {
         let safe_branch: String = branch
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect();
         repo.with_file_name(format!(
             "{}-wt-{}",
@@ -349,7 +485,6 @@ pub async fn prepare_worktree(home: &Path, spec: &WorktreeSpec, fallback_dir: &s
         }
         let mut cmd = std::process::Command::new("git");
         cmd.arg("-C").arg(&repo_c).arg("worktree").arg("add");
-        // Check if branch already exists
         let exists = std::process::Command::new("git")
             .arg("-C")
             .arg(&repo_c)
@@ -377,7 +512,126 @@ pub async fn prepare_worktree(home: &Path, spec: &WorktreeSpec, fallback_dir: &s
     .await?
 }
 
-/// Executes Dual-Plane `POST /api/sessions/{id}/ask`.
+/// Safely removes a git worktree (refusing dirty worktrees unless `force` is true).
+pub async fn remove_worktree(
+    home: &Path,
+    repo_raw: &str,
+    wt_path_raw: &str,
+    force: bool,
+) -> Result<serde_json::Value> {
+    let wt_path = expand_home(home, wt_path_raw);
+    if !wt_path.exists() {
+        return Ok(serde_json::json!({
+            "removed": false,
+            "path": wt_path.to_string_lossy(),
+            "note": "worktree path already absent",
+        }));
+    }
+    let repo = if !repo_raw.trim().is_empty() {
+        expand_home(home, repo_raw)
+    } else {
+        // Discover common git dir from the worktree itself
+        let common = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&wt_path)
+            .args(["rev-parse", "--git-common-dir"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if common.is_empty() {
+            return Err(anyhow!("could not determine parent git repository for {}", wt_path.display()));
+        }
+        let p = PathBuf::from(&common);
+        let abs_common = if p.is_absolute() { p } else { wt_path.join(p) };
+        abs_common.parent().unwrap_or(&wt_path).to_path_buf()
+    };
+
+    let lock = repo_worktree_lock(&repo);
+    let repo_c = repo.clone();
+    let wt_c = wt_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+        let _guard = lock.lock().unwrap();
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(&repo_c).arg("worktree").arg("remove");
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.arg(&wt_c);
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "git worktree remove failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(serde_json::json!({
+            "removed": true,
+            "repo": repo_c.to_string_lossy(),
+            "path": wt_c.to_string_lossy(),
+            "forced": force,
+        }))
+    })
+    .await?
+}
+
+/// Fast non-blocking git status / branch / diff-stat snapshot for a session directory.
+pub async fn collect_git_summary(dir: PathBuf) -> Option<serde_json::Value> {
+    tokio::task::spawn_blocking(move || {
+        if !dir.is_dir() {
+            return None;
+        }
+        let branch_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .ok()?;
+        if !branch_out.status.success() {
+            return None;
+        }
+        let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
+        let status_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["status", "--porcelain"])
+            .output()
+            .ok();
+        let changed_files: Vec<String> = status_out
+            .as_ref()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .take(40)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let diff_stat = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["diff", "--stat"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        Some(serde_json::json!({
+            "branch": branch,
+            "dirty": !changed_files.is_empty(),
+            "changed_count": changed_files.len(),
+            "status": changed_files,
+            "diff_stat": diff_stat,
+        }))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Executes Dual-Plane `POST /api/sessions/{id}/ask` using the 3-signal ground-truth state machine.
 pub async fn ask_session(sess: &Arc<PtySession>, req: &AskRequest) -> Result<AskResponse> {
     let started = Instant::now();
     let max_hops = if req.max_hops <= 0 {
@@ -393,6 +647,9 @@ pub async fn ask_session(sess: &Arc<PtySession>, req: &AskRequest) -> Result<Ask
     }
 
     let before_out = sess.output_text(200);
+    let gt_before = sess.ground_truth(false);
+    let before_tr_lines = gt_before.transcript_lines;
+    let before_tr_reply = gt_before.last_reply.clone();
     let wait = req.wait.unwrap_or(true);
     let info_before = sess.snapshot_info(false);
     if info_before.exited {
@@ -408,19 +665,28 @@ pub async fn ask_session(sess: &Arc<PtySession>, req: &AskRequest) -> Result<Ask
             agent: info_before.launch.agent,
             dir: info_before.launch.dir,
             status: "sent".into(),
+            state: "working".into(),
             source: "vt".into(),
             reply: String::new(),
             waiting: false,
             exited: false,
             busy: true,
+            ctx_pct: gt_before.ctx_pct,
             hop: req.hop + 1,
             elapsed_ms: started.elapsed().as_millis() as i64,
             tail: Vec::new(),
         });
     }
 
-    // Synchronous wait: write prompt and wait event-driven on `changed` Notify until idle/marker/exit.
-    sess.write_input("prompt", &req.prompt, &req.idempotency_key)?;
+    // Deliver prompt safely (paste + Enter for TUIs, fast_cmd for shells).
+    if info_before.shell {
+        sess.write_input("fast_cmd", &req.prompt, &req.idempotency_key)?;
+    } else {
+        sess.write_input("paste", &req.prompt, &req.idempotency_key)?;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        sess.write_bytes(b"\r")?;
+    }
+
     let timeout = Duration::from_secs(if req.timeout_sec == 0 {
         120
     } else {
@@ -429,54 +695,96 @@ pub async fn ask_session(sess: &Arc<PtySession>, req: &AskRequest) -> Result<Ask
     let idle = Duration::from_millis(if req.idle_ms == 0 {
         1200
     } else {
-        req.idle_ms.clamp(15, 15_000)
+        req.idle_ms.clamp(50, 15_000)
     });
     let deadline = Instant::now() + timeout;
     let mut last_change = Instant::now();
-    let mut saw_output = false;
+    let mut saw_activity = false;
+    let mut settled_since: Option<Instant> = None;
+
+    // Small initial grace period so the child process / agent starts reacting before we check ready.
+    let min_settle_grace = Duration::from_millis(if info_before.shell { 60 } else { 400 });
 
     loop {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
-        let info = sess.snapshot_info(true);
+        let gt = sess.ground_truth(false);
         let cur_out = sess.output_text(200);
-        if cur_out != before_out {
-            saw_output = true;
+        if cur_out != before_out || gt.transcript_lines > before_tr_lines || gt.busy {
+            saw_activity = true;
         }
-        if !req.done_marker.is_empty() && cur_out.contains(&req.done_marker) {
+        if !req.done_marker.is_empty()
+            && (cur_out.contains(&req.done_marker)
+                || (!gt.last_reply.is_empty()
+                    && gt.last_reply != before_tr_reply
+                    && gt.last_reply.contains(&req.done_marker)))
+        {
             break;
         }
-        let waiting = detect_waiting_approval(&info.preview, info.shell, info.exited);
-        if info.exited || waiting {
+        if gt.exited || gt.waiting {
             break;
         }
-        if saw_output && last_change.elapsed() >= idle {
+
+        // Ground-truth completion logic:
+        // NEVER exit while kernel child process or transcript says `working`!
+        let transcript_done_new_reply = gt.transcript_lines > before_tr_lines
+            && !gt.transcript_in_progress
+            && !gt.last_reply.is_empty()
+            && gt.last_reply != before_tr_reply
+            && !gt.has_active_child;
+
+        if transcript_done_new_reply {
             break;
         }
-        let step_wait = idle.min(deadline.saturating_duration_since(now));
+
+        if gt.state == "working" || gt.state == "booting" || gt.has_active_child || gt.transcript_in_progress {
+            settled_since = None;
+        } else if saw_activity && started.elapsed() >= min_settle_grace {
+            let s = settled_since.get_or_insert(now);
+            let required_quiet = if info_before.shell {
+                idle.min(Duration::from_millis(250))
+            } else {
+                idle
+            };
+            if now.duration_since(*s) >= required_quiet && last_change.elapsed() >= required_quiet {
+                break;
+            }
+        }
+
+        let poll_step = Duration::from_millis(120).min(deadline.saturating_duration_since(now));
         tokio::select! {
             _ = sess.changed_notified() => {
                 last_change = Instant::now();
+                saw_activity = true;
+                settled_since = None;
             }
-            _ = tokio::time::sleep(step_wait) => {
-                if saw_output && last_change.elapsed() >= idle {
-                    break;
-                }
-            }
+            _ = tokio::time::sleep(poll_step) => {}
         }
     }
 
+    let gt_after = sess.ground_truth(false);
     let info_after = sess.snapshot_info(true);
     let after_out = sess.output_text(200);
-    let reply = compute_vt_delta(&before_out, &after_out);
-    let waiting = detect_waiting_approval(&info_after.preview, info_after.shell, info_after.exited);
-    let status = if info_after.exited {
+
+    // Prefer structured transcript reply when the transcript recorded a fresh answer;
+    // fall back to clean VT delta otherwise.
+    let (source, reply) = if !gt_after.last_reply.is_empty()
+        && (gt_after.last_reply != before_tr_reply || gt_after.transcript_lines > before_tr_lines)
+    {
+        ("transcript", gt_after.last_reply.clone())
+    } else {
+        ("vt", compute_vt_delta(&before_out, &after_out))
+    };
+
+    let status = if gt_after.exited {
         "exited"
-    } else if waiting {
+    } else if gt_after.waiting {
         "waiting_approval"
-    } else if !req.done_marker.is_empty() && after_out.contains(&req.done_marker) {
+    } else if !req.done_marker.is_empty()
+        && (after_out.contains(&req.done_marker) || reply.contains(&req.done_marker))
+    {
         "ok"
     } else if Instant::now() >= deadline {
         "timeout"
@@ -499,11 +807,13 @@ pub async fn ask_session(sess: &Arc<PtySession>, req: &AskRequest) -> Result<Ask
         agent: info_after.launch.agent,
         dir: info_after.launch.dir,
         status: status.into(),
-        source: "vt".into(),
+        state: gt_after.state,
+        source: source.into(),
         reply,
-        waiting,
-        exited: info_after.exited,
-        busy: false,
+        waiting: gt_after.waiting,
+        exited: gt_after.exited,
+        busy: gt_after.busy,
+        ctx_pct: gt_after.ctx_pct,
         hop: req.hop + 1,
         elapsed_ms: started.elapsed().as_millis() as i64,
         tail,
@@ -526,7 +836,7 @@ fn compute_vt_delta(before: &str, after: &str) -> String {
         .to_string()
 }
 
-/// Event-driven zero-polling barrier `POST /api/sessions/wait`.
+/// Event-driven 3-signal barrier `POST /api/sessions/wait` (respects `booting`/`working`/`waiting`/`ready`/`exited`).
 pub async fn wait_sessions(hub: &Arc<PtyHub>, req: &WaitRequest) -> WaitResponse {
     let started = Instant::now();
     let timeout = Duration::from_secs(if req.timeout_sec == 0 {
@@ -561,19 +871,13 @@ pub async fn wait_sessions(hub: &Arc<PtyHub>, req: &WaitRequest) -> WaitResponse
             let Some(sess) = hub.get(id) else {
                 continue;
             };
+            let gt = sess.ground_truth(false);
             let info = sess.snapshot_info(true);
-            let waiting = detect_waiting_approval(&info.preview, info.shell, info.exited);
-            let state = if info.exited {
-                "exited"
-            } else if waiting {
-                "waiting"
-            } else {
-                "ready"
-            };
             let hit = if !req.marker.is_empty() {
                 sess.output_text(120).contains(&req.marker)
+                    || gt.last_reply.contains(&req.marker)
             } else {
-                target_states.iter().any(|st| st == state)
+                target_states.iter().any(|st| st == &gt.state)
             };
             if hit {
                 matched_cnt += 1;
@@ -581,8 +885,9 @@ pub async fn wait_sessions(hub: &Arc<PtyHub>, req: &WaitRequest) -> WaitResponse
             items.push(WaitMatchItem {
                 id: info.id,
                 name: info.launch.name,
-                state: state.into(),
+                state: gt.state,
                 matched: hit,
+                ctx_pct: gt.ctx_pct,
                 last_line: info.preview.last().cloned().unwrap_or_default(),
             });
         }
@@ -606,57 +911,158 @@ pub async fn wait_sessions(hub: &Arc<PtyHub>, req: &WaitRequest) -> WaitResponse
         let rem = deadline.saturating_duration_since(Instant::now());
         tokio::select! {
             _ = hub.events_notify.notified() => {}
-            _ = tokio::time::sleep(rem.min(Duration::from_millis(50))) => {}
+            _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
         }
     }
 }
 
 /// Executes `POST /api/sessions/ask-batch` in parallel across sessions.
+/// Honors both fire-and-forget (`wait: false`) AND concurrent blocking (`wait: true`).
 pub async fn ask_batch(hub: &Arc<PtyHub>, req: &AskBatchRequest) -> AskBatchResponse {
     let started = Instant::now();
     let infos = hub.list(false);
-    let mut results = Vec::with_capacity(req.prompts.len().min(MAX_ASK_BATCH_ITEMS));
-    for item in req.prompts.iter().take(MAX_ASK_BATCH_ITEMS) {
+    let mut handles = Vec::with_capacity(req.prompts.len().min(MAX_ASK_BATCH_ITEMS));
+
+    for (idx, item) in req.prompts.iter().take(MAX_ASK_BATCH_ITEMS).enumerate() {
+        let item = item.clone();
+        let wait_item = item.wait.unwrap_or(req.wait);
+        let timeout_sec = if item.timeout_sec > 0 {
+            item.timeout_sec
+        } else {
+            req.timeout_sec
+        };
+        let idle_ms = if item.idle_ms > 0 {
+            item.idle_ms
+        } else {
+            req.idle_ms
+        };
+        let done_marker = if !item.done_marker.is_empty() {
+            item.done_marker.clone()
+        } else {
+            req.done_marker.clone()
+        };
         let resolved = match resolve_session_selector(&infos, &item.session) {
-            Ok(i) => i.id.clone(),
-            Err(e) => {
-                results.push(AskBatchItemResult {
-                    session: item.session.clone(),
-                    session_id: String::new(),
+            Ok(i) => Ok(i.id.clone()),
+            Err(e) => Err(e.to_string()),
+        };
+        let hub_c = hub.clone();
+        let hop = req.hop;
+        let max_hops = req.max_hops;
+        handles.push(tokio::spawn(async move {
+            let sid = match resolved {
+                Ok(id) => id,
+                Err(err) => {
+                    return (
+                        idx,
+                        AskBatchItemResult {
+                            session: item.session,
+                            session_id: String::new(),
+                            ok: false,
+                            status: "error".into(),
+                            state: String::new(),
+                            source: String::new(),
+                            reply: String::new(),
+                            waiting: false,
+                            exited: false,
+                            error: err,
+                        },
+                    );
+                }
+            };
+            let Some(sess) = hub_c.get(&sid) else {
+                return (
+                    idx,
+                    AskBatchItemResult {
+                        session: item.session,
+                        session_id: sid,
+                        ok: false,
+                        status: "error".into(),
+                        state: String::new(),
+                        source: String::new(),
+                        reply: String::new(),
+                        waiting: false,
+                        exited: false,
+                        error: "session vanished".into(),
+                    },
+                );
+            };
+            if !wait_item {
+                let res = match sess.write_prompt_async(&item.prompt, &item.idempotency_key) {
+                    Ok(()) => AskBatchItemResult {
+                        session: item.session,
+                        session_id: sid,
+                        ok: true,
+                        status: "sent".into(),
+                        state: "working".into(),
+                        source: "vt".into(),
+                        reply: String::new(),
+                        waiting: false,
+                        exited: false,
+                        error: String::new(),
+                    },
+                    Err(e) => AskBatchItemResult {
+                        session: item.session,
+                        session_id: sid,
+                        ok: false,
+                        status: "error".into(),
+                        state: String::new(),
+                        source: String::new(),
+                        reply: String::new(),
+                        waiting: false,
+                        exited: false,
+                        error: e.to_string(),
+                    },
+                };
+                return (idx, res);
+            }
+            let areq = AskRequest {
+                prompt: item.prompt,
+                wait: Some(true),
+                timeout_sec,
+                idle_ms,
+                done_marker,
+                idempotency_key: item.idempotency_key,
+                max_hops,
+                hop,
+            };
+            let res = match ask_session(&sess, &areq).await {
+                Ok(ar) => AskBatchItemResult {
+                    session: item.session,
+                    session_id: sid,
+                    ok: true,
+                    status: ar.status,
+                    state: ar.state,
+                    source: ar.source,
+                    reply: ar.reply,
+                    waiting: ar.waiting,
+                    exited: ar.exited,
+                    error: String::new(),
+                },
+                Err(e) => AskBatchItemResult {
+                    session: item.session,
+                    session_id: sid,
                     ok: false,
                     status: "error".into(),
+                    state: String::new(),
+                    source: String::new(),
+                    reply: String::new(),
+                    waiting: false,
+                    exited: false,
                     error: e.to_string(),
-                });
-                continue;
-            }
-        };
-        let Some(sess) = hub.get(&resolved) else {
-            results.push(AskBatchItemResult {
-                session: item.session.clone(),
-                session_id: resolved,
-                ok: false,
-                status: "error".into(),
-                error: "session vanished".into(),
-            });
-            continue;
-        };
-        match sess.write_prompt_async(&item.prompt, &item.idempotency_key) {
-            Ok(()) => results.push(AskBatchItemResult {
-                session: item.session.clone(),
-                session_id: resolved,
-                ok: true,
-                status: "sent".into(),
-                error: String::new(),
-            }),
-            Err(e) => results.push(AskBatchItemResult {
-                session: item.session.clone(),
-                session_id: resolved,
-                ok: false,
-                status: "error".into(),
-                error: e.to_string(),
-            }),
+                },
+            };
+            (idx, res)
+        }));
+    }
+
+    let mut indexed = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(pair) = h.await {
+            indexed.push(pair);
         }
     }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let results = indexed.into_iter().map(|(_, r)| r).collect();
     AskBatchResponse {
         results,
         elapsed_ms: started.elapsed().as_millis() as i64,
@@ -676,7 +1082,14 @@ pub async fn spawn_fleet(hub: &Arc<PtyHub>, req: &FleetRequest, owner: String) -
             let mut launch = spec_c.launch;
             if let Some(wt) = &spec_c.worktree {
                 match prepare_worktree(&hub_c.home, wt, &launch.dir).await {
-                    Ok(wt_dir) => launch.dir = wt_dir,
+                    Ok(wt_dir) => {
+                        launch.dir = wt_dir.clone();
+                        launch.worktree_repo = expand_home(&hub_c.home, &wt.repo)
+                            .to_string_lossy()
+                            .into_owned();
+                        launch.worktree_branch = wt.branch.clone();
+                        launch.worktree_path = wt_dir;
+                    }
                     Err(e) => {
                         return FleetItemResult {
                             index: idx,
@@ -744,6 +1157,10 @@ mod tests {
             true,
             false
         ));
+        assert!(detect_trust_prompt(&["Do you trust the files in this folder?".into()]));
+        assert!(detect_agent_working_vt(&["⠋ Thinking... (esc to interrupt)".into()]));
+        assert!(!detect_agent_ready_vt("agy", &["Introducing Antigravity CLI".into()]));
+        assert!(detect_agent_ready_vt("agy", &["READY | Gemini Neon".into(), "❯ ".into()]));
         assert_eq!(
             extract_ctx_pct(&["READY | Gemini Neon | ctx 42%".into()]),
             Some(42)
@@ -786,7 +1203,7 @@ mod tests {
         assert_eq!(fleet.results.len(), 2);
         assert!(fleet.results.iter().all(|r| r.ok));
 
-        // Fire-and-forget ask-batch
+        // Concurrent blocking ask-batch (wait: true)
         let batch = ask_batch(
             &hub,
             &AskBatchRequest {
@@ -794,33 +1211,47 @@ mod tests {
                     AskBatchItem {
                         session: "alpha".into(),
                         prompt: "echo FLEET_ALPHA_DONE".into(),
-                        idempotency_key: String::new(),
+                        done_marker: "FLEET_ALPHA_DONE".into(),
+                        ..Default::default()
                     },
                     AskBatchItem {
                         session: "beta".into(),
                         prompt: "echo FLEET_BETA_DONE".into(),
-                        idempotency_key: String::new(),
+                        done_marker: "FLEET_BETA_DONE".into(),
+                        ..Default::default()
                     },
                 ],
+                wait: true,
+                timeout_sec: 10,
                 ..Default::default()
             },
         )
         .await;
-        assert!(batch.results.iter().all(|r| r.ok));
+        assert_eq!(batch.results.len(), 2);
+        assert!(batch.results.iter().all(|r| r.ok && r.status == "ok"));
+        assert!(batch.results[0].reply.contains("FLEET_ALPHA_DONE"));
+        assert!(batch.results[1].reply.contains("FLEET_BETA_DONE"));
 
-        // Event-driven marker barrier wait
+        // Verify 3-signal ground truth marks a silent `sleep 1` shell command as `working`, NOT `ready`!
+        let alpha_id = &fleet.results[0].session_id;
+        let alpha = hub.get(alpha_id).unwrap();
+        alpha.write_input("fast_cmd", "sleep 1; echo AFTER_SLEEP_OK", "").unwrap();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let gt_mid = alpha.ground_truth(true);
+        assert_eq!(gt_mid.state, "working", "silent sleep must report state=working, got {gt_mid:?}");
+
         let w = wait_sessions(
             &hub,
             &WaitRequest {
-                sessions: vec!["alpha".into()],
+                sessions: vec![alpha_id.clone()],
                 mode: "all".into(),
-                marker: "FLEET_ALPHA_DONE".into(),
-                timeout_sec: 4,
-                ..Default::default()
+                states: vec!["ready".into()],
+                marker: "AFTER_SLEEP_OK".into(),
+                timeout_sec: 10,
             },
         )
         .await;
-        assert!(w.matched, "wait missed marker: {w:?}");
+        assert!(w.matched && !w.timed_out);
 
         for r in &fleet.results {
             hub.close(&r.session_id);

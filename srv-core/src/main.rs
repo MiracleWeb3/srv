@@ -3,6 +3,7 @@
 use http::Method;
 use srv_core::cli_client::{load_configured_node, node_api_call};
 use srv_core::config::{default_config_path, default_home_dir};
+use srv_core::feedback::{run_hook_drain_cli, run_hook_emit_cli, run_watch_cli};
 use srv_core::mcp::{export_tool_schemas, install_mcp_config, McpServer};
 use srv_core::onboard::{
     run_add_server_cli, run_deploy_script, MOBILE_ZONES_SCRIPT, NODE_DEPLOY_SCRIPT,
@@ -30,6 +31,8 @@ fn print_help() {
          \x20 srv join <https://host/join/CODE | srv://join?...> [--alias NAME]\n\
          \x20 srv access [list|invite|pause|resume|kick|rotate|revoke-device|rm|requests|approve|deny|protected]\n\
          \x20 srv sessions [--host H] [--compact]\n\
+         \x20 srv watch [--host H] [--parent ID] [--sessions A,B] [--once|--stream] [--json]\n\
+         \x20 srv hook-emit|hook-drain [--harness agy|claude] [--event NAME]\n\
          \x20 srv mcp [install | export-schemas <dir> | --host H]\n\
          \x20 srv panel [--listen 127.0.0.1:0]\n\
          \x20 srv add-server <user@host> [--alias NAME] [--domain D] [--probe]\n\
@@ -125,6 +128,9 @@ async fn dispatch(args: &[String]) -> anyhow::Result<i32> {
             println!("{}", serde_json::to_string_pretty(&resp)?);
             Ok(0)
         }
+        "hook-emit" => run_hook_emit_cli(rest).await,
+        "hook-drain" => run_hook_drain_cli(rest).await,
+        "watch" => run_watch_cli(rest).await,
         "mcp" => {
             if rest.first().map(String::as_str) == Some("install") {
                 let exe = std::env::current_exe()?;

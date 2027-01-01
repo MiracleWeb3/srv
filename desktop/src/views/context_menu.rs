@@ -25,7 +25,8 @@ pub enum ContextEntry {
     Item {
         icon: &'static str,
         label: String,
-        shortcut: Option<&'static str>,
+        shortcut: Option<SharedString>,
+        badge_accent: bool,
         danger: bool,
         on_select: Rc<dyn Fn(&mut Window, &mut App)>,
     },
@@ -46,7 +47,25 @@ impl ContextEntry {
         Self::Item {
             icon,
             label: label.into(),
-            shortcut,
+            shortcut: shortcut.map(SharedString::from),
+            badge_accent: false,
+            danger: false,
+            on_select: Rc::new(on_select),
+        }
+    }
+
+    pub fn item_badge(
+        icon: &'static str,
+        label: impl Into<String>,
+        badge: Option<String>,
+        badge_accent: bool,
+        on_select: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::Item {
+            icon,
+            label: label.into(),
+            shortcut: badge.map(SharedString::from),
+            badge_accent,
             danger: false,
             on_select: Rc::new(on_select),
         }
@@ -61,7 +80,8 @@ impl ContextEntry {
         Self::Item {
             icon,
             label: label.into(),
-            shortcut,
+            shortcut: shortcut.map(SharedString::from),
+            badge_accent: false,
             danger: true,
             on_select: Rc::new(on_select),
         }
@@ -172,7 +192,7 @@ pub fn render_context_menu(
     viewport: Size<Pixels>,
     on_close: impl Fn(&mut Window, &mut App) + 'static + Clone,
 ) -> AnyElement {
-    let menu_w = theme::sf(246.0);
+    let menu_w = theme::sf(260.0);
     let est_h = estimate_menu_height(&state.items);
 
     let vh = f32::from(viewport.height).max(240.0);
@@ -296,15 +316,17 @@ pub fn render_context_menu(
                 icon,
                 label,
                 shortcut,
+                badge_accent,
                 danger,
                 on_select,
             } => {
                 let cb = on_select.clone();
                 let cls = on_close.clone();
                 let is_danger = *danger;
+                let is_accent_badge = *badge_accent;
                 let ic = *icon;
                 let lbl = label.clone();
-                let sc = *shortcut;
+                let sc = shortcut.clone();
                 div()
                     .id(SharedString::from(format!("ctx-item-{seq}-{idx}")))
                     .h(theme::s(30.0))
@@ -359,15 +381,34 @@ pub fn render_context_menu(
                             ),
                     )
                     .when_some(sc, |el, keys| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .font_family(theme::mono_font_family())
-                                .text_size(theme::st(11.0))
-                                .text_color(theme::ink_muted())
-                                .child(SharedString::from(tooltip::format_shortcut(keys))),
-                        )
+                        if is_accent_badge {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(theme::s(6.0))
+                                    .py(px(1.5))
+                                    .rounded(theme::s(5.0))
+                                    .bg(theme::accent_tint())
+                                    .border_1()
+                                    .border_color(theme::accent())
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::accent_link())
+                                    .child(keys),
+                            )
+                        } else {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(theme::mono_font_family())
+                                    .text_size(theme::st(11.0))
+                                    .text_color(theme::ink_muted())
+                                    .child(SharedString::from(tooltip::format_shortcut(keys.as_ref()))),
+                            )
+                        }
                     })
                     .into_any_element()
             }
@@ -422,7 +463,7 @@ pub fn render_closing_context_menu(
         return None;
     }
 
-    let menu_w = theme::sf(246.0);
+    let menu_w = theme::sf(260.0);
     let est_h = estimate_menu_height(&closing.items);
     let vh = f32::from(viewport.height).max(240.0);
     let max_h = (vh - 16.0).max(160.0);
@@ -539,10 +580,13 @@ fn render_closing_entry(entry: &ContextEntry) -> AnyElement {
             icon,
             label,
             shortcut,
+            badge_accent,
             danger,
             ..
         } => {
             let is_danger = *danger;
+            let is_accent_badge = *badge_accent;
+            let sc = shortcut.clone();
             div()
                 .h(theme::s(30.0))
                 .px(theme::s(10.0))
@@ -581,16 +625,35 @@ fn render_closing_entry(entry: &ContextEntry) -> AnyElement {
                                 .child(SharedString::from(label.clone())),
                         ),
                 )
-                .when_some(*shortcut, |el, keys| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font_family())
-                            .text_size(theme::st(11.0))
-                            .text_color(theme::ink_muted())
-                            .child(SharedString::from(tooltip::format_shortcut(keys))),
-                    )
+                .when_some(sc, |el, keys| {
+                    if is_accent_badge {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(theme::s(6.0))
+                                .py(px(1.5))
+                                .rounded(theme::s(5.0))
+                                .bg(theme::accent_tint())
+                                .border_1()
+                                .border_color(theme::accent())
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(10.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::accent_link())
+                                .child(keys),
+                        )
+                    } else {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .font_family(theme::mono_font_family())
+                                .text_size(theme::st(11.0))
+                                .text_color(theme::ink_muted())
+                                .child(SharedString::from(tooltip::format_shortcut(keys.as_ref()))),
+                        )
+                    }
                 })
                 .into_any_element()
         }

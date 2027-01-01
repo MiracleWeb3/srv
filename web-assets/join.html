@@ -56,11 +56,20 @@
     <input id="device-name" type="text" maxlength="80" autocomplete="off" placeholder="e.g. MacBook Pro · Chrome">
   </div>
 
+  <p id="join-info" role="status" aria-live="polite" class="join-info" hidden></p>
   <p id="join-error" role="alert" aria-live="polite" class="join-error" hidden></p>
 
   <div id="join-actions" class="join-actions" hidden>
     <button id="btn-web" type="button" class="primary login-submit">Open Web Workspace</button>
     <a id="btn-desktop" class="secondary join-btn-link" href="#">Open in SRV Desktop</a>
+    <button id="btn-copy-link" type="button" class="join-copy-btn">Copy Invite Link for SRV Desktop</button>
+    <div id="join-desktop-fallback" class="join-fallback" hidden>
+      <p id="join-fallback-msg" class="join-fallback-msg"></p>
+      <div class="join-fallback-code">
+        <code id="join-fallback-url"></code>
+        <button id="btn-fallback-copy" type="button" class="login-inline-btn">Copy</button>
+      </div>
+    </div>
     <a id="btn-download" class="join-download-link" href="https://github.com/MiracleWeb3/srv/releases/latest" target="_blank" rel="noopener">Don’t have SRV Desktop? Download app ↗</a>
   </div>
 </main>

@@ -254,6 +254,20 @@
         } catch {
             Write-Warning "Could not create shortcuts: $($_.Exception.Message)"
         }
+        try {
+            $protoKey = 'HKCU:\Software\Classes\srv'
+            $iconKey  = "$protoKey\DefaultIcon"
+            $cmdKey   = "$protoKey\shell\open\command"
+            New-Item -Path $protoKey -Force | Out-Null
+            Set-ItemProperty -Path $protoKey -Name '(Default)' -Value 'URL:SRV Workspace Invite'
+            New-ItemProperty -Path $protoKey -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
+            New-Item -Path $iconKey -Force | Out-Null
+            Set-ItemProperty -Path $iconKey -Name '(Default)' -Value "`"$desktopDest`",0"
+            New-Item -Path $cmdKey -Force | Out-Null
+            Set-ItemProperty -Path $cmdKey -Name '(Default)' -Value "`"$desktopDest`" `"%1`""
+        } catch {
+            Write-Warning "Could not register srv:// protocol handler: $($_.Exception.Message)"
+        }
     }
 
     if ($env:SRV_JOIN_URL) {

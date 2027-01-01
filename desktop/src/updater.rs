@@ -556,10 +556,11 @@ Version=1.0\n\
 Name=SRV\n\
 GenericName=Remote AI Agent Workspace\n\
 Comment=Native GPU Workspace for Remote AI Agents, Code Editing & SSH Servers\n\
-Exec={exec_str}\n\
+Exec={exec_str} %u\n\
 Icon=srv-desktop\n\
 Terminal=false\n\
 Categories=Development;System;TerminalEmulator;\n\
+MimeType=x-scheme-handler/srv;\n\
 StartupWMClass=srv-desktop\n\
 StartupNotify=true\n\
 Keywords=ssh;terminal;ai;agent;remote;ide;srv;\n"
@@ -721,6 +722,9 @@ fn finalize_linux_user_overlay(target_exe: &Path, version: Option<&str>) {
         let _ = std::process::Command::new("update-desktop-database")
             .arg("-q")
             .arg(&app_dir)
+            .status();
+        let _ = std::process::Command::new("xdg-mime")
+            .args(["default", "srv-desktop.desktop", "x-scheme-handler/srv"])
             .status();
     }
 }
@@ -1818,7 +1822,8 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *srv-desktop-li
         assert!(!should_handoff_user_version("0.8.5", "0.8.5"));
         assert!(!should_handoff_user_version("0.9.0", "0.8.5"));
         let entry = render_linux_desktop_entry(Path::new("/home/u/.local/bin/srv-desktop"));
-        assert!(entry.contains("Exec=/home/u/.local/bin/srv-desktop"));
+        assert!(entry.contains("Exec=/home/u/.local/bin/srv-desktop %u"));
+        assert!(entry.contains("MimeType=x-scheme-handler/srv;"));
         assert!(entry.contains("StartupWMClass=srv-desktop"));
     }
 

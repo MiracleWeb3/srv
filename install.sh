@@ -299,10 +299,11 @@ Version=1.0
 Name=SRV
 GenericName=Remote AI Agent Workspace
 Comment=Native GPU Workspace for Remote AI Agents, Code Editing & SSH Servers
-Exec=$bin/srv-desktop
+Exec=$bin/srv-desktop %u
 Icon=$icon_value
 Terminal=false
 Categories=Development;System;TerminalEmulator;
+MimeType=x-scheme-handler/srv;
 StartupWMClass=srv-desktop
 StartupNotify=true
 Keywords=ssh;terminal;ai;agent;remote;ide;srv;
@@ -322,6 +323,9 @@ EOF
     fi
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$app_dir" >/dev/null 2>&1 || true
+    fi
+    if command -v xdg-mime >/dev/null 2>&1; then
+        xdg-mime default srv-desktop.desktop x-scheme-handler/srv >/dev/null 2>&1 || true
     fi
 fi
 

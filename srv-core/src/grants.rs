@@ -135,6 +135,10 @@ pub struct GrantInvite {
     pub code: String,
     pub expires_at: i64,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub used_web: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub used_desktop: bool,
 }
 
 impl GrantInvite {
@@ -519,7 +523,48 @@ impl GrantStore {
             code,
             created_at: now,
             expires_at: now + ttl,
+            used_web: false,
+            used_desktop: false,
         });
+        g.updated_at = now;
+        let out = g.clone();
+        self.persist_and_swap(&map)?;
+        Ok(out)
+    }
+
+    /// Issues (or reuses) a short-lived desktop-only invite for an already-authenticated
+    /// grant session so a user who signed into Web Workspace can connect SRV Desktop
+    /// without asking the admin to generate another invite.
+    pub fn issue_desktop_handoff(&self, id: &str, ttl_secs: i64) -> Result<Grant> {
+        let ttl = if ttl_secs <= 0 { 900 } else { ttl_secs };
+        let mut map = self.write_mu.lock().unwrap();
+        let now = now_unix();
+        let g = map
+            .get_mut(id)
+            .ok_or_else(|| anyhow!("grant not found: {id}"))?;
+        if !g.is_active(now) {
+            return Err(anyhow!("access for this account is currently paused"));
+        }
+        if !g.allow_desktop {
+            return Err(anyhow!("desktop sign-in is disabled for this account"));
+        }
+        let reuse = g
+            .pending_invite
+            .as_ref()
+            .is_some_and(|inv| inv.is_valid(now) && !inv.used_desktop);
+        if reuse {
+            if let Some(inv) = g.pending_invite.as_mut() {
+                inv.expires_at = inv.expires_at.max(now + ttl);
+            }
+        } else {
+            g.pending_invite = Some(GrantInvite {
+                code: generate_invite_code(),
+                created_at: now,
+                expires_at: now + ttl,
+                used_web: true,
+                used_desktop: false,
+            });
+        }
         g.updated_at = now;
         let out = g.clone();
         self.persist_and_swap(&map)?;
@@ -535,6 +580,9 @@ impl GrantStore {
         let want = normalize_invite_code(raw_code);
         if want.len() < 6 {
             return Err(anyhow!("invite code is invalid, already used, or expired"));
+        }
+        if channel != "web" && channel != "desktop" {
+            return Err(anyhow!("unsupported sign-in channel"));
         }
         let now = now_unix();
         let mut map = self.write_mu.lock().unwrap();
@@ -557,6 +605,14 @@ impl GrantStore {
         if (channel == "web" && !g.allow_web) || (channel == "desktop" && !g.allow_desktop) {
             return Err(anyhow!("sign-in channel disabled"));
         }
+        if let Some(inv) = &g.pending_invite {
+            if channel == "web" && inv.used_web {
+                return Err(anyhow!("invite already used on web"));
+            }
+            if channel == "desktop" && inv.used_desktop {
+                return Err(anyhow!("invite already used on desktop"));
+            }
+        }
         let raw_token = random_hex(24);
         let dev = GrantDevice {
             id: random_hex(8),
@@ -574,7 +630,32 @@ impl GrantStore {
             created_at: now,
             last_seen: now,
         };
-        g.pending_invite = None;
+        // Burn this channel immediately. If the companion channel (e.g. SRV Desktop after
+        // opening Web Workspace) is also allowed on the grant, keep the code usable once
+        // for that companion channel for up to 30 minutes before full burn.
+        const COMPANION_WINDOW_SECS: i64 = 30 * 60;
+        let mut burn_all = true;
+        if let Some(inv) = g.pending_invite.as_mut() {
+            if channel == "web" {
+                inv.used_web = true;
+            } else {
+                inv.used_desktop = true;
+            }
+            let web_left = g.allow_web && !inv.used_web;
+            let desktop_left = g.allow_desktop && !inv.used_desktop;
+            if web_left || desktop_left {
+                let cap = now + COMPANION_WINDOW_SECS;
+                inv.expires_at = if inv.expires_at == 0 {
+                    cap
+                } else {
+                    inv.expires_at.min(cap)
+                };
+                burn_all = false;
+            }
+        }
+        if burn_all {
+            g.pending_invite = None;
+        }
         g.devices.push(dev.clone());
         g.updated_at = now;
         let out = g.clone();
@@ -740,8 +821,23 @@ mod tests {
         let code = g.pending_invite.as_ref().unwrap().code.clone();
 
         let (_, dev, raw_tok) = store.claim_invite(&code, "desktop", "MacBook").unwrap();
-        // Replay must fail (1-time burn).
+        // Same-channel replay must fail immediately (1-time burn per channel).
         assert!(store.claim_invite(&code, "desktop", "Replay").is_err());
+
+        // Companion channel (Web) can still be claimed once within the 30-min onboarding window,
+        // after which the invite is completely burned.
+        let (after_web, _, _) = store.claim_invite(&code, "web", "Chrome").unwrap();
+        assert!(after_web.pending_invite.is_none());
+        assert!(store.claim_invite(&code, "web", "ReplayWeb").is_err());
+        assert!(store.claim_invite(&code, "desktop", "ReplayDesk").is_err());
+
+        // Desktop handoff from an existing grant mints a desktop-only code (Web rejected, Desktop ok once).
+        let handed = store.issue_desktop_handoff("hydro", 900).unwrap();
+        let handoff_code = handed.pending_invite.as_ref().unwrap().code.clone();
+        assert!(store.claim_invite(&handoff_code, "web", "WebTry").is_err());
+        let (after_handoff, _, _) = store.claim_invite(&handoff_code, "desktop", "WinPC").unwrap();
+        assert!(after_handoff.pending_invite.is_none());
+        assert!(store.claim_invite(&handoff_code, "desktop", "WinReplay").is_err());
 
         let snap = store.snapshot();
         let (matched, dev_id) = snap.match_token(&raw_tok).expect("device token must match");

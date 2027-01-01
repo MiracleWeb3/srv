@@ -210,6 +210,162 @@ pub fn collect_fast_descendant_pids(root_pid: u32) -> Vec<u32> {
     pids
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessBrief {
+    pub pid: u32,
+    pub comm: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cmdline: String,
+    pub rss_mb: f64,
+}
+
+/// Reads VmRSS in KiB for a specific PID via `/proc/<pid>/status`.
+pub fn pid_vm_rss_kib(pid: u32) -> u64 {
+    let mut buf = [0u8; 4096];
+    let path = format!("/proc/{pid}/status");
+    let n = read_stack_file(&path, &mut buf);
+    let data = &buf[..n];
+    let mut pos = 0;
+    while pos < data.len() {
+        let end = memchr::memchr(b'\n', &data[pos..])
+            .map(|r| pos + r)
+            .unwrap_or(data.len());
+        let line = &data[pos..end];
+        pos = end + 1;
+        if let Some(rest) = line.strip_prefix(b"VmRSS:") {
+            return parse_first_u64(rest);
+        }
+    }
+    0
+}
+
+/// Collects process tree details (comm, truncated cmdline, RSS) and total RSS in MiB for `root_pid`.
+pub fn inspect_process_tree(root_pid: u32) -> (Vec<ProcessBrief>, f64) {
+    let pids = collect_fast_descendant_pids(root_pid);
+    let mut out = Vec::with_capacity(pids.len());
+    let mut total_kib = 0u64;
+    let mut buf = [0u8; 4096];
+    for pid in pids {
+        let rss_kib = pid_vm_rss_kib(pid);
+        total_kib = total_kib.saturating_add(rss_kib);
+        let comm_path = format!("/proc/{pid}/comm");
+        let cn = read_stack_file(&comm_path, &mut buf);
+        let comm = String::from_utf8_lossy(&buf[..cn]).trim().to_string();
+        let cmd_path = format!("/proc/{pid}/cmdline");
+        let kn = read_stack_file(&cmd_path, &mut buf);
+        let cmdline = if kn > 0 {
+            let mut s = String::with_capacity(kn.min(200));
+            for &b in &buf[..kn.min(240)] {
+                if b == 0 {
+                    if !s.ends_with(' ') {
+                        s.push(' ');
+                    }
+                } else if b.is_ascii_graphic() || b == b' ' {
+                    s.push(b as char);
+                }
+            }
+            s.trim().to_string()
+        } else {
+            String::new()
+        };
+        out.push(ProcessBrief {
+            pid,
+            comm,
+            cmdline,
+            rss_mb: ((rss_kib as f64) / 1024.0 * 10.0).round() / 10.0,
+        });
+    }
+    let total_mb = ((total_kib as f64) / 1024.0 * 10.0).round() / 10.0;
+    (out, total_mb)
+}
+
+/// Returns true if a non-root child process in the tree looks like an active foreground task
+/// (shell subcommand, build tool, test runner, compiler, etc.) rather than a long-lived
+/// idle MCP/LSP helper daemon.
+pub fn has_active_worker_child(root_pid: u32, is_shell: bool, procs: &[ProcessBrief]) -> bool {
+    if procs.len() <= 1 {
+        return false;
+    }
+    for p in procs {
+        if p.pid == root_pid {
+            continue;
+        }
+        let comm = p.comm.to_ascii_lowercase();
+        let cmd = p.cmdline.to_ascii_lowercase();
+        if is_shell {
+            // For an interactive shell, ANY live descendant process (other than defunct) means busy!
+            if !comm.is_empty() && comm != "defunct" {
+                return true;
+            }
+            continue;
+        }
+        // For AI agents (agy/claude/codex), ignore persistent background MCP servers / LSPs / language servers.
+        let is_bg_helper = cmd.contains("mcp")
+            || cmd.contains("language-server")
+            || cmd.contains("lsp")
+            || cmd.contains("pyright")
+            || cmd.contains("rust-analyzer")
+            || cmd.contains("srv mcp")
+            || cmd.contains("higgsfield_mcp")
+            || cmd.contains("xfce-desktop-mcp")
+            || cmd.contains("ddg-mcp")
+            || cmd.contains("unified-mem")
+            || cmd.contains("omc")
+            || cmd.contains("claude_code")
+            || comm == "uvx"
+            || comm == "language_server";
+        if is_bg_helper {
+            continue;
+        }
+        // Active tool-call child processes (compilers, shells, tests, scripts, git, curl, etc.)
+        let is_work = matches!(
+            comm.as_str(),
+            "bash"
+                | "sh"
+                | "zsh"
+                | "dash"
+                | "cargo"
+                | "rustc"
+                | "cc"
+                | "cc1"
+                | "cc1plus"
+                | "gcc"
+                | "g++"
+                | "clang"
+                | "clang++"
+                | "ld"
+                | "lld"
+                | "mold"
+                | "make"
+                | "cmake"
+                | "ninja"
+                | "go"
+                | "pytest"
+                | "npm"
+                | "npx"
+                | "pnpm"
+                | "bun"
+                | "yarn"
+                | "git"
+                | "docker"
+                | "curl"
+                | "rg"
+                | "grep"
+                | "find"
+                | "tar"
+                | "rsync"
+                | "ssh"
+                | "scp"
+                | "sleep"
+        ) || (comm.starts_with("python") && !cmd.contains("mcp"))
+            || comm.contains("mingw");
+        if is_work {
+            return true;
+        }
+    }
+    false
+}
+
 /// Reads cgroup v2 `memory.current` and `cpu.stat` (`usage_usec`) from `unit_dir` with zero String allocs.
 pub fn read_cgroup_stats(unit_dir: &Path) -> (u64, u64) {
     let mut buf = [0u8; 4096];

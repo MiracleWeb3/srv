@@ -1,17 +1,21 @@
-//! Ultra-Low-RAM Pure-Rust `srv-mcp` Stdio JSON-RPC 2.0 Bridge (`srv mcp`).
+//! Ultra-Low-RAM Pure-Rust `srv-mcp` v4 Stdio JSON-RPC 2.0 Control Plane (`srv mcp`).
 //!
-//! 100% wire-compatible with both legacy Go `srv-personal` (`DisallowUnknownFields`) and
-//! pure-Rust `srv` workers:
+//! 100% wire-compatible with both pure-Rust `srv` v4 workers AND pre-v4 daemons (graceful 404 fallbacks):
 //! - Zero-alloc pre-serialized static `tools/list` schema (`OnceLock<&'static [u8]>`) splicing raw
 //!   JSON-RPC `id` bytes in ~65 ns.
 //! - Pooled HTTP/1+HTTP/2 TLS client (`hyper-util` + `hyper-rustls` + `ring` + `webpki-roots`)
 //!   AND direct Unix-domain-socket transport for local `unix://` SRV nodes.
 //! - Strict minimal JSON payloads (never forwarding MCP wrapper fields like `host`, `session`,
 //!   `action`, `key`, or `raw` into upstream HTTP bodies).
-//! - Full 14-tool MCP v3 parity: `srv_hosts`, `srv_sessions`, `srv_exec`, `srv_edit`, `srv_files`,
-//!   `srv_new_session`, `srv_fleet`, `srv_read`, `srv_send`, `srv_ask`, `srv_wait`,
-//!   `srv_session_ctl`, `srv_transfer`, `srv_sync`.
+//! - Full 17-tool Ground-Truth Control Plane:
+//!   - Sessions & Orchestration: `srv_hosts`, `srv_sessions`, `srv_new_session`, `srv_fleet`,
+//!     `srv_read`, `srv_send`, `srv_ask`, `srv_wait`, `srv_session_ctl`
+//!   - Compute & Files: `srv_exec`, `srv_edit`, `srv_files`, `srv_transfer`, `srv_sync`
+//!   - Browser, Telemetry & Access: `srv_browser`, `srv_system`, `srv_access`
+//! - Native MCP 2025+ `resources/list`, `resources/templates/list`, `resources/read`, and
+//!   live `notifications/progress` heartbeats during long `srv_wait` / `srv_ask` calls.
 
+use crate::feedback::{format_events_digest, ChildEvent, InboxWaitResponse};
 use crate::files::{build_merkle_manifest, sha256_file_uncached, ShardedHashCache};
 #[cfg(unix)]
 use crate::unix_proxy::unix_raw_call;
@@ -25,15 +29,31 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Notify};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "srv-mcp";
-pub const SERVER_VERSION: &str = "3.0.0-rust";
+pub const SERVER_VERSION: &str = "4.0.0-rust";
 
-pub const MCP_INSTRUCTIONS: &str = "SRV Swiss-Army-Knife MCP v3 (Rust zero-GC bridge): use srv_fleet (or srv_new_session) to spawn agent sessions in parallel; srv_ask with wait: false for sub-10ms fire-and-forget (or prompts: [...] for parallel batch); srv_sessions with compact: true for <1KB status; srv_wait for event-driven barriers; srv_exec for <1ms zero-idle non-PTY execution; srv_edit for atomic server-side edits; srv_files, srv_read, srv_send, srv_session_ctl, srv_transfer, srv_sync, and srv_hosts.";
+pub const MCP_INSTRUCTIONS: &str = "SRV Ground-Truth MCP v4 (Rust zero-GC control plane): \
+use srv_fleet or srv_new_session (supports yolo, auto_trust, auto_approve, deliver_after_ready, feedback: auto|urgent|inbox|off, feedback_hint, stall_sec, args, env, worktree) to spawn agent sessions; \
+child sessions automatically push questions, approvals, errors, exits, stalls, and turn completions back to their parent via native hooks, Claude MCP channel (<channel source=\"srv\">), Safe PTY Wake-Up, and _child_events piggyback; \
+use srv_inbox (list/drain/ack/wait/emit) or `srv watch --once` (for non-SRV background wake-up) to read or send child feedback; \
+when a child feedback event arrives with a question or approval you can answer from context or its routing policy (feedback_hint), reply directly via srv_send/srv_ask instead of interrupting the human, and escalate only when a human decision is genuinely needed; \
+srv_ask (single or parallel prompts batch with wait: true/false, structured transcript replies); \
+srv_wait for 3-signal barriers (booting/working/waiting/ready/exited + marker); \
+srv_sessions (compact: true, host: '*' fan-out); \
+srv_read (source: auto/transcript/vt, inspect: true for PIDs/RSS/git); \
+srv_send (keys, paste/raw text, or image_path screenshot paste); \
+srv_session_ctl (single or batch sessions: close/restart/shell/rename/resize/signal/auto_approve/feedback/share/unshare/inspect/worktree_diff/worktree_cleanup/handoff); \
+srv_exec (host: '*' fan-out), srv_edit, srv_files, srv_transfer, srv_sync; \
+srv_browser (headless Chrome CDP: navigate/screenshot/text/eval/click/type); \
+srv_system (stats/catalog/dirs/health); srv_access (grants/invites/shares/path-guard); \
+plus MCP resources srv://hosts, srv://sessions, srv://system/stats, srv://session/{host}/{id}/{screen,transcript,inspect}.";
 
 /// YAML-compatible layout of `~/.config/srv/config.yaml`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -82,36 +102,37 @@ struct RpcRequest {
     params: Option<Value>,
 }
 
-/// Builds the full 14-tool schema dynamically (also used as baseline for `perf_proof` + `OnceLock`).
+/// Builds the full 17-tool schema dynamically (also used as baseline for `perf_proof` + `OnceLock`).
 pub fn build_tools_schema_dynamic() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "srv_hosts",
-            "description": "List configured remote SRV node servers from local srv config.",
+            "description": "List configured SRV node servers from local srv config and active session hint.",
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "srv_sessions",
-            "description": "List active remote sessions across one or all SRV servers. Pass compact: true for <1KB structured state.",
+            "description": "List live SRV sessions across one or all hosts (pass host: '*' for all, compact: true for <1KB 3-signal state with ctx_pct/rss_mb/procs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "host": { "type": "string" },
                     "compact": { "type": "boolean" },
                     "filter": { "type": "string" },
-                    "state": { "type": "string", "enum": ["ready", "working", "waiting", "exited"] },
+                    "state": { "type": "string", "enum": ["booting", "working", "waiting", "ready", "exited"] },
                     "agent": { "type": "string" },
                     "preview": { "type": "boolean" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_exec",
-            "description": "Fast zero-idle (<1ms) non-PTY command or parallel batch execution on an SRV server.",
+            "description": "Fast zero-idle (<1ms) non-PTY command or parallel batch execution on one SRV server or fan-out across hosts (`host: '*'` or `hosts: [...]`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "host": { "type": "string" },
+                    "hosts": { "type": "array", "items": { "type": "string" } },
                     "cmd": { "type": "string" },
                     "argv": { "type": "array", "items": { "type": "string" } },
                     "dir": { "type": "string" },
@@ -123,8 +144,8 @@ pub fn build_tools_schema_dynamic() -> Value {
                     "commands": { "type": "array" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_edit",
             "description": "Atomic server-side surgical search-and-replace on a remote text file.",
             "inputSchema": {
@@ -140,8 +161,8 @@ pub fn build_tools_schema_dynamic() -> Value {
                 },
                 "required": ["path"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_files",
             "description": "Authenticated SRV file Swiss-Army tool: list, read, write, edit, stat, hash, mkdir, delete, rename, upload, download, sync_push, sync_pull, manifest.",
             "inputSchema": {
@@ -171,10 +192,10 @@ pub fn build_tools_schema_dynamic() -> Value {
                 },
                 "required": ["action", "path"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_new_session",
-            "description": "Spawn one or a batch of configured interactive agent/shell PTY sessions on an SRV server.",
+            "description": "Spawn an interactive agent/shell PTY session on an SRV server with full options (model, effort, yolo, auto_trust, auto_approve, deliver_after_ready, feedback, feedback_hint, stall_sec, args, env, cols, rows, git worktree, prompt, wait_ready).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -184,7 +205,17 @@ pub fn build_tools_schema_dynamic() -> Value {
                     "name": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
+                    "yolo": { "type": "boolean" },
                     "auto_trust": { "type": "boolean" },
+                    "auto_approve": { "type": "string", "enum": ["off", "safe", "all"] },
+                    "deliver_after_ready": { "type": "boolean" },
+                    "feedback": { "type": "string", "enum": ["auto", "urgent", "inbox", "off"] },
+                    "feedback_hint": { "type": "string" },
+                    "stall_sec": { "type": "integer" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "cols": { "type": "integer" },
+                    "rows": { "type": "integer" },
                     "prompt": { "type": "string" },
                     "repo": { "type": "string" },
                     "worktree": { "type": "object" },
@@ -194,10 +225,10 @@ pub fn build_tools_schema_dynamic() -> Value {
                     "wait_timeout_sec": { "type": "integer" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_fleet",
-            "description": "Spawn a parallel fleet of configured agent sessions (model, effort, auto_trust, git worktrees, prompts) in ONE MCP call.",
+            "description": "Spawn up to 32 parallel configured agent sessions (model, effort, yolo, auto_trust, auto_approve, deliver_after_ready, feedback, feedback_hint, stall_sec, git worktrees, prompts) in ONE call across one or multiple hosts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -206,7 +237,16 @@ pub fn build_tools_schema_dynamic() -> Value {
                     "dir": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
+                    "yolo": { "type": "boolean" },
                     "auto_trust": { "type": "boolean" },
+                    "auto_approve": { "type": "string", "enum": ["off", "safe", "all"] },
+                    "deliver_after_ready": { "type": "boolean" },
+                    "feedback": { "type": "string", "enum": ["auto", "urgent", "inbox", "off"] },
+                    "feedback_hint": { "type": "string" },
+                    "stall_sec": { "type": "integer" },
+                    "cols": { "type": "integer" },
+                    "rows": { "type": "integer" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "repo": { "type": "string" },
                     "parallel": { "type": "boolean" },
                     "wait_ready": { "type": "boolean" },
@@ -215,10 +255,10 @@ pub fn build_tools_schema_dynamic() -> Value {
                 },
                 "required": ["sessions"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_read",
-            "description": "Read clean recent terminal/transcript output from an SRV session without sending input.",
+            "description": "Read clean recent terminal/transcript output from an SRV session (`source`: auto|transcript|vt, `messages`, `lines`, or `inspect: true` for deep PIDs/RSS/git/turns).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -226,13 +266,14 @@ pub fn build_tools_schema_dynamic() -> Value {
                     "session": { "type": "string" },
                     "lines": { "type": "integer" },
                     "messages": { "type": "integer" },
-                    "source": { "type": "string" }
+                    "source": { "type": "string", "enum": ["auto", "transcript", "vt"] },
+                    "inspect": { "type": "boolean" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_send",
-            "description": "Send a quick key (Enter, Esc, Ctrl+C, Tab, Shift+Tab, Backspace, Up, Down, Left, Right, y, n) or raw/pasted text into an SRV session.",
+            "description": "Send a quick key (Enter, Esc, Ctrl+C, Ctrl+D, Ctrl+Z, Tab, Shift+Tab, Backspace, Space, Up, Down, Left, Right, y, n), raw/pasted text, or a local image screenshot (`image_path`) directly into an SRV session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -240,14 +281,16 @@ pub fn build_tools_schema_dynamic() -> Value {
                     "session": { "type": "string" },
                     "key": { "type": "string" },
                     "text": { "type": "string" },
+                    "image_path": { "type": "string" },
+                    "paste_image": { "type": "boolean" },
                     "raw": { "type": "boolean" },
                     "type": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_ask",
-            "description": "Send a prompt to one live remote session or dispatch a parallel batch (`prompts: [...]`) in a single call.",
+            "description": "Send a prompt to one live session or parallel batch (`prompts: [...]`) using 3-signal ground-truth completion (`wait: true/false`, structured transcript reply, progress heartbeats).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -262,10 +305,10 @@ pub fn build_tools_schema_dynamic() -> Value {
                     "max_hops": { "type": "integer" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_wait",
-            "description": "Event-driven server-side barrier waiting for any/all sessions to reach target states or marker.",
+            "description": "Event-driven 3-signal barrier waiting for any/all sessions to reach target states (`booting`, `working`, `waiting`, `ready`, `exited`) or output marker.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -277,27 +320,68 @@ pub fn build_tools_schema_dynamic() -> Value {
                     "timeout_sec": { "type": "integer" }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "srv_inbox",
+            "description": "Read, drain, acknowledge, wait for, or manually emit bidirectional child→parent feedback events (questions, approvals, errors, exits, stalls, turn completions).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "drain", "ack", "wait", "emit"]
+                    },
+                    "parent_session": { "type": "string" },
+                    "session": { "type": "string" },
+                    "child_ids": { "type": "array", "items": { "type": "string" } },
+                    "undelivered": { "type": "boolean" },
+                    "up_to_seq": { "type": "integer" },
+                    "after_seq": { "type": "integer" },
+                    "timeout_sec": { "type": "integer" },
+                    "kind": { "type": "string", "enum": ["question", "approval_needed", "turn_done", "error", "exited", "stalled"] },
+                    "summary": { "type": "string" },
+                    "detail": { "type": "string" },
+                    "options": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }),
+        json!({
             "name": "srv_session_ctl",
-            "description": "Manage an SRV session lifecycle: close/kill, restart, shell, redraw, rename, resize, share, or unshare.",
+            "description": "Full session lifecycle & orchestration control (single `session` or batch `sessions`): close/kill, restart, shell, redraw, rename, resize, signal, auto_approve, feedback, share/unshare (per-grant with read_only), inspect, worktree_diff, worktree_cleanup, handoff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "host": { "type": "string" },
                     "session": { "type": "string" },
+                    "sessions": { "type": "array", "items": { "type": "string" } },
                     "action": {
                         "type": "string",
-                        "enum": ["close", "kill", "restart", "shell", "redraw", "rename", "resize", "share", "unshare"]
+                        "enum": ["close", "kill", "restart", "shell", "redraw", "rename", "resize", "signal", "auto_approve", "feedback", "share", "unshare", "inspect", "worktree_diff", "worktree_cleanup", "handoff"]
                     },
                     "name": { "type": "string" },
                     "cols": { "type": "integer" },
-                    "rows": { "type": "integer" }
+                    "rows": { "type": "integer" },
+                    "signal": { "type": "string", "enum": ["SIGINT", "SIGTERM", "SIGKILL", "SIGTSTP", "SIGCONT", "SIGHUP"] },
+                    "mode": { "type": "string", "enum": ["off", "safe", "all"] },
+                    "feedback": { "type": "string", "enum": ["auto", "urgent", "inbox", "off"] },
+                    "feedback_hint": { "type": "string" },
+                    "stall_sec": { "type": "integer" },
+                    "grant_id": { "type": "string" },
+                    "read_only": { "type": "boolean" },
+                    "force": { "type": "boolean" },
+                    "close_session": { "type": "boolean" },
+                    "to_session": { "type": "string" },
+                    "note": { "type": "string" },
+                    "turns": { "type": "integer" },
+                    "include_diff": { "type": "boolean" },
+                    "wait": { "type": "boolean" },
+                    "timeout_sec": { "type": "integer" }
                 },
-                "required": ["session", "action"]
+                "required": ["action"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_transfer",
             "description": "Binary-safe HTTP/2 chunked upload or download with SHA-256 skip for unchanged files.",
             "inputSchema": {
@@ -311,8 +395,8 @@ pub fn build_tools_schema_dynamic() -> Value {
                 },
                 "required": ["direction", "local_path", "remote_path"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "srv_sync",
             "description": "High-speed parallel HTTP/2 directory delta synchronization using 1-RTT Merkle manifests.",
             "inputSchema": {
@@ -326,7 +410,89 @@ pub fn build_tools_schema_dynamic() -> Value {
                 },
                 "required": ["direction", "local_dir", "remote_dir"]
             }
-        }
+        }),
+        json!({
+            "name": "srv_browser",
+            "description": "Control SRV headless Chrome CDP browser daemon on any host: status, start, tabs, new_tab, activate_tab, close_tab, navigate, reload, screenshot, text, eval, click, type, key, wait_selector.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "start", "tabs", "new_tab", "activate_tab", "close_tab", "navigate", "reload", "screenshot", "text", "eval", "click", "type", "key", "wait_selector"]
+                    },
+                    "tab_id": { "type": "string" },
+                    "url": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "expression": { "type": "string" },
+                    "text": { "type": "string" },
+                    "key": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "clear": { "type": "boolean" },
+                    "await_promise": { "type": "boolean" },
+                    "format": { "type": "string", "enum": ["png", "jpeg"] },
+                    "full_page": { "type": "boolean" },
+                    "save_path": { "type": "string" },
+                    "inline_image": { "type": "boolean" },
+                    "max_chars": { "type": "integer" },
+                    "timeout_ms": { "type": "integer" }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "srv_system",
+            "description": "Live node telemetry, installed agents catalog, fast directory listing/mkdir, and daemon health probe (supports host: '*' fan-out).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["stats", "catalog", "dirs", "mkdir", "health"]
+                    },
+                    "path": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "srv_access",
+            "description": "Owner access control plane: manage worker grants, one-time invite links, device revocation, per-session sharing, protected paths, and Path Guard approval requests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["list_grants", "create_grant", "update_grant", "delete_grant", "invite", "rotate", "kick", "revoke_device", "list_shares", "set_share", "list_requests", "decide_request", "get_protected_paths", "set_protected_paths"]
+                    },
+                    "grant_id": { "type": "string" },
+                    "label": { "type": "string" },
+                    "status": { "type": "string" },
+                    "full_access": { "type": "boolean" },
+                    "read_only": { "type": "boolean" },
+                    "allow_desktop": { "type": "boolean" },
+                    "allow_web": { "type": "boolean" },
+                    "allow_shell": { "type": "boolean" },
+                    "allowed_agents": { "type": "array", "items": { "type": "string" } },
+                    "allowed_dirs": { "type": "array", "items": { "type": "string" } },
+                    "max_sessions": { "type": "integer" },
+                    "memory_mb": { "type": "integer" },
+                    "cpu_percent": { "type": "integer" },
+                    "device_id": { "type": "string" },
+                    "session": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "request_id": { "type": "string" },
+                    "decision": { "type": "string", "enum": ["approved_read", "approved_full", "denied"] },
+                    "ttl_sec": { "type": "integer" },
+                    "paths": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["action"]
+            }
+        }),
     ])
 }
 
@@ -378,9 +544,12 @@ fn normalize_quick_key(raw: &str) -> Option<&'static str> {
         "enter" | "return" | "cr" => Some("Enter"),
         "esc" | "escape" => Some("Esc"),
         "ctrl+c" | "ctrl-c" | "c-c" | "sigint" => Some("Ctrl+C"),
+        "ctrl+d" | "ctrl-d" | "c-d" | "eof" => Some("Ctrl+D"),
+        "ctrl+z" | "ctrl-z" | "c-z" => Some("Ctrl+Z"),
         "tab" => Some("Tab"),
         "shift+tab" | "shift-tab" | "s-tab" | "⇧tab" => Some("⇧Tab"),
         "backspace" | "bs" => Some("Backspace"),
+        "space" | "spc" => Some("Space"),
         "up" | "↑" => Some("↑"),
         "down" | "↓" => Some("↓"),
         "right" | "→" => Some("→"),
@@ -405,37 +574,70 @@ fn pick_fields(src: &Value, allowed: &[&str]) -> Map<String, Value> {
     out
 }
 
-fn build_create_session_payload(
-    sp: &Value,
-    default_agent: &str,
-    default_dir: &str,
-    default_model: &str,
-    default_effort: &str,
-    default_auto_trust: bool,
-    shared_repo: &str,
-) -> Value {
+#[derive(Clone, Default)]
+struct SessionDefaults<'a> {
+    agent: &'a str,
+    dir: &'a str,
+    model: &'a str,
+    effort: &'a str,
+    yolo: bool,
+    auto_trust: bool,
+    auto_approve: &'a str,
+    deliver_after_ready: bool,
+    feedback: &'a str,
+    feedback_hint: &'a str,
+    stall_sec: u64,
+    cols: usize,
+    rows: usize,
+    shared_repo: &'a str,
+    env: Option<&'a Map<String, Value>>,
+}
+
+fn build_create_session_payload(sp: &Value, d: &SessionDefaults<'_>) -> Value {
     let ag = sp
         .get("agent")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(default_agent);
+        .unwrap_or(d.agent);
     let dir = sp
         .get("dir")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(if default_dir.is_empty() { "~" } else { default_dir });
+        .unwrap_or(if d.dir.is_empty() { "~" } else { d.dir });
+    let cols = sp
+        .get("cols")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .map(|v| v as usize)
+        .unwrap_or(if d.cols > 0 { d.cols } else { 120 });
+    let rows = sp
+        .get("rows")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .map(|v| v as usize)
+        .unwrap_or(if d.rows > 0 { d.rows } else { 40 });
+
     let mut m = Map::new();
     m.insert("host".into(), json!("local"));
     m.insert("dir".into(), json!(dir));
     m.insert("agent".into(), json!(ag));
-    m.insert("cols".into(), json!(120));
-    m.insert("rows".into(), json!(40));
+    m.insert("cols".into(), json!(cols));
+    m.insert("rows".into(), json!(rows));
 
     if let Some(name) = sp.get("name").and_then(Value::as_str).map(str::trim) {
         if !name.is_empty() {
             m.insert("name".into(), json!(name));
+        }
+    }
+    if let Some(args) = sp.get("args").and_then(Value::as_array) {
+        let clean_args: Vec<Value> = args
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| json!(s)))
+            .collect();
+        if !clean_args.is_empty() {
+            m.insert("args".into(), Value::Array(clean_args));
         }
     }
     let model = sp
@@ -443,7 +645,7 @@ fn build_create_session_payload(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(default_model);
+        .unwrap_or(d.model);
     if !model.is_empty() {
         m.insert("model".into(), json!(model));
     }
@@ -452,34 +654,102 @@ fn build_create_session_payload(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(default_effort);
+        .unwrap_or(d.effort);
     if !effort.is_empty() {
         m.insert("effort".into(), json!(effort));
+    }
+    let yolo = sp.get("yolo").and_then(Value::as_bool).unwrap_or(d.yolo);
+    if yolo {
+        m.insert("yolo".into(), json!(true));
     }
     let auto_trust = sp
         .get("auto_trust")
         .and_then(Value::as_bool)
-        .unwrap_or(default_auto_trust);
+        .unwrap_or(d.auto_trust);
     if auto_trust {
         m.insert("auto_trust".into(), json!(true));
+    }
+    let auto_approve = sp
+        .get("auto_approve")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
+        .unwrap_or(d.auto_approve);
+    if !auto_approve.is_empty() && !auto_approve.eq_ignore_ascii_case("off") {
+        m.insert("auto_approve".into(), json!(auto_approve));
+    }
+    let deliver_after_ready = sp
+        .get("deliver_after_ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(d.deliver_after_ready);
+    if deliver_after_ready {
+        m.insert("deliver_after_ready".into(), json!(true));
+    }
+    let feedback = sp
+        .get("feedback")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(d.feedback);
+    if !feedback.is_empty() {
+        m.insert("feedback".into(), json!(feedback));
+    }
+    let feedback_hint = sp
+        .get("feedback_hint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(d.feedback_hint);
+    if !feedback_hint.is_empty() {
+        m.insert("feedback_hint".into(), json!(feedback_hint));
+    }
+    let stall_sec = sp
+        .get("stall_sec")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .unwrap_or(d.stall_sec);
+    if stall_sec > 0 {
+        m.insert("stall_sec".into(), json!(stall_sec));
     }
     if let Some(prompt) = sp.get("prompt").and_then(Value::as_str) {
         if !prompt.is_empty() {
             m.insert("prompt".into(), json!(prompt));
         }
     }
+    // Merge shared + per-session env
+    let mut merged_env = Map::new();
+    if let Some(de) = d.env {
+        for (k, v) in de {
+            if let Some(s) = v.as_str() {
+                merged_env.insert(k.clone(), json!(s));
+            }
+        }
+    }
+    if let Some(se) = sp.get("env").and_then(Value::as_object) {
+        for (k, v) in se {
+            if let Some(s) = v.as_str() {
+                merged_env.insert(k.clone(), json!(s));
+            }
+        }
+    }
+    if !merged_env.is_empty() {
+        m.insert("env".into(), Value::Object(merged_env));
+    }
     if let Some(wt_obj) = sp.get("worktree").and_then(Value::as_object) {
-        let mut wt = pick_fields(&Value::Object(wt_obj.clone()), &["repo", "branch", "base", "path"]);
-        if !wt.contains_key("repo") && !shared_repo.is_empty() {
-            wt.insert("repo".into(), json!(shared_repo));
+        let mut wt = pick_fields(
+            &Value::Object(wt_obj.clone()),
+            &["repo", "branch", "base", "path"],
+        );
+        if !wt.contains_key("repo") && !d.shared_repo.is_empty() {
+            wt.insert("repo".into(), json!(d.shared_repo));
         }
         if !wt.is_empty() {
             m.insert("worktree".into(), Value::Object(wt));
         }
     } else if let Some(branch) = sp.get("branch").and_then(Value::as_str).map(str::trim) {
-        if !branch.is_empty() && !shared_repo.is_empty() {
+        if !branch.is_empty() && !d.shared_repo.is_empty() {
             let mut wt = Map::new();
-            wt.insert("repo".into(), json!(shared_repo));
+            wt.insert("repo".into(), json!(d.shared_repo));
             wt.insert("branch".into(), json!(branch));
             if let Some(base) = sp.get("base").and_then(Value::as_str).map(str::trim) {
                 if !base.is_empty() {
@@ -568,6 +838,34 @@ fn match_session_in_rows(rows: &[Value], selector: &str) -> Result<String> {
     ))
 }
 
+#[derive(Clone)]
+struct ProgressSink {
+    token: Value,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl ProgressSink {
+    fn emit(&self, progress: u64, total: Option<u64>, message: &str) {
+        let mut params = json!({
+            "progressToken": self.token,
+            "progress": progress,
+            "message": message,
+        });
+        if let Some(t) = total {
+            params["total"] = json!(t);
+        }
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": params,
+        });
+        if let Ok(mut b) = serde_json::to_vec(&notif) {
+            b.push(b'\n');
+            let _ = self.tx.send(b);
+        }
+    }
+}
+
 type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 pub struct McpServer {
@@ -578,6 +876,9 @@ pub struct McpServer {
     max_hops: i64,
     parent_session_id: String,
     session_owner: String,
+    channel_enabled: Arc<AtomicBool>,
+    spawned_children: Arc<Mutex<Vec<(String, String)>>>,
+    channel_wake: Arc<Notify>,
 }
 
 impl McpServer {
@@ -604,6 +905,7 @@ impl McpServer {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let channel_init = detect_claude_channel_parent();
         Self {
             cfg_path,
             default_host,
@@ -612,7 +914,36 @@ impl McpServer {
             max_hops: 4,
             parent_session_id,
             session_owner,
+            channel_enabled: Arc::new(AtomicBool::new(channel_init)),
+            spawned_children: Arc::new(Mutex::new(Vec::new())),
+            channel_wake: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn with_parent_session(mut self, sid: String) -> Self {
+        self.parent_session_id = sid;
+        self
+    }
+
+    pub fn with_channel_enabled(self, enabled: bool) -> Self {
+        self.channel_enabled.store(enabled, Ordering::Relaxed);
+        self
+    }
+
+    fn record_spawned_child(&self, host: &str, sid: &str) {
+        if sid.is_empty() {
+            return;
+        }
+        let mut g = self.spawned_children.lock().unwrap();
+        let key = (host.to_string(), sid.to_string());
+        if !g.contains(&key) {
+            if g.len() >= 128 {
+                g.remove(0);
+            }
+            g.push(key);
+        }
+        drop(g);
+        self.channel_wake.notify_waiters();
     }
 
     fn spawn_context_headers(&self) -> Vec<(&str, &str)> {
@@ -688,6 +1019,29 @@ impl McpServer {
             "multiple SRV hosts configured ({}); specify \"host\"",
             names.join(", ")
         ))
+    }
+
+    fn resolve_target_hosts(&self, requested: &str, hosts_arr: Option<&Vec<Value>>) -> Result<Vec<NodeServer>> {
+        if let Some(arr) = hosts_arr {
+            if !arr.is_empty() {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(h) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if h == "*" {
+                            return self.load_nodes();
+                        }
+                        out.push(self.resolve_host(h, false)?);
+                    }
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+        if requested.trim() == "*" {
+            return self.load_nodes();
+        }
+        Ok(vec![self.resolve_host(requested, false)?])
     }
 
     async fn resolve_session_id(&self, node: &NodeServer, selector: &str) -> Result<String> {
@@ -842,6 +1196,15 @@ impl McpServer {
     }
 
     pub async fn handle_line(&self, raw_line: &[u8], out_buf: &mut Vec<u8>) -> bool {
+        self.handle_line_with_sink(raw_line, out_buf, None).await
+    }
+
+    async fn handle_line_with_sink(
+        &self,
+        raw_line: &[u8],
+        out_buf: &mut Vec<u8>,
+        notif_tx: Option<&mpsc::UnboundedSender<Vec<u8>>>,
+    ) -> bool {
         let trimmed = trim_ascii(raw_line);
         if trimmed.is_empty() {
             return false;
@@ -885,14 +1248,93 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
                     .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+                // Only enable active Claude channel push if client is Claude Code running with
+                // `--channels` (never hijack Antigravity's inbox/PTY wake-up!).
+                if let Some(cname) = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("clientInfo"))
+                    .and_then(|c| c.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    let low = cname.to_ascii_lowercase();
+                    if low.contains("antigravity") || low.contains("jetski") || low.contains("gemini") {
+                        self.channel_enabled.store(false, Ordering::Relaxed);
+                    }
+                }
                 let result = json!({
                     "protocolVersion": proto,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "experimental": {
+                            "claude/channel": {}
+                        }
+                    },
                     "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
                     "instructions": MCP_INSTRUCTIONS,
                 });
                 let bytes = serde_json::to_vec(&result).unwrap();
                 format_fast_rpc_response(id_str, &bytes, out_buf);
+                true
+            }
+            "resources/list" => {
+                let res = self.list_resources().await;
+                let bytes = serde_json::to_vec(&res).unwrap();
+                format_fast_rpc_response(id_str, &bytes, out_buf);
+                true
+            }
+            "resources/templates/list" => {
+                let res = json!({
+                    "resourceTemplates": [
+                        {
+                            "uriTemplate": "srv://session/{host}/{session}/screen",
+                            "name": "Session terminal screen",
+                            "description": "Clean live terminal screen output for a session",
+                            "mimeType": "text/plain"
+                        },
+                        {
+                            "uriTemplate": "srv://session/{host}/{session}/transcript",
+                            "name": "Session agent transcript",
+                            "description": "Structured JSONL transcript turns & last reply for an AI agent session",
+                            "mimeType": "application/json"
+                        },
+                        {
+                            "uriTemplate": "srv://session/{host}/{session}/inspect",
+                            "name": "Session deep inspection",
+                            "description": "3-signal state, process tree, RSS, git status, and transcript metadata",
+                            "mimeType": "application/json"
+                        },
+                        {
+                            "uriTemplate": "srv://files/{host}/{path}",
+                            "name": "Remote file preview",
+                            "description": "Read a text file directly from an SRV host",
+                            "mimeType": "text/plain"
+                        }
+                    ]
+                });
+                let bytes = serde_json::to_vec(&res).unwrap();
+                format_fast_rpc_response(id_str, &bytes, out_buf);
+                true
+            }
+            "resources/read" => {
+                let uri = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("uri"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if uri.is_empty() {
+                    write_rpc_error(id_str, -32602, "missing resource uri", out_buf);
+                    return true;
+                }
+                match self.read_resource(uri).await {
+                    Ok(res) => {
+                        let bytes = serde_json::to_vec(&res).unwrap();
+                        format_fast_rpc_response(id_str, &bytes, out_buf);
+                    }
+                    Err(e) => write_rpc_error(id_str, -32002, &e.to_string(), out_buf),
+                }
                 true
             }
             "tools/call" => {
@@ -905,8 +1347,26 @@ impl McpServer {
                     write_rpc_error(id_str, -32602, "missing tool name", out_buf);
                     return true;
                 }
+                let progress = params
+                    .get("_meta")
+                    .and_then(|m| m.get("progressToken"))
+                    .cloned()
+                    .filter(|t| !t.is_null())
+                    .and_then(|tok| {
+                        notif_tx.map(|tx| ProgressSink {
+                            token: tok,
+                            tx: tx.clone(),
+                        })
+                    });
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let res = self.call_tool(name, args).await;
+                let mut res = self.call_tool_with_progress(name, args, progress).await;
+                // Piggyback unread child events onto any srv_* response when native MCP channel isn't active
+                if !matches!(name, "srv_inbox" | "srv_hosts")
+                    && !self.channel_enabled.load(Ordering::Relaxed)
+                    && res.get("isError").and_then(Value::as_bool) != Some(true)
+                {
+                    self.maybe_piggyback_child_events(&mut res).await;
+                }
                 let bytes = serde_json::to_vec(&res).unwrap();
                 format_fast_rpc_response(id_str, &bytes, out_buf);
                 true
@@ -918,7 +1378,221 @@ impl McpServer {
         }
     }
 
+    async fn list_resources(&self) -> Value {
+        let mut resources = vec![
+            json!({
+                "uri": "srv://hosts",
+                "name": "SRV Hosts",
+                "description": "Configured SRV node servers",
+                "mimeType": "application/json"
+            }),
+            json!({
+                "uri": "srv://sessions",
+                "name": "SRV Active Sessions",
+                "description": "Compact ground-truth list of all live sessions across configured hosts",
+                "mimeType": "application/json"
+            }),
+            json!({
+                "uri": "srv://system/stats",
+                "name": "SRV System Telemetry",
+                "description": "Host CPU, RAM, disk, and uptime stats across configured nodes",
+                "mimeType": "application/json"
+            }),
+        ];
+        if let Ok(nodes) = self.load_nodes() {
+            for n in nodes.iter().take(4) {
+                if let Ok(val) = self
+                    .node_call(n, Method::GET, "/api/sessions?compact=1", None)
+                    .await
+                {
+                    if let Some(arr) = val.as_array() {
+                        for r in arr.iter().take(16) {
+                            let sid = r["id"].as_str().unwrap_or("");
+                            if sid.is_empty() {
+                                continue;
+                            }
+                            let label = r["name"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&sid[..sid.len().min(8)]);
+                            let agent = r["agent"].as_str().unwrap_or("shell");
+                            resources.push(json!({
+                                "uri": format!("srv://session/{}/{sid}/screen", n.host),
+                                "name": format!("{label} ({agent}) screen"),
+                                "description": format!("Live screen of {label} on {}", n.host),
+                                "mimeType": "text/plain"
+                            }));
+                            if !agent.eq_ignore_ascii_case("shell") {
+                                resources.push(json!({
+                                    "uri": format!("srv://session/{}/{sid}/transcript", n.host),
+                                    "name": format!("{label} ({agent}) transcript"),
+                                    "description": format!("Structured transcript turns of {label} on {}", n.host),
+                                    "mimeType": "application/json"
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        json!({ "resources": resources })
+    }
+
+    async fn read_resource(&self, uri: &str) -> Result<Value> {
+        let rest = uri
+            .strip_prefix("srv://")
+            .ok_or_else(|| anyhow!("unsupported resource URI: {uri}"))?;
+        if rest == "hosts" {
+            let nodes = self.load_nodes()?;
+            let list: Vec<Value> = nodes
+                .into_iter()
+                .map(|n| json!({"host": n.host, "url": n.url, "dir": n.dir, "group": n.group}))
+                .collect();
+            return Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&json!({"hosts": list}))?
+                }]
+            }));
+        }
+        if rest == "sessions" {
+            let nodes = self.load_nodes()?;
+            let mut all = Vec::new();
+            for n in nodes {
+                if let Ok(Value::Array(arr)) = self
+                    .node_call(&n, Method::GET, "/api/sessions?compact=1", None)
+                    .await
+                {
+                    for mut r in arr {
+                        if let Some(obj) = r.as_object_mut() {
+                            obj.insert("host".into(), json!(n.host));
+                        }
+                        all.push(r);
+                    }
+                }
+            }
+            return Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&json!({"sessions": all}))?
+                }]
+            }));
+        }
+        if rest == "system/stats" {
+            let nodes = self.load_nodes()?;
+            let mut stats = Map::new();
+            for n in nodes {
+                if let Ok(v) = self
+                    .node_call(&n, Method::GET, "/api/system/stats", None)
+                    .await
+                {
+                    stats.insert(n.host, v);
+                }
+            }
+            return Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&Value::Object(stats))?
+                }]
+            }));
+        }
+        if let Some(sub) = rest.strip_prefix("session/") {
+            let parts: Vec<&str> = sub.split('/').collect();
+            if parts.len() == 3 {
+                let (host, sel, kind) = (parts[0], parts[1], parts[2]);
+                let node = self.resolve_host(host, false)?;
+                let sid = self.resolve_session_id(&node, sel).await?;
+                match kind {
+                    "screen" => {
+                        let out = self
+                            .node_call(&node, Method::GET, &format!("/api/sessions/{sid}/output?source=vt&lines=150"), None)
+                            .await?;
+                        let txt = out["text"].as_str().unwrap_or("").to_string();
+                        return Ok(json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "text/plain",
+                                "text": txt
+                            }]
+                        }));
+                    }
+                    "transcript" => {
+                        let out = self
+                            .node_call(&node, Method::GET, &format!("/api/sessions/{sid}/output?source=transcript&messages=16"), None)
+                            .await?;
+                        return Ok(json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": serde_json::to_string_pretty(&out)?
+                            }]
+                        }));
+                    }
+                    "inspect" => {
+                        let out = match self
+                            .node_call(&node, Method::GET, &format!("/api/sessions/{sid}/inspect"), None)
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(_) => {
+                                self.node_call(&node, Method::GET, &format!("/api/sessions/{sid}/output"), None)
+                                    .await?
+                            }
+                        };
+                        return Ok(json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": serde_json::to_string_pretty(&out)?
+                            }]
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(sub) = rest.strip_prefix("files/") {
+            if let Some((host, path)) = sub.split_once('/') {
+                let node = self.resolve_host(host, false)?;
+                let full_path = if path.starts_with('/') || path.starts_with('~') {
+                    path.to_string()
+                } else {
+                    format!("/{path}")
+                };
+                let prev = self
+                    .node_call(
+                        &node,
+                        Method::GET,
+                        &format!("/api/files/preview?path={}", url_encode(&full_path)),
+                        None,
+                    )
+                    .await?;
+                return Ok(json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "text/plain",
+                        "text": prev["content"].as_str().unwrap_or("")
+                    }]
+                }));
+            }
+        }
+        Err(anyhow!("resource not found: {uri}"))
+    }
+
+    #[cfg(test)]
     async fn call_tool(&self, name: &str, args: Value) -> Value {
+        self.call_tool_with_progress(name, args, None).await
+    }
+
+    async fn call_tool_with_progress(
+        &self,
+        name: &str,
+        args: Value,
+        progress: Option<ProgressSink>,
+    ) -> Value {
         let host = args.get("host").and_then(|v| v.as_str()).unwrap_or("");
         match name {
             "srv_hosts" => match self.load_nodes() {
@@ -968,7 +1642,7 @@ impl McpServer {
                     .trim()
                     .to_ascii_lowercase();
 
-                let nodes = if !host.trim().is_empty() {
+                let nodes = if !host.trim().is_empty() && host.trim() != "*" {
                     match self.resolve_host(host, false) {
                         Ok(n) => vec![n],
                         Err(e) => return tool_error(&e.to_string()),
@@ -1069,8 +1743,9 @@ impl McpServer {
             }
 
             "srv_exec" => {
-                let node = match self.resolve_host(host, false) {
-                    Ok(n) => n,
+                let hosts_arr = args.get("hosts").and_then(Value::as_array);
+                let nodes = match self.resolve_target_hosts(host, hosts_arr) {
+                    Ok(ns) => ns,
                     Err(e) => return tool_error(&e.to_string()),
                 };
                 let timeout_sec = args
@@ -1078,7 +1753,7 @@ impl McpServer {
                     .and_then(Value::as_u64)
                     .filter(|&v| v > 0)
                     .unwrap_or(180);
-                // Strictly pick only ExecRequest fields (no "host"!)
+                // Strictly pick only ExecRequest fields (no "host" or "hosts"!)
                 let body = Value::Object(pick_fields(
                     &args,
                     &[
@@ -1093,20 +1768,43 @@ impl McpServer {
                         "commands",
                     ],
                 ));
-                match self
-                    .node_call_ex(
-                        &node,
-                        Method::POST,
-                        "/api/exec",
-                        Some(body),
-                        &[],
-                        Duration::from_secs(timeout_sec + 25),
-                    )
-                    .await
-                {
-                    Ok(v) => tool_json(&v),
-                    Err(e) => tool_error(&e.to_string()),
+                if nodes.len() == 1 {
+                    let node = &nodes[0];
+                    return match self
+                        .node_call_ex(
+                            node,
+                            Method::POST,
+                            "/api/exec",
+                            Some(body),
+                            &[],
+                            Duration::from_secs(timeout_sec + 25),
+                        )
+                        .await
+                    {
+                        Ok(v) => tool_json(&v),
+                        Err(e) => tool_error(&e.to_string()),
+                    };
                 }
+                // Multi-host fan-out!
+                let mut results = Map::new();
+                for n in nodes {
+                    let r = match self
+                        .node_call_ex(
+                            &n,
+                            Method::POST,
+                            "/api/exec",
+                            Some(body.clone()),
+                            &[],
+                            Duration::from_secs(timeout_sec + 25),
+                        )
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => json!({ "error": e.to_string() }),
+                    };
+                    results.insert(n.host, r);
+                }
+                tool_json(&json!({ "hosts": Value::Object(results) }))
             }
 
             "srv_edit" => {
@@ -1140,40 +1838,49 @@ impl McpServer {
             }
 
             "srv_new_session" | "srv_fleet" => {
-                let node = match self.resolve_host(host, false) {
-                    Ok(n) => n,
-                    Err(e) => return tool_error(&e.to_string()),
+                let defaults = SessionDefaults {
+                    agent: args
+                        .get("agent")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("agy"),
+                    dir: args.get("dir").and_then(Value::as_str).map(str::trim).unwrap_or(""),
+                    model: args.get("model").and_then(Value::as_str).map(str::trim).unwrap_or(""),
+                    effort: args.get("effort").and_then(Value::as_str).map(str::trim).unwrap_or(""),
+                    yolo: args.get("yolo").and_then(Value::as_bool).unwrap_or(false),
+                    auto_trust: args
+                        .get("auto_trust")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(name == "srv_fleet"),
+                    auto_approve: args
+                        .get("auto_approve")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or(""),
+                    deliver_after_ready: args
+                        .get("deliver_after_ready")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    feedback: args
+                        .get("feedback")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or(""),
+                    feedback_hint: args
+                        .get("feedback_hint")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or(""),
+                    stall_sec: args
+                        .get("stall_sec")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cols: args.get("cols").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    rows: args.get("rows").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    shared_repo: args.get("repo").and_then(Value::as_str).map(str::trim).unwrap_or(""),
+                    env: args.get("env").and_then(Value::as_object),
                 };
-                let default_agent = args
-                    .get("agent")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("agy");
-                let default_dir = args
-                    .get("dir")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let default_model = args
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let default_effort = args
-                    .get("effort")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let default_auto_trust = args
-                    .get("auto_trust")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(name == "srv_fleet");
-                let shared_repo = args
-                    .get("repo")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
                 let wait_ready = args
                     .get("wait_ready")
                     .and_then(Value::as_bool)
@@ -1197,55 +1904,70 @@ impl McpServer {
                     if specs.is_empty() {
                         return tool_error("sessions array must not be empty for srv_fleet");
                     }
-                    let reqs: Vec<Value> = specs
-                        .iter()
-                        .map(|sp| {
-                            build_create_session_payload(
-                                sp,
-                                default_agent,
-                                default_dir,
-                                default_model,
-                                default_effort,
-                                default_auto_trust,
-                                shared_repo,
-                            )
-                        })
-                        .collect();
-                    let mut fleet_body = Map::new();
-                    fleet_body.insert("sessions".into(), Value::Array(reqs));
-                    if let Some(p) = args.get("parallel").and_then(Value::as_bool) {
-                        fleet_body.insert("parallel".into(), json!(p));
+                    // Group fleet specs by host (supports per-session `host` or top-level `host`!)
+                    let mut by_host: std::collections::BTreeMap<String, Vec<Value>> =
+                        std::collections::BTreeMap::new();
+                    for sp in specs {
+                        let sp_host = sp
+                            .get("host")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(host);
+                        let node = match self.resolve_host(sp_host, false) {
+                            Ok(n) => n,
+                            Err(e) => return tool_error(&e.to_string()),
+                        };
+                        let payload = build_create_session_payload(sp, &defaults);
+                        by_host.entry(node.host.clone()).or_default().push(payload);
                     }
-                    let spawn_hdrs = self.spawn_context_headers();
-                    let fleet_resp = match self
-                        .node_call_ex(
-                            &node,
-                            Method::POST,
-                            "/api/sessions/fleet",
-                            Some(Value::Object(fleet_body)),
-                            &spawn_hdrs,
-                            Duration::from_secs(60),
-                        )
-                        .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => return tool_error(&e.to_string()),
-                    };
-                    let mut out = fleet_resp.as_object().cloned().unwrap_or_default();
-                    out.insert("host".into(), json!(node.host));
-                    if wait_ready {
-                        let ids: Vec<String> = fleet_resp
-                            .get("results")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|r| r.get("session_id").and_then(Value::as_str))
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if !ids.is_empty() {
+
+                    let mut all_results = Vec::new();
+                    let mut wait_results = Map::new();
+                    let single_host = by_host.len() == 1;
+                    let mut single_host_name = String::new();
+                    let mut last_resp_obj = Map::new();
+
+                    for (hname, reqs) in by_host {
+                        single_host_name = hname.clone();
+                        let node = match self.resolve_host(&hname, false) {
+                            Ok(n) => n,
+                            Err(e) => return tool_error(&e.to_string()),
+                        };
+                        let mut fleet_body = Map::new();
+                        fleet_body.insert("sessions".into(), Value::Array(reqs));
+                        if let Some(p) = args.get("parallel").and_then(Value::as_bool) {
+                            fleet_body.insert("parallel".into(), json!(p));
+                        }
+                        let spawn_hdrs = self.spawn_context_headers();
+                        let fleet_resp = match self
+                            .node_call_ex(
+                                &node,
+                                Method::POST,
+                                "/api/sessions/fleet",
+                                Some(Value::Object(fleet_body)),
+                                &spawn_hdrs,
+                                Duration::from_secs(60),
+                            )
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(e) => return tool_error(&e.to_string()),
+                        };
+                        last_resp_obj = fleet_resp.as_object().cloned().unwrap_or_default();
+                        let mut ids = Vec::new();
+                        if let Some(arr) = fleet_resp.get("results").and_then(Value::as_array) {
+                            for item in arr {
+                                let mut it = item.as_object().cloned().unwrap_or_default();
+                                it.insert("host".into(), json!(node.host));
+                                if let Some(sid) = it.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                    self.record_spawned_child(&node.host, sid);
+                                    ids.push(sid.to_string());
+                                }
+                                all_results.push(Value::Object(it));
+                            }
+                        }
+                        if wait_ready && !ids.is_empty() {
                             let wbody = json!({
                                 "sessions": ids,
                                 "mode": "all",
@@ -1264,27 +1986,35 @@ impl McpServer {
                                 .await
                             {
                                 Ok(wr) => {
-                                    out.insert("wait_result".into(), wr);
+                                    wait_results.insert(node.host.clone(), wr);
                                 }
                                 Err(e) => {
-                                    out.insert("wait_error".into(), json!(e.to_string()));
+                                    wait_results.insert(node.host.clone(), json!({"error": e.to_string()}));
                                 }
                             }
                         }
                     }
-                    return tool_json(&Value::Object(out));
+
+                    if single_host {
+                        last_resp_obj.insert("host".into(), json!(single_host_name));
+                        if let Some(wr) = wait_results.into_iter().next().map(|(_, v)| v) {
+                            last_resp_obj.insert("wait_result".into(), wr);
+                        }
+                        return tool_json(&Value::Object(last_resp_obj));
+                    }
+                    let mut out = json!({ "results": all_results });
+                    if !wait_results.is_empty() {
+                        out["wait_results"] = Value::Object(wait_results);
+                    }
+                    return tool_json(&out);
                 }
 
                 // Single session path
-                let body = build_create_session_payload(
-                    &args,
-                    default_agent,
-                    default_dir,
-                    default_model,
-                    default_effort,
-                    default_auto_trust,
-                    shared_repo,
-                );
+                let node = match self.resolve_host(host, false) {
+                    Ok(n) => n,
+                    Err(e) => return tool_error(&e.to_string()),
+                };
+                let body = build_create_session_payload(&args, &defaults);
                 let spawn_hdrs = self.spawn_context_headers();
                 let info = match self
                     .node_call_ex(
@@ -1305,15 +2035,18 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                self.record_spawned_child(&node.host, &sid);
                 let mut out = json!({
                     "host": node.host,
                     "session_id": sid,
                     "name": info.get("name").cloned().unwrap_or(json!("")),
-                    "agent": info.get("agent").cloned().unwrap_or(json!(default_agent)),
-                    "dir": info.get("dir").cloned().unwrap_or(json!(default_dir)),
+                    "agent": info.get("agent").cloned().unwrap_or(json!(defaults.agent)),
+                    "dir": info.get("dir").cloned().unwrap_or(json!(defaults.dir)),
                     "model": info.get("model").cloned().unwrap_or(json!("")),
                     "effort": info.get("effort").cloned().unwrap_or(json!("")),
-                    "auto_trusted": default_auto_trust,
+                    "yolo": defaults.yolo,
+                    "auto_trusted": defaults.auto_trust,
+                    "deliver_after_ready": defaults.deliver_after_ready,
                     "prompt_dispatched": args.get("prompt").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false),
                 });
                 if wait_ready && !sid.is_empty() {
@@ -1360,7 +2093,8 @@ impl McpServer {
                     .min(600);
                 let mut body = pick_fields(&args, &["sessions", "mode", "states", "marker"]);
                 body.insert("timeout_sec".into(), json!(timeout_sec));
-                match self
+                let hb = progress.map(|p| spawn_progress_heartbeat(p, timeout_sec, "Waiting for SRV sessions..."));
+                let res = self
                     .node_call_ex(
                         &node,
                         Method::POST,
@@ -1369,8 +2103,11 @@ impl McpServer {
                         &[],
                         Duration::from_secs(timeout_sec + 25),
                     )
-                    .await
-                {
+                    .await;
+                if let Some(h) = hb {
+                    h.abort();
+                }
+                match res {
                     Ok(v) => {
                         let mut out = v.as_object().cloned().unwrap_or_default();
                         out.insert("host".into(), json!(node.host));
@@ -1382,6 +2119,7 @@ impl McpServer {
 
             "srv_read" => {
                 let sel = args.get("session").and_then(Value::as_str).unwrap_or("");
+                let inspect = args.get("inspect").and_then(Value::as_bool).unwrap_or(false);
                 let use_hint = sel.is_empty() || sel.eq_ignore_ascii_case("active");
                 let node = match self.resolve_host(host, use_hint) {
                     Ok(n) => n,
@@ -1391,6 +2129,18 @@ impl McpServer {
                     Ok(id) => id,
                     Err(e) => return tool_error(&e.to_string()),
                 };
+                if inspect {
+                    match self
+                        .node_call(&node, Method::GET, &format!("/api/sessions/{sid}/inspect"), None)
+                        .await
+                    {
+                        Ok(v) => return tool_json(&json!({ "host": node.host, "inspect": v })),
+                        Err(e) if is_http_404(&e) => {
+                            // Graceful fallback for pre-v4 srv-personal daemon
+                        }
+                        Err(e) => return tool_error(&e.to_string()),
+                    }
+                }
                 let mut qs = Vec::new();
                 if let Some(lines) = args.get("lines").and_then(Value::as_u64).filter(|&v| v > 0) {
                     qs.push(format!("lines={lines}"));
@@ -1420,6 +2170,8 @@ impl McpServer {
                 let sel = args.get("session").and_then(Value::as_str).unwrap_or("");
                 let key = args.get("key").and_then(Value::as_str).unwrap_or("");
                 let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                let image_path = args.get("image_path").and_then(Value::as_str).unwrap_or("").trim();
+                let paste_image = args.get("paste_image").and_then(Value::as_bool).unwrap_or(true);
                 let raw_flag = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
                 let explicit_type = args
                     .get("type")
@@ -1427,8 +2179,8 @@ impl McpServer {
                     .unwrap_or("")
                     .trim();
 
-                if key.is_empty() && text.is_empty() {
-                    return tool_error("either \"key\" or \"text\" is required");
+                if key.is_empty() && text.is_empty() && image_path.is_empty() {
+                    return tool_error("one of \"key\", \"text\", or \"image_path\" is required");
                 }
                 let use_hint = sel.is_empty() || sel.eq_ignore_ascii_case("active");
                 let node = match self.resolve_host(host, use_hint) {
@@ -1439,18 +2191,52 @@ impl McpServer {
                     Ok(id) => id,
                     Err(e) => return tool_error(&e.to_string()),
                 };
+
+                if !image_path.is_empty() {
+                    let raw = match std::fs::read(image_path) {
+                        Ok(b) => b,
+                        Err(e) => return tool_error(&format!("failed to read image_path {image_path:?}: {e}")),
+                    };
+                    let api_path = if paste_image {
+                        format!("/api/sessions/{sid}/png?paste=1")
+                    } else {
+                        format!("/api/sessions/{sid}/png")
+                    };
+                    return match self
+                        .node_raw_bytes(&node, Method::POST, &api_path, Bytes::from(raw))
+                        .await
+                    {
+                        Ok(resp) => {
+                            let parsed: Value = serde_json::from_slice(&resp)
+                                .unwrap_or_else(|_| json!({"ok": true}));
+                            tool_json(&json!({
+                                "host": node.host,
+                                "session_id": sid,
+                                "image": parsed,
+                            }))
+                        }
+                        Err(e) => tool_error(&e.to_string()),
+                    };
+                }
+
                 let path = format!("/api/sessions/{sid}/input");
 
                 if !key.is_empty() {
                     let Some(norm) = normalize_quick_key(key) else {
                         return tool_error(&format!(
-                            "unsupported key {key:?} (supported: Enter, Esc, Ctrl+C, Tab, Shift+Tab, Backspace, Up, Down, Left, Right, y, n)"
+                            "unsupported key {key:?} (supported: Enter, Esc, Ctrl+C, Ctrl+D, Ctrl+Z, Tab, Shift+Tab, Backspace, Space, Up, Down, Left, Right, y, n)"
                         ));
                     };
-                    // Strictly {"type":"key","text":norm} — 100% compatible with Go DisallowUnknownFields!
                     let payload = json!({ "type": "key", "text": norm });
                     return match self
-                        .node_call(&node, Method::POST, &path, Some(payload))
+                        .node_call_ex(
+                            &node,
+                            Method::POST,
+                            &path,
+                            Some(payload),
+                            &[("X-Srv-Mcp", "1")],
+                            Duration::from_secs(60),
+                        )
                         .await
                     {
                         Ok(_) => tool_json(&json!({
@@ -1469,10 +2255,16 @@ impl McpServer {
                 } else {
                     "paste"
                 };
-                // Strictly {"type":in_type,"text":text} — zero unknown fields!
                 let payload = json!({ "type": in_type, "text": text });
                 match self
-                    .node_call(&node, Method::POST, &path, Some(payload))
+                    .node_call_ex(
+                        &node,
+                        Method::POST,
+                        &path,
+                        Some(payload),
+                        &[("X-Srv-Mcp", "1")],
+                        Duration::from_secs(60),
+                    )
                     .await
                 {
                     Ok(_) => tool_json(&json!({
@@ -1482,6 +2274,203 @@ impl McpServer {
                         "bytes": text.len(),
                     })),
                     Err(e) => tool_error(&e.to_string()),
+                }
+            }
+
+            "srv_inbox" => {
+                let node = match self.resolve_host(host, false) {
+                    Ok(n) => n,
+                    Err(e) => return tool_error(&e.to_string()),
+                };
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                let parent_sel = args
+                    .get("parent_session")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.parent_session_id.clone());
+
+                match action.as_str() {
+                    "list" => {
+                        if parent_sel.is_empty() {
+                            return tool_error("parent_session is required when SRV_SESSION_ID is unset");
+                        }
+                        let undel = args
+                            .get("undelivered")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let path = if undel {
+                            format!("/api/sessions/{parent_sel}/inbox?undelivered=1")
+                        } else {
+                            format!("/api/sessions/{parent_sel}/inbox")
+                        };
+                        match self.node_call(&node, Method::GET, &path, None).await {
+                            Ok(v) => tool_json(&json!({ "host": node.host, "inbox": v })),
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    "drain" => {
+                        if parent_sel.is_empty() {
+                            return tool_error("parent_session is required when SRV_SESSION_ID is unset");
+                        }
+                        match self
+                            .node_call(
+                                &node,
+                                Method::POST,
+                                &format!("/api/sessions/{parent_sel}/inbox/drain"),
+                                Some(json!({})),
+                            )
+                            .await
+                        {
+                            Ok(v) => {
+                                let events: Vec<ChildEvent> = v
+                                    .get("events")
+                                    .cloned()
+                                    .and_then(|x| serde_json::from_value(x).ok())
+                                    .unwrap_or_default();
+                                let digest = format_events_digest(&events, false);
+                                tool_json(&json!({
+                                    "host": node.host,
+                                    "inbox": v,
+                                    "digest": digest,
+                                }))
+                            }
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    "ack" => {
+                        if parent_sel.is_empty() {
+                            return tool_error("parent_session is required when SRV_SESSION_ID is unset");
+                        }
+                        let body = json!({
+                            "up_to_seq": args.get("up_to_seq").and_then(Value::as_u64).unwrap_or(0),
+                            "child_id": args.get("session").and_then(Value::as_str).unwrap_or(""),
+                        });
+                        match self
+                            .node_call(
+                                &node,
+                                Method::POST,
+                                &format!("/api/sessions/{parent_sel}/inbox/ack"),
+                                Some(body),
+                            )
+                            .await
+                        {
+                            Ok(v) => tool_json(&json!({ "host": node.host, "ack": v })),
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    "wait" => {
+                        let timeout_sec = args
+                            .get("timeout_sec")
+                            .and_then(Value::as_u64)
+                            .filter(|&v| v > 0)
+                            .unwrap_or(30)
+                            .min(120);
+                        let mut child_ids: Vec<String> = args
+                            .get("child_ids")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if child_ids.is_empty() && parent_sel.is_empty() {
+                            let g = self.spawned_children.lock().unwrap();
+                            for (h, cid) in g.iter() {
+                                if h.eq_ignore_ascii_case(&node.host) {
+                                    child_ids.push(cid.clone());
+                                }
+                            }
+                        }
+                        let body = json!({
+                            "parent_session": parent_sel,
+                            "child_ids": child_ids,
+                            "after_seq": args.get("after_seq").and_then(Value::as_u64).unwrap_or(0),
+                            "timeout_sec": timeout_sec,
+                            "mark_delivered": true,
+                        });
+                        let hb = progress.map(|p| {
+                            spawn_progress_heartbeat(p, timeout_sec, "Waiting for child feedback events...")
+                        });
+                        let res = self
+                            .node_call_ex(
+                                &node,
+                                Method::POST,
+                                "/api/inbox/wait",
+                                Some(body),
+                                &[],
+                                Duration::from_secs(timeout_sec + 15),
+                            )
+                            .await;
+                        if let Some(h) = hb {
+                            h.abort();
+                        }
+                        match res {
+                            Ok(v) => {
+                                let events: Vec<ChildEvent> = v
+                                    .get("events")
+                                    .cloned()
+                                    .and_then(|x| serde_json::from_value(x).ok())
+                                    .unwrap_or_default();
+                                let digest = format_events_digest(&events, false);
+                                tool_json(&json!({
+                                    "host": node.host,
+                                    "result": v,
+                                    "digest": digest,
+                                }))
+                            }
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    "emit" => {
+                        let sid = args
+                            .get("session")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| self.parent_session_id.clone());
+                        if sid.is_empty() {
+                            return tool_error("session is required for action=emit");
+                        }
+                        let target_parent = args
+                            .get("parent_session")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                std::env::var("SRV_PARENT_SESSION_ID").unwrap_or_default()
+                            });
+                        let body = json!({
+                            "kind": args.get("kind").and_then(Value::as_str).unwrap_or("turn_done"),
+                            "source": "manual",
+                            "summary": args.get("summary").and_then(Value::as_str).unwrap_or(""),
+                            "detail": args.get("detail").and_then(Value::as_str).unwrap_or(""),
+                            "options": args.get("options").cloned().unwrap_or_else(|| json!([])),
+                            "parent_id": target_parent,
+                        });
+                        match self
+                            .node_call(
+                                &node,
+                                Method::POST,
+                                &format!("/api/sessions/{sid}/events"),
+                                Some(body),
+                            )
+                            .await
+                        {
+                            Ok(v) => tool_json(&json!({ "host": node.host, "emitted": v })),
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    other => tool_error(&format!("unsupported srv_inbox action: {other}")),
                 }
             }
 
@@ -1579,18 +2568,33 @@ impl McpServer {
                             clean_items.push(Value::Object(item));
                         }
 
-                        let body = json!({
+                        let mut body = json!({
                             "prompts": clean_items,
                             "wait": default_wait,
                             "max_hops": max_hops,
                             "hop": self.base_hop,
                         });
+                        if max_timeout > 0 {
+                            body["timeout_sec"] = json!(max_timeout.min(600));
+                        }
+                        if top_idle > 0 {
+                            body["idle_ms"] = json!(top_idle);
+                        }
+                        if !top_marker.is_empty() {
+                            body["done_marker"] = json!(top_marker);
+                        }
+                        let wait_sec = max_timeout.clamp(120, 600);
                         let dur = if any_wait {
-                            Duration::from_secs(max_timeout.clamp(120, 600) + 25)
+                            Duration::from_secs(wait_sec + 25)
                         } else {
                             Duration::from_secs(25)
                         };
-                        return match self
+                        let hb = if any_wait {
+                            progress.map(|p| spawn_progress_heartbeat(p, wait_sec, "Waiting for batch SRV prompts..."))
+                        } else {
+                            None
+                        };
+                        let res = self
                             .node_call_ex(
                                 &node,
                                 Method::POST,
@@ -1599,8 +2603,11 @@ impl McpServer {
                                 &[("X-Srv-Hop", &hop_str)],
                                 dur,
                             )
-                            .await
-                        {
+                            .await;
+                        if let Some(h) = hb {
+                            h.abort();
+                        }
+                        return match res {
                             Ok(v) => {
                                 let mut out = v.as_object().cloned().unwrap_or_default();
                                 out.insert("host".into(), json!(node.host));
@@ -1633,7 +2640,6 @@ impl McpServer {
                     .unwrap_or(120)
                     .min(600);
 
-                // Strictly AskRequest fields ONLY — zero unknown fields!
                 let mut body = pick_fields(
                     &args,
                     &[
@@ -1654,8 +2660,13 @@ impl McpServer {
                 } else {
                     Duration::from_secs(20)
                 };
+                let hb = if wait {
+                    progress.map(|p| spawn_progress_heartbeat(p, timeout_sec, "Waiting for SRV agent reply..."))
+                } else {
+                    None
+                };
                 let path = format!("/api/sessions/{sid}/ask");
-                match self
+                let res = self
                     .node_call_ex(
                         &node,
                         Method::POST,
@@ -1664,8 +2675,11 @@ impl McpServer {
                         &[("X-Srv-Hop", &hop_str)],
                         dur,
                     )
-                    .await
-                {
+                    .await;
+                if let Some(h) = hb {
+                    h.abort();
+                }
+                match res {
                     Ok(v) => {
                         let mut out = v.as_object().cloned().unwrap_or_default();
                         out.insert("host".into(), json!(node.host));
@@ -1679,102 +2693,442 @@ impl McpServer {
             }
 
             "srv_session_ctl" => {
-                let sel = args
-                    .get("session")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
                 let act = args
                     .get("action")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
-                if sel.is_empty() {
-                    return tool_error("explicit session ID or name is required");
-                }
-                if matches!(act.as_str(), "close" | "kill" | "restart")
-                    && (sel.eq_ignore_ascii_case("active") || sel.eq_ignore_ascii_case("latest"))
-                {
-                    return tool_error(&format!(
-                        "refusing destructive {act} on implicit \"active\" selector; pass an explicit session ID or name"
-                    ));
-                }
                 let node = match self.resolve_host(host, false) {
                     Ok(n) => n,
                     Err(e) => return tool_error(&e.to_string()),
                 };
-                let sid = match self.resolve_session_id(&node, sel).await {
-                    Ok(id) => id,
+
+                // Zero-copy handoff between two sessions
+                if act == "handoff" {
+                    let from_sel = args.get("session").and_then(Value::as_str).unwrap_or("").trim();
+                    let to_sel = args.get("to_session").and_then(Value::as_str).unwrap_or("").trim();
+                    if from_sel.is_empty() || to_sel.is_empty() {
+                        return tool_error("handoff requires both \"session\" (source) and \"to_session\" (destination)");
+                    }
+                    let from_id = match self.resolve_session_id(&node, from_sel).await {
+                        Ok(id) => id,
+                        Err(e) => return tool_error(&e.to_string()),
+                    };
+                    let to_id = match self.resolve_session_id(&node, to_sel).await {
+                        Ok(id) => id,
+                        Err(e) => return tool_error(&e.to_string()),
+                    };
+                    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+                    let timeout_sec = args.get("timeout_sec").and_then(Value::as_u64).unwrap_or(120).min(600);
+                    let body = json!({
+                        "from_session": from_id,
+                        "to_session": to_id,
+                        "note": args.get("note").and_then(Value::as_str).unwrap_or(""),
+                        "turns": args.get("turns").and_then(Value::as_u64).unwrap_or(4),
+                        "include_diff": args.get("include_diff").and_then(Value::as_bool).unwrap_or(true),
+                        "wait": wait,
+                        "timeout_sec": timeout_sec,
+                    });
+                    let dur = if wait { Duration::from_secs(timeout_sec + 25) } else { Duration::from_secs(30) };
+                    return match self.node_call_ex(&node, Method::POST, "/api/sessions/handoff", Some(body), &[], dur).await {
+                        Ok(v) => tool_json(&json!({"host": node.host, "handoff": v})),
+                        Err(e) if is_http_404(&e) => {
+                            // Client-side fallback for pre-v4 srv-personal: read source output + ask target!
+                            let src_out = self
+                                .node_call(&node, Method::GET, &format!("/api/sessions/{from_id}/output?lines=60"), None)
+                                .await
+                                .unwrap_or_else(|_| json!({}));
+                            let note = args.get("note").and_then(Value::as_str).unwrap_or("");
+                            let brief = format!(
+                                "[SRV HANDOFF from {from_id}]\n{note}\n\nRecent output:\n{}",
+                                src_out["text"].as_str().unwrap_or("").trim()
+                            );
+                            match self
+                                .node_call_ex(
+                                    &node,
+                                    Method::POST,
+                                    &format!("/api/sessions/{to_id}/ask"),
+                                    Some(json!({"prompt": brief, "wait": wait, "timeout_sec": timeout_sec})),
+                                    &[],
+                                    dur,
+                                )
+                                .await
+                            {
+                                Ok(ar) => tool_json(&json!({"host": node.host, "handoff": {"ok": true, "from_session": from_id, "to_session": to_id, "fallback": true, "ask": ar}})),
+                                Err(e2) => tool_error(&e2.to_string()),
+                            }
+                        }
+                        Err(e) => tool_error(&e.to_string()),
+                    };
+                }
+
+                // Collect single or batch targets
+                let mut targets: Vec<String> = Vec::new();
+                if let Some(arr) = args.get("sessions").and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            targets.push(s.to_string());
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    let sel = args.get("session").and_then(Value::as_str).unwrap_or("").trim();
+                    if sel.is_empty() {
+                        return tool_error("explicit \"session\" or \"sessions\" array is required");
+                    }
+                    targets.push(sel.to_string());
+                }
+
+                let is_batch = args.get("sessions").and_then(Value::as_array).is_some();
+                let mut batch_out = Vec::with_capacity(targets.len());
+
+                for sel in &targets {
+                    if matches!(act.as_str(), "close" | "kill" | "restart" | "worktree_cleanup")
+                        && (sel.eq_ignore_ascii_case("active") || sel.eq_ignore_ascii_case("latest"))
+                    {
+                        let msg = format!(
+                            "refusing destructive {act} on implicit \"active\" selector; pass an explicit session ID or name"
+                        );
+                        if !is_batch {
+                            return tool_error(&msg);
+                        }
+                        batch_out.push(json!({"session": sel, "ok": false, "error": msg}));
+                        continue;
+                    }
+                    let sid = match self.resolve_session_id(&node, sel).await {
+                        Ok(id) => id,
+                        Err(e) => {
+                            if !is_batch {
+                                return tool_error(&e.to_string());
+                            }
+                            batch_out.push(json!({"session": sel, "ok": false, "error": e.to_string()}));
+                            continue;
+                        }
+                    };
+                    let res = self.exec_single_session_ctl(&node, &sid, &act, &args).await;
+                    match res {
+                        Ok(val) => {
+                            if !is_batch {
+                                return tool_json(&val);
+                            }
+                            batch_out.push(val);
+                        }
+                        Err(e) => {
+                            if !is_batch {
+                                return tool_error(&e.to_string());
+                            }
+                            batch_out.push(json!({"session": sel, "session_id": sid, "ok": false, "error": e.to_string()}));
+                        }
+                    }
+                }
+                tool_json(&json!({ "host": node.host, "action": act, "results": batch_out }))
+            }
+
+            "srv_browser" => {
+                let node = match self.resolve_host(host, false) {
+                    Ok(n) => n,
                     Err(e) => return tool_error(&e.to_string()),
                 };
+                let act = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                match act.as_str() {
+                    "status" | "tabs" => match self.node_call(&node, Method::GET, "/api/browser/status", None).await {
+                        Ok(v) => tool_json(&json!({"host": node.host, "browser": v})),
+                        Err(e) => tool_error(&e.to_string()),
+                    },
+                    "start" => match self.node_call(&node, Method::POST, "/api/browser/start", Some(json!({}))).await {
+                        Ok(v) => tool_json(&json!({"host": node.host, "browser": v})),
+                        Err(e) => tool_error(&e.to_string()),
+                    },
+                    "navigate" => {
+                        let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+                        let body = pick_fields(&args, &["url", "tab_id"]);
+                        if url.trim().is_empty() {
+                            return tool_error("url is required for navigate");
+                        }
+                        match self.node_call(&node, Method::POST, "/api/browser/navigate", Some(Value::Object(body))).await {
+                            Ok(v) => tool_json(&json!({"host": node.host, "browser": v})),
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    "eval" => {
+                        let expr = args.get("expression").and_then(Value::as_str).unwrap_or("");
+                        if expr.trim().is_empty() {
+                            return tool_error("expression is required for eval");
+                        }
+                        let body = pick_fields(&args, &["tab_id", "expression", "await_promise"]);
+                        match self.node_call(&node, Method::POST, "/api/browser/eval", Some(Value::Object(body))).await {
+                            Ok(v) => tool_json(&json!({"host": node.host, "eval": v})),
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    "text" => {
+                        let body = pick_fields(&args, &["tab_id", "max_chars"]);
+                        match self.node_call(&node, Method::POST, "/api/browser/text", Some(Value::Object(body))).await {
+                            Ok(v) => tool_json(&json!({"host": node.host, "page": v})),
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    "screenshot" => {
+                        let inline_image = args.get("inline_image").and_then(Value::as_bool).unwrap_or(false);
+                        let body = pick_fields(&args, &["tab_id", "format", "full_page", "save_path"]);
+                        match self.node_call(&node, Method::POST, "/api/browser/screenshot", Some(Value::Object(body))).await {
+                            Ok(mut v) => {
+                                let b64 = v.get("data_base64").and_then(Value::as_str).map(str::to_string);
+                                let mime = v.get("mime_type").and_then(Value::as_str).unwrap_or("image/png").to_string();
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.remove("data_base64");
+                                }
+                                let meta_text = serde_json::to_string(&json!({"host": node.host, "screenshot": v})).unwrap_or_default();
+                                if inline_image {
+                                    if let Some(data) = b64 {
+                                        return json!({
+                                            "content": [
+                                                { "type": "text", "text": meta_text },
+                                                { "type": "image", "data": data, "mimeType": mime }
+                                            ]
+                                        });
+                                    }
+                                }
+                                json!({ "content": [{ "type": "text", "text": meta_text }] })
+                            }
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    "new_tab" | "activate_tab" | "close_tab" | "reload" | "click" | "type" | "key" | "wait_selector" => {
+                        let mut body = pick_fields(
+                            &args,
+                            &["action", "tab_id", "url", "selector", "text", "key", "x", "y", "clear", "timeout_ms"],
+                        );
+                        body.insert("action".into(), json!(act));
+                        match self.node_call(&node, Method::POST, "/api/browser/act", Some(Value::Object(body))).await {
+                            Ok(v) => tool_json(&json!({"host": node.host, "result": v})),
+                            Err(e) => tool_error(&e.to_string()),
+                        }
+                    }
+                    other => tool_error(&format!("unsupported srv_browser action: {other}")),
+                }
+            }
 
+            "srv_system" => {
+                let act = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let nodes = match self.resolve_target_hosts(host, None) {
+                    Ok(ns) => ns,
+                    Err(e) => return tool_error(&e.to_string()),
+                };
+                let mut results = Map::new();
+                for n in &nodes {
+                    let item = match act.as_str() {
+                        "stats" => {
+                            let sys = self.node_call(n, Method::GET, "/api/system/stats", None).await;
+                            let sess = self.node_call(n, Method::GET, "/api/sessions?compact=1", None).await.ok();
+                            match sys {
+                                Ok(s) => json!({
+                                    "stats": s,
+                                    "session_count": sess.as_ref().and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+                                    "sessions": sess.unwrap_or_else(|| json!([])),
+                                }),
+                                Err(e) => json!({"error": e.to_string()}),
+                            }
+                        }
+                        "catalog" => match self.node_call(n, Method::GET, "/api/catalog", None).await {
+                            Ok(v) => v,
+                            Err(e) => json!({"error": e.to_string()}),
+                        },
+                        "dirs" => {
+                            let p = args.get("path").and_then(Value::as_str).unwrap_or("~");
+                            match self.node_call(n, Method::GET, &format!("/api/dirs?path={}", url_encode(p)), None).await {
+                                Ok(v) => v,
+                                Err(e) => json!({"error": e.to_string()}),
+                            }
+                        }
+                        "mkdir" => {
+                            let p = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+                            if p.is_empty() {
+                                return tool_error("path is required for mkdir");
+                            }
+                            match self.node_call(n, Method::POST, "/api/dirs", Some(json!({"path": p}))).await {
+                                Ok(v) => v,
+                                Err(e) => json!({"error": e.to_string()}),
+                            }
+                        }
+                        "health" => {
+                            let t0 = std::time::Instant::now();
+                            let stats_ok = self.node_call(n, Method::GET, "/api/system/stats", None).await.is_ok();
+                            let sessions = self.node_call(n, Method::GET, "/api/sessions?compact=1", None).await;
+                            let browser = self.node_call(n, Method::GET, "/api/browser/status", None).await.ok();
+                            json!({
+                                "ok": stats_ok && sessions.is_ok(),
+                                "rtt_ms": t0.elapsed().as_millis() as u64,
+                                "stats_ok": stats_ok,
+                                "sessions_ok": sessions.is_ok(),
+                                "session_count": sessions.ok().and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0),
+                                "browser": browser,
+                            })
+                        }
+                        other => return tool_error(&format!("unsupported srv_system action: {other}")),
+                    };
+                    results.insert(n.host.clone(), item);
+                }
+                if nodes.len() == 1 {
+                    let h = &nodes[0].host;
+                    let v = results.remove(h).unwrap_or(json!({}));
+                    return tool_json(&json!({ "host": h, "data": v }));
+                }
+                tool_json(&json!({ "hosts": Value::Object(results) }))
+            }
+
+            "srv_access" => {
+                let node = match self.resolve_host(host, false) {
+                    Ok(n) => n,
+                    Err(e) => return tool_error(&e.to_string()),
+                };
+                let act = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let gid = args.get("grant_id").and_then(Value::as_str).unwrap_or("").trim();
                 let res = match act.as_str() {
-                    "close" | "kill" => {
+                    "list_grants" => self.node_call(&node, Method::GET, "/api/admin/grants", None).await,
+                    "create_grant" => {
+                        if gid.is_empty() {
+                            return tool_error("grant_id is required for create_grant");
+                        }
+                        let mut body = pick_fields(
+                            &args,
+                            &[
+                                "label",
+                                "full_access",
+                                "read_only",
+                                "allow_desktop",
+                                "allow_web",
+                                "allow_shell",
+                                "allowed_agents",
+                                "allowed_dirs",
+                                "max_sessions",
+                                "memory_mb",
+                                "cpu_percent",
+                            ],
+                        );
+                        body.insert("id".into(), json!(gid));
+                        self.node_call(&node, Method::POST, "/api/admin/grants", Some(Value::Object(body))).await
+                    }
+                    "update_grant" => {
+                        if gid.is_empty() {
+                            return tool_error("grant_id is required for update_grant");
+                        }
+                        let body = pick_fields(
+                            &args,
+                            &[
+                                "label",
+                                "status",
+                                "full_access",
+                                "read_only",
+                                "allow_desktop",
+                                "allow_web",
+                                "allow_shell",
+                                "allowed_agents",
+                                "allowed_dirs",
+                                "max_sessions",
+                                "memory_mb",
+                                "cpu_percent",
+                            ],
+                        );
+                        self.node_call(&node, Method::PATCH, &format!("/api/admin/grants/{}", url_encode(gid)), Some(Value::Object(body))).await
+                    }
+                    "delete_grant" => {
+                        if gid.is_empty() {
+                            return tool_error("grant_id is required for delete_grant");
+                        }
+                        self.node_call(&node, Method::DELETE, &format!("/api/admin/grants/{}", url_encode(gid)), None).await
+                    }
+                    "invite" => {
+                        if gid.is_empty() {
+                            return tool_error("grant_id is required for invite");
+                        }
+                        self.node_call(&node, Method::POST, &format!("/api/admin/grants/{}/invite", url_encode(gid)), None).await
+                    }
+                    "rotate" => {
+                        if gid.is_empty() {
+                            return tool_error("grant_id is required for rotate");
+                        }
+                        self.node_call(&node, Method::POST, &format!("/api/admin/grants/{}/rotate", url_encode(gid)), None).await
+                    }
+                    "kick" => {
+                        if gid.is_empty() {
+                            return tool_error("grant_id is required for kick");
+                        }
+                        self.node_call(&node, Method::POST, &format!("/api/admin/grants/{}/kick", url_encode(gid)), None).await
+                    }
+                    "revoke_device" => {
+                        let dev = args.get("device_id").and_then(Value::as_str).unwrap_or("").trim();
+                        if gid.is_empty() || dev.is_empty() {
+                            return tool_error("grant_id and device_id are required for revoke_device");
+                        }
+                        self.node_call(&node, Method::DELETE, &format!("/api/admin/grants/{}/devices/{}", url_encode(gid), url_encode(dev)), None).await
+                    }
+                    "list_shares" => {
+                        let sel = args.get("session").and_then(Value::as_str).unwrap_or("");
+                        let sid = match self.resolve_session_id(&node, sel).await {
+                            Ok(id) => id,
+                            Err(e) => return tool_error(&e.to_string()),
+                        };
+                        self.node_call(&node, Method::GET, &format!("/api/admin/sessions/{sid}/shares"), None).await
+                    }
+                    "set_share" => {
+                        let sel = args.get("session").and_then(Value::as_str).unwrap_or("");
+                        if gid.is_empty() {
+                            return tool_error("grant_id is required for set_share");
+                        }
+                        let sid = match self.resolve_session_id(&node, sel).await {
+                            Ok(id) => id,
+                            Err(e) => return tool_error(&e.to_string()),
+                        };
+                        let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        let read_only = args.get("read_only").and_then(Value::as_bool).unwrap_or(false);
                         self.node_call(
                             &node,
                             Method::POST,
-                            &format!("/api/sessions/{sid}/close"),
-                            None,
-                        )
-                        .await
+                            &format!("/api/admin/sessions/{sid}/shares"),
+                            Some(json!({ "grant_id": gid, "enabled": enabled, "read_only": read_only })),
+                        ).await
                     }
-                    "restart" | "shell" | "redraw" => {
+                    "list_requests" => self.node_call(&node, Method::GET, "/api/admin/access-requests", None).await,
+                    "decide_request" => {
+                        let rid = args.get("request_id").and_then(Value::as_str).unwrap_or("").trim();
+                        let dec = args.get("decision").and_then(Value::as_str).unwrap_or("").trim();
+                        if rid.is_empty() || dec.is_empty() {
+                            return tool_error("request_id and decision are required");
+                        }
+                        let ttl = args.get("ttl_sec").and_then(Value::as_i64).unwrap_or(0);
                         self.node_call(
                             &node,
                             Method::POST,
-                            &format!("/api/sessions/{sid}/{act}"),
-                            None,
-                        )
-                        .await
+                            &format!("/api/admin/access-requests/{}/decide", url_encode(rid)),
+                            Some(json!({ "decision": dec, "ttl_sec": ttl })),
+                        ).await
                     }
-                    "share" | "unshare" => {
-                        self.node_call(
-                            &node,
-                            Method::POST,
-                            &format!("/api/sessions/{sid}/visibility"),
-                            Some(json!({ "shared": act == "share" })),
-                        )
-                        .await
+                    "get_protected_paths" => self.node_call(&node, Method::GET, "/api/admin/protected-paths", None).await,
+                    "set_protected_paths" => {
+                        let paths = args.get("paths").cloned().unwrap_or_else(|| json!([]));
+                        self.node_call(&node, Method::PUT, "/api/admin/protected-paths", Some(json!({"paths": paths}))).await
                     }
-                    "rename" => {
-                        let new_name = args.get("name").and_then(Value::as_str).unwrap_or("");
-                        self.node_call(
-                            &node,
-                            Method::POST,
-                            &format!("/api/sessions/{sid}/name"),
-                            Some(json!({ "name": new_name })),
-                        )
-                        .await
-                    }
-                    "resize" => {
-                        let cols = args
-                            .get("cols")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(120)
-                            .clamp(20, 240);
-                        let rows = args
-                            .get("rows")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(40)
-                            .clamp(6, 240);
-                        self.node_call(
-                            &node,
-                            Method::POST,
-                            &format!("/api/sessions/{sid}/resize"),
-                            Some(json!({ "Cols": cols, "Rows": rows })),
-                        )
-                        .await
-                    }
-                    _ => Err(anyhow!("unsupported session action: {act}")),
+                    other => Err(anyhow!("unsupported srv_access action: {other}")),
                 };
                 match res {
-                    Ok(_) => tool_json(&json!({
-                        "host": node.host,
-                        "session_id": sid,
-                        "action": act,
-                        "ok": true,
-                    })),
+                    Ok(v) => tool_json(&json!({ "host": node.host, "action": act, "data": v })),
                     Err(e) => tool_error(&e.to_string()),
                 }
             }
@@ -1984,6 +3338,220 @@ impl McpServer {
             }
 
             other => tool_error(&format!("unknown tool: {other}")),
+        }
+    }
+
+    async fn exec_single_session_ctl(
+        &self,
+        node: &NodeServer,
+        sid: &str,
+        act: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        match act {
+            "close" | "kill" => {
+                self.node_call(node, Method::POST, &format!("/api/sessions/{sid}/close"), None)
+                    .await?;
+                Ok(json!({ "host": node.host, "session_id": sid, "action": act, "ok": true }))
+            }
+            "restart" | "shell" | "redraw" => {
+                self.node_call(node, Method::POST, &format!("/api/sessions/{sid}/{act}"), None)
+                    .await?;
+                Ok(json!({ "host": node.host, "session_id": sid, "action": act, "ok": true }))
+            }
+            "share" | "unshare" => {
+                let grant_id = args.get("grant_id").and_then(Value::as_str).unwrap_or("").trim();
+                let read_only = args.get("read_only").and_then(Value::as_bool).unwrap_or(false);
+                if !grant_id.is_empty() {
+                    let v = self
+                        .node_call(
+                            node,
+                            Method::POST,
+                            &format!("/api/admin/sessions/{sid}/shares"),
+                            Some(json!({
+                                "grant_id": grant_id,
+                                "enabled": act == "share",
+                                "read_only": read_only,
+                            })),
+                        )
+                        .await?;
+                    return Ok(json!({ "host": node.host, "session_id": sid, "action": act, "ok": true, "shares": v }));
+                }
+                self.node_call(
+                    node,
+                    Method::POST,
+                    &format!("/api/sessions/{sid}/visibility"),
+                    Some(json!({ "shared": act == "share" })),
+                )
+                .await?;
+                Ok(json!({ "host": node.host, "session_id": sid, "action": act, "ok": true }))
+            }
+            "rename" => {
+                let new_name = args.get("name").and_then(Value::as_str).unwrap_or("");
+                self.node_call(
+                    node,
+                    Method::POST,
+                    &format!("/api/sessions/{sid}/name"),
+                    Some(json!({ "name": new_name })),
+                )
+                .await?;
+                Ok(json!({ "host": node.host, "session_id": sid, "action": act, "name": new_name, "ok": true }))
+            }
+            "resize" => {
+                let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(120).clamp(20, 240);
+                let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(40).clamp(6, 240);
+                self.node_call(
+                    node,
+                    Method::POST,
+                    &format!("/api/sessions/{sid}/resize"),
+                    Some(json!({ "Cols": cols, "Rows": rows })),
+                )
+                .await?;
+                Ok(json!({ "host": node.host, "session_id": sid, "action": act, "cols": cols, "rows": rows, "ok": true }))
+            }
+            "signal" => {
+                let sig = args.get("signal").and_then(Value::as_str).unwrap_or("SIGINT");
+                match self
+                    .node_call(
+                        node,
+                        Method::POST,
+                        &format!("/api/sessions/{sid}/signal"),
+                        Some(json!({ "signal": sig })),
+                    )
+                    .await
+                {
+                    Ok(v) => Ok(json!({ "host": node.host, "session_id": sid, "action": act, "data": v, "ok": true })),
+                    Err(e) if is_http_404(&e) && sig.eq_ignore_ascii_case("SIGINT") => {
+                        self.node_call(
+                            node,
+                            Method::POST,
+                            &format!("/api/sessions/{sid}/input"),
+                            Some(json!({ "type": "key", "text": "Ctrl+C" })),
+                        )
+                        .await?;
+                        Ok(json!({ "host": node.host, "session_id": sid, "action": act, "signal": "SIGINT", "fallback": "Ctrl+C", "ok": true }))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "auto_approve" => {
+                let mode = args.get("mode").and_then(Value::as_str).unwrap_or("safe");
+                let v = self
+                    .node_call(
+                        node,
+                        Method::POST,
+                        &format!("/api/sessions/{sid}/auto-approve"),
+                        Some(json!({ "mode": mode })),
+                    )
+                    .await?;
+                Ok(json!({ "host": node.host, "session_id": sid, "action": act, "data": v, "ok": true }))
+            }
+            "feedback" => {
+                let mut body = Map::new();
+                if let Some(fb) = args.get("feedback").and_then(Value::as_str) {
+                    body.insert("feedback".into(), json!(fb));
+                }
+                if let Some(hint) = args.get("feedback_hint").and_then(Value::as_str) {
+                    body.insert("feedback_hint".into(), json!(hint));
+                }
+                if let Some(sec) = args.get("stall_sec").and_then(Value::as_u64) {
+                    body.insert("stall_sec".into(), json!(sec));
+                }
+                let v = self
+                    .node_call(
+                        node,
+                        Method::POST,
+                        &format!("/api/sessions/{sid}/feedback"),
+                        Some(Value::Object(body)),
+                    )
+                    .await?;
+                Ok(json!({ "host": node.host, "session_id": sid, "action": act, "data": v, "ok": true }))
+            }
+            "inspect" => match self
+                .node_call(node, Method::GET, &format!("/api/sessions/{sid}/inspect"), None)
+                .await
+            {
+                Ok(v) => Ok(json!({ "host": node.host, "session_id": sid, "action": act, "inspect": v, "ok": true })),
+                Err(e) if is_http_404(&e) => {
+                    let out = self
+                        .node_call(node, Method::GET, &format!("/api/sessions/{sid}/output"), None)
+                        .await?;
+                    Ok(json!({ "host": node.host, "session_id": sid, "action": act, "fallback": true, "output": out, "ok": true }))
+                }
+                Err(e) => Err(e),
+            },
+            "worktree_diff" => {
+                // Works on BOTH v4 and pre-v4 daemons via /inspect or /output + /api/exec!
+                let dir = match self
+                    .node_call(node, Method::GET, &format!("/api/sessions/{sid}/inspect"), None)
+                    .await
+                {
+                    Ok(v) => {
+                        if let Some(git) = v.get("git") {
+                            let d = v["dir"].as_str().unwrap_or("");
+                            let full_diff = if !d.is_empty() {
+                                self.node_call(
+                                    node,
+                                    Method::POST,
+                                    "/api/exec",
+                                    Some(json!({"argv": ["git", "diff"], "dir": d, "max_output_bytes": 65536})),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|x| x["stdout"].as_str().map(str::to_string))
+                                .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            return Ok(json!({
+                                "host": node.host,
+                                "session_id": sid,
+                                "dir": d,
+                                "git": git,
+                                "diff": full_diff,
+                                "ok": true,
+                            }));
+                        }
+                        v["dir"].as_str().unwrap_or("").to_string()
+                    }
+                    Err(_) => {
+                        let out = self
+                            .node_call(node, Method::GET, &format!("/api/sessions/{sid}/output"), None)
+                            .await?;
+                        out["dir"].as_str().unwrap_or("").to_string()
+                    }
+                };
+                if dir.is_empty() {
+                    return Err(anyhow!("could not resolve session working directory"));
+                }
+                let ex = self
+                    .node_call(
+                        node,
+                        Method::POST,
+                        "/api/exec",
+                        Some(json!({
+                            "cmd": "git rev-parse --abbrev-ref HEAD && echo '---STATUS---' && git status --porcelain && echo '---DIFF---' && git diff --stat && git diff",
+                            "dir": dir,
+                            "max_output_bytes": 65536
+                        })),
+                    )
+                    .await?;
+                Ok(json!({ "host": node.host, "session_id": sid, "dir": dir, "exec": ex, "ok": true }))
+            }
+            "worktree_cleanup" => {
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let close_session = args.get("close_session").and_then(Value::as_bool).unwrap_or(true);
+                let v = self
+                    .node_call(
+                        node,
+                        Method::POST,
+                        &format!("/api/sessions/{sid}/worktree-cleanup"),
+                        Some(json!({ "force": force, "close_session": close_session })),
+                    )
+                    .await?;
+                Ok(json!({ "host": node.host, "session_id": sid, "action": act, "result": v, "ok": true }))
+            }
+            _ => Err(anyhow!("unsupported session action: {act}")),
         }
     }
 
@@ -2279,6 +3847,211 @@ impl McpServer {
         Err(anyhow!("unsupported sync direction: {direction}"))
     }
 
+    async fn maybe_piggyback_child_events(&self, tool_res: &mut Value) {
+        let mut child_ids: Vec<String> = Vec::new();
+        let mut target_host = self.default_host.clone();
+        if self.parent_session_id.is_empty() {
+            let g = self.spawned_children.lock().unwrap();
+            if g.is_empty() {
+                return;
+            }
+            if let Some((h, _)) = g.first() {
+                target_host = h.clone();
+            }
+            for (h, cid) in g.iter() {
+                if h.eq_ignore_ascii_case(&target_host) {
+                    child_ids.push(cid.clone());
+                }
+            }
+        }
+        let Ok(node) = self.resolve_host(&target_host, false) else {
+            return;
+        };
+        let events: Vec<ChildEvent> = if !self.parent_session_id.is_empty() {
+            match self
+                .node_call_ex(
+                    &node,
+                    Method::POST,
+                    &format!("/api/sessions/{}/inbox/drain", self.parent_session_id),
+                    Some(json!({})),
+                    &[],
+                    Duration::from_millis(300),
+                )
+                .await
+            {
+                Ok(v) => v
+                    .get("events")
+                    .cloned()
+                    .and_then(|x| serde_json::from_value(x).ok())
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        } else if !child_ids.is_empty() {
+            match self
+                .node_call_ex(
+                    &node,
+                    Method::POST,
+                    "/api/inbox/wait",
+                    Some(json!({
+                        "child_ids": child_ids,
+                        "after_seq": 0,
+                        "timeout_sec": 1,
+                        "mark_delivered": true,
+                    })),
+                    &[],
+                    Duration::from_millis(300),
+                )
+                .await
+            {
+                Ok(v) => v
+                    .get("events")
+                    .cloned()
+                    .and_then(|x| serde_json::from_value(x).ok())
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        if events.is_empty() {
+            return;
+        }
+        let digest = format_events_digest(&events, false);
+        if let Some(txt) = tool_res
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&txt) {
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.insert("_child_events".into(), serde_json::to_value(&events).unwrap_or(json!([])));
+                    obj.insert("_child_events_digest".into(), json!(digest));
+                    if let Some(tmut) = tool_res["content"][0].get_mut("text") {
+                        *tmut = json!(serde_json::to_string(&parsed).unwrap_or(txt));
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_channel_forwarder(&self, notif_tx: mpsc::UnboundedSender<Vec<u8>>) -> tokio::task::JoinHandle<()> {
+        let cfg_path = self.cfg_path.clone();
+        let default_host = self.default_host.clone();
+        let http = self.http.clone();
+        let parent_id = self.parent_session_id.clone();
+        let channel_enabled = self.channel_enabled.clone();
+        let spawned_children = self.spawned_children.clone();
+        let channel_wake = self.channel_wake.clone();
+
+        tokio::spawn(async move {
+            let poller = McpServer {
+                cfg_path,
+                default_host: default_host.clone(),
+                http,
+                base_hop: 0,
+                max_hops: 4,
+                parent_session_id: parent_id.clone(),
+                session_owner: String::new(),
+                channel_enabled: channel_enabled.clone(),
+                spawned_children: spawned_children.clone(),
+                channel_wake: channel_wake.clone(),
+            };
+            let mut after_seq: u64 = 0;
+
+            loop {
+                if !channel_enabled.load(Ordering::Relaxed) {
+                    tokio::select! {
+                        _ = channel_wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    continue;
+                }
+                let child_snapshot: Vec<(String, String)> =
+                    spawned_children.lock().unwrap().clone();
+                if parent_id.is_empty() && child_snapshot.is_empty() {
+                    tokio::select! {
+                        _ = channel_wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    continue;
+                }
+
+                let target_host = child_snapshot
+                    .first()
+                    .map(|(h, _)| h.clone())
+                    .unwrap_or_else(|| default_host.clone());
+                let Ok(node) = poller.resolve_host(&target_host, false) else {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                };
+                let child_ids: Vec<String> = child_snapshot
+                    .iter()
+                    .filter(|(h, _)| h.eq_ignore_ascii_case(&node.host))
+                    .map(|(_, id)| id.clone())
+                    .collect();
+
+                let body = json!({
+                    "parent_session": parent_id,
+                    "child_ids": child_ids,
+                    "after_seq": after_seq,
+                    "timeout_sec": 20,
+                    "channel": true,
+                    "mark_delivered": true,
+                });
+                match poller
+                    .node_call_ex(
+                        &node,
+                        Method::POST,
+                        "/api/inbox/wait",
+                        Some(body),
+                        &[],
+                        Duration::from_secs(28),
+                    )
+                    .await
+                {
+                    Ok(v) => {
+                        if let Ok(resp) = serde_json::from_value::<InboxWaitResponse>(v) {
+                            if resp.last_seq > after_seq {
+                                after_seq = resp.last_seq;
+                            }
+                            for ev in resp.events {
+                                let content = format_events_digest(std::slice::from_ref(&ev), false);
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/claude/channel",
+                                    "params": {
+                                        "content": content,
+                                        "meta": {
+                                            "event": ev.kind,
+                                            "child_id": ev.child_id,
+                                            "child_name": ev.child_name,
+                                            "agent": ev.child_agent,
+                                            "host": node.host,
+                                            "seq": ev.seq.to_string(),
+                                            "source": ev.source,
+                                        }
+                                    }
+                                });
+                                if let Ok(mut bytes) = serde_json::to_vec(&notif) {
+                                    bytes.push(b'\n');
+                                    if notif_tx.send(bytes).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        })
+    }
+
     pub async fn serve_streams<R, W>(&self, reader: R, mut writer: W) -> Result<()>
     where
         R: AsyncBufRead + Unpin,
@@ -2287,17 +4060,53 @@ impl McpServer {
         let mut lines = reader;
         let mut line_buf = Vec::with_capacity(4096);
         let mut out_buf = Vec::with_capacity(8192);
+        let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let channel_task = self.spawn_channel_forwarder(notif_tx.clone());
+
         loop {
+            while let Ok(notif) = notif_rx.try_recv() {
+                writer.write_all(&notif).await?;
+                writer.flush().await?;
+            }
             line_buf.clear();
-            let n = lines.read_until(b'\n', &mut line_buf).await?;
+            // Concurrently flush server-pushed channel notifications EVEN WHILE IDLE waiting on stdin!
+            let n = loop {
+                tokio::select! {
+                    res = lines.read_until(b'\n', &mut line_buf) => break res?,
+                    Some(notif) = notif_rx.recv() => {
+                        writer.write_all(&notif).await?;
+                        writer.flush().await?;
+                    }
+                }
+            };
             if n == 0 {
                 break;
             }
-            if self.handle_line(&line_buf, &mut out_buf).await {
-                writer.write_all(&out_buf).await?;
-                writer.flush().await?;
+            let emit = {
+                let mut handle_fut = std::pin::pin!(self.handle_line_with_sink(
+                    &line_buf,
+                    &mut out_buf,
+                    Some(&notif_tx),
+                ));
+                loop {
+                    tokio::select! {
+                        res = &mut handle_fut => break res,
+                        Some(notif) = notif_rx.recv() => {
+                            writer.write_all(&notif).await?;
+                            writer.flush().await?;
+                        }
+                    }
+                }
+            };
+            while let Ok(notif) = notif_rx.try_recv() {
+                writer.write_all(&notif).await?;
             }
+            if emit {
+                writer.write_all(&out_buf).await?;
+            }
+            writer.flush().await?;
         }
+        channel_task.abort();
         Ok(())
     }
 
@@ -2306,6 +4115,71 @@ impl McpServer {
         let stdout = tokio::io::stdout();
         self.serve_streams(stdin, stdout).await
     }
+}
+
+fn detect_claude_channel_parent() -> bool {
+    if let Ok(v) = std::env::var("SRV_MCP_CHANNEL") {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+    }
+    if std::env::var_os("ANTIGRAVITY_AGENT").is_some()
+        || std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some()
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ppid = unsafe { libc::getppid() };
+        if ppid > 1 {
+            if let Ok(raw) = std::fs::read(format!("/proc/{ppid}/cmdline")) {
+                let parts: Vec<String> = raw
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
+                let has_channels = parts.iter().any(|a| a == "--channels" || a.starts_with("--channels="));
+                let has_srv = parts.iter().any(|a| a.contains("server:srv"));
+                if has_channels && has_srv {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn spawn_progress_heartbeat(
+    sink: ProgressSink,
+    timeout_sec: u64,
+    label: &'static str,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut elapsed = 0u64;
+        sink.emit(0, Some(timeout_sec), label);
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            elapsed = elapsed.saturating_add(5);
+            sink.emit(
+                elapsed.min(timeout_sec),
+                Some(timeout_sec),
+                &format!("{label} ({elapsed}s / {timeout_sec}s)"),
+            );
+            if elapsed >= timeout_sec {
+                break;
+            }
+        }
+    })
+}
+
+fn is_http_404(err: &anyhow::Error) -> bool {
+    err.to_string().contains("HTTP 404")
 }
 
 fn trim_ascii(mut s: &[u8]) -> &[u8] {
@@ -2362,40 +4236,235 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-/// Registers `srv mcp` cleanly in Antigravity / Claude MCP config files (`srv mcp install`).
+/// Registers `srv mcp` cleanly in Antigravity (`~/.gemini/config/mcp_config.json`) AND
+/// Claude Code (`~/.claude.json` + `MCP_TOOL_TIMEOUT` in `~/.claude/settings.json`).
 pub fn install_mcp_config(home: &Path, binary_path: &Path) -> Result<Vec<PathBuf>> {
-    let targets = [
-        home.join(".gemini/config/mcp_config.json"),
-        home.join(".gemini/antigravity/mcp_config.json"),
-        home.join(".gemini/antigravity-cli/mcp_config.json"),
-    ];
     let mut updated = Vec::new();
-    for path in targets {
-        if let Some(parent) = path.parent() {
-            if !parent.exists() && path != home.join(".gemini/config/mcp_config.json") {
-                continue;
+    let bin = binary_path.to_string_lossy().into_owned();
+
+    // 1. Antigravity global MCP config
+    let agy_primary = home.join(".gemini/config/mcp_config.json");
+    if let Some(parent) = agy_primary.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut root: Value = std::fs::read(&agy_primary)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| json!({}));
+    if !root.is_object() {
+        root = json!({});
+    }
+    if root.get("mcpServers").and_then(Value::as_object).is_none() {
+        root["mcpServers"] = json!({});
+    }
+    root["mcpServers"]["srv"] = json!({
+        "command": bin,
+        "args": ["mcp"],
+        "disabled": false,
+        "timeoutSeconds": 600,
+    });
+    std::fs::write(&agy_primary, serde_json::to_vec_pretty(&root)?)?;
+    updated.push(agy_primary);
+
+    // 1b. Antigravity bidirectional child↔parent lifecycle hooks (`~/.gemini/config/hooks.json`)
+    let agy_hooks = home.join(".gemini/config/hooks.json");
+    let mut hroot: Value = std::fs::read(&agy_hooks)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| json!({}));
+    if !hroot.is_object() {
+        hroot = json!({});
+    }
+    hroot["srv-feedback"] = json!({
+        "PreToolUse": [
+            {
+                "matcher": "ask_question",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format!("\"{bin}\" hook-emit --harness agy --event PreToolUse"),
+                        "timeout": 5
+                    }
+                ]
             }
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut root: Value = std::fs::read(&path)
+        ],
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": format!("\"{bin}\" hook-drain --harness agy --event PreInvocation"),
+                "timeout": 5
+            }
+        ],
+        "Stop": [
+            {
+                "type": "command",
+                "command": format!("\"{bin}\" hook-emit --harness agy --event Stop"),
+                "timeout": 5
+            },
+            {
+                "type": "command",
+                "command": format!("\"{bin}\" hook-drain --harness agy --event Stop"),
+                "timeout": 5
+            }
+        ]
+    });
+    std::fs::write(&agy_hooks, serde_json::to_vec_pretty(&hroot)?)?;
+    updated.push(agy_hooks);
+
+    // 2. Claude Code user-scoped MCP config (`~/.claude.json`)
+    let claude_json = home.join(".claude.json");
+    if claude_json.exists() || home.join(".claude").is_dir() {
+        let mut croot: Value = std::fs::read(&claude_json)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_else(|| json!({}));
-        if !root.is_object() {
-            root = json!({});
+        if !croot.is_object() {
+            croot = json!({});
         }
-        if root.get("mcpServers").and_then(Value::as_object).is_none() {
-            root["mcpServers"] = json!({});
+        if croot.get("mcpServers").and_then(Value::as_object).is_none() {
+            croot["mcpServers"] = json!({});
         }
-        root["mcpServers"]["srv"] = json!({
-            "command": binary_path.to_string_lossy(),
+        croot["mcpServers"]["srv"] = json!({
+            "type": "stdio",
+            "command": bin,
             "args": ["mcp"],
+            "env": {},
         });
-        let raw = serde_json::to_vec_pretty(&root)?;
-        std::fs::write(&path, raw)?;
-        updated.push(path);
+        std::fs::write(&claude_json, serde_json::to_vec_pretty(&croot)?)?;
+        updated.push(claude_json);
+
+        // Ensure MCP_TOOL_TIMEOUT >= 600000 + idempotent srv-feedback hooks in ~/.claude/settings.json
+        let settings_path = home.join(".claude/settings.json");
+        if settings_path.is_file() {
+            if let Ok(mut sroot) = std::fs::read(&settings_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .ok_or_else(|| anyhow!("skip"))
+            {
+                if sroot.is_object() {
+                    if sroot.get("env").and_then(Value::as_object).is_none() {
+                        sroot["env"] = json!({});
+                    }
+                    if sroot["env"].get("MCP_TOOL_TIMEOUT").is_none() {
+                        sroot["env"]["MCP_TOOL_TIMEOUT"] = json!("600000");
+                    }
+                    if sroot.get("hooks").and_then(Value::as_object).is_none() {
+                        sroot["hooks"] = json!({});
+                    }
+                    upsert_claude_hook(
+                        &mut sroot["hooks"],
+                        "PreToolUse",
+                        Some("AskUserQuestion"),
+                        &format!("\"{bin}\" hook-emit --harness claude --event PreToolUse"),
+                        5,
+                    );
+                    upsert_claude_hook(
+                        &mut sroot["hooks"],
+                        "PermissionRequest",
+                        Some(""),
+                        &format!("\"{bin}\" hook-emit --harness claude --event PermissionRequest"),
+                        5,
+                    );
+                    upsert_claude_hook(
+                        &mut sroot["hooks"],
+                        "Notification",
+                        Some(""),
+                        &format!("\"{bin}\" hook-emit --harness claude --event Notification"),
+                        5,
+                    );
+                    upsert_claude_hook(
+                        &mut sroot["hooks"],
+                        "PostToolUse",
+                        Some(""),
+                        &format!("\"{bin}\" hook-drain --harness claude --event PostToolUse"),
+                        5,
+                    );
+                    upsert_claude_hook(
+                        &mut sroot["hooks"],
+                        "UserPromptSubmit",
+                        None,
+                        &format!("\"{bin}\" hook-drain --harness claude --event UserPromptSubmit"),
+                        5,
+                    );
+                    upsert_claude_hook(
+                        &mut sroot["hooks"],
+                        "Stop",
+                        None,
+                        &format!("\"{bin}\" hook-emit --harness claude --event Stop"),
+                        5,
+                    );
+                    upsert_claude_hook(
+                        &mut sroot["hooks"],
+                        "Stop",
+                        None,
+                        &format!("\"{bin}\" hook-drain --harness claude --event Stop"),
+                        5,
+                    );
+                    upsert_claude_hook(
+                        &mut sroot["hooks"],
+                        "SessionEnd",
+                        None,
+                        &format!("\"{bin}\" hook-emit --harness claude --event SessionEnd"),
+                        5,
+                    );
+                    let _ = std::fs::write(&settings_path, serde_json::to_vec_pretty(&sroot)?);
+                    updated.push(settings_path);
+                }
+            }
+        }
     }
+
     Ok(updated)
+}
+
+fn upsert_claude_hook(
+    hooks_obj: &mut Value,
+    event_key: &str,
+    matcher: Option<&str>,
+    cmd: &str,
+    timeout: u64,
+) {
+    if hooks_obj.get(event_key).and_then(Value::as_array).is_none() {
+        hooks_obj[event_key] = json!([]);
+    }
+    let arr = hooks_obj[event_key].as_array_mut().unwrap();
+    // Idempotent replace if already installed (match on `hook-emit`/`hook-drain` + event flag)
+    let sig = if cmd.contains("hook-emit") {
+        format!("hook-emit --harness claude --event {event_key}")
+    } else {
+        format!("hook-drain --harness claude --event {event_key}")
+    };
+    let mut entry = json!({
+        "hooks": [{
+            "type": "command",
+            "command": cmd,
+            "timeout": timeout,
+        }]
+    });
+    if let Some(m) = matcher {
+        if !m.is_empty() {
+            entry["matcher"] = json!(m);
+        }
+    }
+    for slot in arr.iter_mut() {
+        let already = slot
+            .get("hooks")
+            .and_then(Value::as_array)
+            .map(|hs| {
+                hs.iter().any(|h| {
+                    h.get("command")
+                        .and_then(Value::as_str)
+                        .map(|c| c.contains(&sig))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if already {
+            *slot = entry;
+            return;
+        }
+    }
+    arr.push(entry);
 }
 
 /// Exports Antigravity lazy-MCP schema files (`<tool>.json` + `instructions.md`) into `dir`.
@@ -2431,8 +4500,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn rust_mcp_stdio_roundtrip_initialize_tools_and_live_unix_exec() {
-        let tmp = std::env::temp_dir().join(format!("srv-core-mcp-test-{}", std::process::id()));
+    async fn rust_mcp_stdio_roundtrip_initialize_tools_resources_and_live_unix_ops() {
+        let tmp = std::env::temp_dir().join(format!("srv-core-mcp-v4-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -2456,7 +4525,13 @@ mod tests {
             "\n",
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
             "\n",
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"srv_exec","arguments":{"host":"local-rs","argv":["/bin/echo","HELLO_RUST_MCP"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"srv://hosts"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"srv_exec","arguments":{"host":"local-rs","argv":["/bin/echo","HELLO_RUST_MCP_V4"]}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"srv_system","arguments":{"host":"local-rs","action":"health"}}}"#,
             "\n"
         );
         let mut output = Vec::new();
@@ -2468,21 +4543,129 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 6);
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "srv-mcp");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 14);
-        let exec_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(exec_text.contains("HELLO_RUST_MCP"), "exec output: {exec_text}");
+        assert_eq!(lines[0]["result"]["serverInfo"]["version"], "4.0.0-rust");
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 18);
+        assert!(lines[2]["result"]["resources"].as_array().unwrap().len() >= 3);
+        assert!(lines[3]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("local-rs"));
+        let exec_text = lines[4]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(exec_text.contains("HELLO_RUST_MCP_V4"), "exec output: {exec_text}");
+        let health_text = lines[5]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(health_text.contains("\"stats_ok\":true"), "health output: {health_text}");
+
+        // Live session lifecycle: spawn with env + inspect + signal + handoff + batch close
+        let s1 = mcp
+            .call_tool(
+                "srv_new_session",
+                json!({
+                    "host": "local-rs",
+                    "agent": "shell",
+                    "dir": tmp.to_string_lossy(),
+                    "name": "worker-a",
+                    "env": {"SRV_TEST_FLAG": "V4_OK"},
+                }),
+            )
+            .await;
+        let s1_v: Value = serde_json::from_str(s1["content"][0]["text"].as_str().unwrap()).unwrap();
+        let sid1 = s1_v["session_id"].as_str().unwrap().to_string();
+
+        let s2 = mcp
+            .call_tool(
+                "srv_new_session",
+                json!({
+                    "host": "local-rs",
+                    "agent": "shell",
+                    "dir": tmp.to_string_lossy(),
+                    "name": "worker-b",
+                }),
+            )
+            .await;
+        let s2_v: Value = serde_json::from_str(s2["content"][0]["text"].as_str().unwrap()).unwrap();
+        let sid2 = s2_v["session_id"].as_str().unwrap().to_string();
+
+        // Confirm custom env var propagated into child PTY
+        let ask1 = mcp
+            .call_tool(
+                "srv_ask",
+                json!({
+                    "host": "local-rs",
+                    "session": sid1,
+                    "prompt": "echo ENV=$SRV_TEST_FLAG",
+                    "wait": true,
+                    "done_marker": "ENV=V4_OK",
+                    "timeout_sec": 10,
+                }),
+            )
+            .await;
+        assert!(ask1["content"][0]["text"].as_str().unwrap().contains("ENV=V4_OK"));
+
+        // Confirm inspect returns real PID/RSS/state
+        let insp = mcp
+            .call_tool(
+                "srv_read",
+                json!({"host": "local-rs", "session": sid1, "inspect": true}),
+            )
+            .await;
+        let insp_txt = insp["content"][0]["text"].as_str().unwrap();
+        assert!(insp_txt.contains("\"proc_count\""), "inspect: {insp_txt}");
+
+        // Confirm signal + auto_approve + handoff + batch close
+        let sig = mcp
+            .call_tool(
+                "srv_session_ctl",
+                json!({"host": "local-rs", "session": sid1, "action": "signal", "signal": "SIGINT"}),
+            )
+            .await;
+        assert!(sig.get("isError").and_then(Value::as_bool) != Some(true));
+
+        let ho = mcp
+            .call_tool(
+                "srv_session_ctl",
+                json!({"host": "local-rs", "session": sid1, "to_session": sid2, "action": "handoff", "note": "take over", "include_diff": false}),
+            )
+            .await;
+        assert!(ho.get("isError").and_then(Value::as_bool) != Some(true), "handoff: {ho}");
+
+        let cl = mcp
+            .call_tool(
+                "srv_session_ctl",
+                json!({"host": "local-rs", "sessions": [sid1, sid2], "action": "close"}),
+            )
+            .await;
+        assert!(cl.get("isError").and_then(Value::as_bool) != Some(true), "batch close: {cl}");
+
+        // Verify install_mcp_config writes both Antigravity and Claude Code configs cleanly
+        let fake_home = tmp.join("fake_home");
+        std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        std::fs::write(fake_home.join(".claude/settings.json"), r#"{"env":{}}"#).unwrap();
+        let installed = install_mcp_config(&fake_home, Path::new("/usr/local/bin/srv")).unwrap();
+        assert_eq!(installed.len(), 4);
+        let agy_cfg: Value = serde_json::from_slice(&std::fs::read(fake_home.join(".gemini/config/mcp_config.json")).unwrap()).unwrap();
+        assert_eq!(agy_cfg["mcpServers"]["srv"]["timeoutSeconds"], 600);
+        let agy_hooks: Value = serde_json::from_slice(&std::fs::read(fake_home.join(".gemini/config/hooks.json")).unwrap()).unwrap();
+        assert!(agy_hooks["srv-feedback"]["PreToolUse"].is_array());
+        assert!(agy_hooks["srv-feedback"]["PreInvocation"].is_array());
+        assert!(agy_hooks["srv-feedback"]["Stop"].is_array());
+        let cc_cfg: Value = serde_json::from_slice(&std::fs::read(fake_home.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(cc_cfg["mcpServers"]["srv"]["command"], "/usr/local/bin/srv");
+        let cc_set: Value = serde_json::from_slice(&std::fs::read(fake_home.join(".claude/settings.json")).unwrap()).unwrap();
+        assert_eq!(cc_set["env"]["MCP_TOOL_TIMEOUT"], "600000");
+        assert!(cc_set["hooks"]["PreToolUse"].is_array());
+        assert!(cc_set["hooks"]["PermissionRequest"].is_array());
+        assert!(cc_set["hooks"]["Stop"].as_array().unwrap().len() == 2);
+        // Re-running install_mcp_config must be strictly idempotent (no duplicate hooks!)
+        let _ = install_mcp_config(&fake_home, Path::new("/usr/local/bin/srv")).unwrap();
+        let cc_set2: Value = serde_json::from_slice(&std::fs::read(fake_home.join(".claude/settings.json")).unwrap()).unwrap();
+        assert_eq!(cc_set2["hooks"]["Stop"].as_array().unwrap().len(), 2);
 
         wh.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// Regression test: simulates legacy Go `srv-personal` with strict `DisallowUnknownFields()`
-    /// (`#[serde(deny_unknown_fields)]`) on EVERY endpoint and verifies zero `HTTP 400: Invalid JSON`
-    /// across `srv_send`, `srv_ask`, `srv_read`, `srv_exec`, `srv_edit`, `srv_new_session`,
-    /// `srv_fleet`, `srv_wait`, `srv_session_ctl`, and `srv_files`.
     #[allow(dead_code)]
     #[tokio::test]
     async fn strict_disallow_unknown_fields_compat_all_mcp_tools() {
@@ -2686,8 +4869,6 @@ mod tests {
         .unwrap();
         let mcp = McpServer::new(cfg_path, "srv1".into());
 
-        // Every single call passes extra MCP fields (`host`, `session`, `key`, `raw`, `action`)
-        // AND resolves `session: "worker-alpha"` by name — all must pass strict server decoding!
         let cases = [
             ("srv_send", json!({"host":"srv1","session":"worker-alpha","key":"enter"})),
             ("srv_send", json!({"host":"srv1","session":SID,"text":"hello","raw":true})),
@@ -2711,6 +4892,305 @@ mod tests {
         }
 
         srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn bidirectional_child_feedback_channel_push_piggyback_and_safe_pty_wake() {
+        let tmp = std::env::temp_dir().join(format!(
+            "srv-core-feedback-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let worker_sock = tmp.join("worker.sock");
+        let hub = PtyHub::new(tmp.clone());
+        let wh = spawn_worker_unix(worker_sock.clone(), hub.clone())
+            .await
+            .unwrap();
+
+        let cfg_path = tmp.join("config.yaml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "servers:\n  - host: local-fb\n    url: unix://{}\n    token: dummy-tok\n",
+                worker_sock.display()
+            ),
+        )
+        .unwrap();
+
+        // 1. Spawn a real parent shell session (interactive prompt)
+        let parent_sess = hub
+            .spawn_session(
+                crate::pty_worker::LaunchSpec {
+                    agent: "shell".into(),
+                    name: "parent-lead".into(),
+                    dir: tmp.to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+                String::new(),
+            )
+            .unwrap();
+        let parent_id = parent_sess.id.clone();
+
+        // Let the shell render its initial prompt (`$` / `#`)
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        // 2. Test native `notifications/claude/channel` live push WHILE stdin is IDLE!
+        let channel_mcp = McpServer::new(cfg_path.clone(), "local-fb".into())
+            .with_parent_session(parent_id.clone())
+            .with_channel_enabled(true);
+
+        let (mut client_in, server_in) = tokio::io::duplex(16 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+
+        let srv_task = tokio::spawn(async move {
+            let _ = channel_mcp
+                .serve_streams(BufReader::new(server_in), server_out)
+                .await;
+        });
+        let mut out_lines = BufReader::new(client_out).lines();
+
+        // Send initialize & verify `claude/channel` capability
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"claude-code"}}}"#,
+            )
+            .await
+            .unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        client_in.flush().await.unwrap();
+
+        let init_line = tokio::time::timeout(Duration::from_secs(3), out_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let init_v: Value = serde_json::from_str(&init_line).unwrap();
+        assert!(init_v["result"]["capabilities"]["experimental"]["claude/channel"].is_object());
+
+        // Wait briefly so the channel poller registers with `PtyHub` (`channel: true`)
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            hub.feedback.is_channel_active(&parent_id),
+            "Claude channel subscriber should mark parent active in FeedbackHub"
+        );
+
+        // Now emit a child `question` event while client stdin is COMPLETELY IDLE!
+        let child_q_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        hub.emit_child_event(crate::feedback::ChildEvent {
+            child_id: child_q_id.into(),
+            child_name: "agy-worker".into(),
+            child_agent: "agy".into(),
+            parent_id: parent_id.clone(),
+            kind: "question".into(),
+            source: "hook".into(),
+            summary: "Use SQLite or Postgres?".into(),
+            options: vec!["SQLite".into(), "Postgres".into()],
+            feedback_hint: "Always pick SQLite for local dev".into(),
+            ..Default::default()
+        });
+
+        let pushed_line = tokio::time::timeout(Duration::from_secs(4), out_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let pushed_v: Value = serde_json::from_str(&pushed_line).unwrap();
+        assert_eq!(pushed_v["method"], "notifications/claude/channel");
+        assert_eq!(pushed_v["params"]["meta"]["event"], "question");
+        assert_eq!(pushed_v["params"]["meta"]["child_id"], child_q_id);
+        let content_txt = pushed_v["params"]["content"].as_str().unwrap();
+        assert!(content_txt.contains("Use SQLite or Postgres?"));
+        assert!(content_txt.contains("Routing policy: Always pick SQLite for local dev"));
+
+        drop(client_in);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+
+        // 3. Test non-channel MCP piggyback (`_child_events`) + `srv_inbox` + `srv_session_ctl(feedback)`
+        let agy_mcp = McpServer::new(cfg_path.clone(), "local-fb".into())
+            .with_parent_session(parent_id.clone())
+            .with_channel_enabled(false);
+
+        let spawned = agy_mcp
+            .call_tool(
+                "srv_new_session",
+                json!({
+                    "host": "local-fb",
+                    "agent": "shell",
+                    "name": "child-worker",
+                    "dir": tmp.to_string_lossy(),
+                    "feedback": "inbox",
+                    "feedback_hint": "Answer build questions directly",
+                }),
+            )
+            .await;
+        let spawned_v: Value =
+            serde_json::from_str(spawned["content"][0]["text"].as_str().unwrap()).unwrap();
+        let child_id = spawned_v["session_id"].as_str().unwrap().to_string();
+
+        // Update feedback policy via `srv_session_ctl(action="feedback")`
+        let fb_ctl = agy_mcp
+            .call_tool(
+                "srv_session_ctl",
+                json!({
+                    "host": "local-fb",
+                    "session": child_id,
+                    "action": "feedback",
+                    "feedback": "inbox",
+                    "feedback_hint": "Updated routing hint",
+                    "stall_sec": 90,
+                }),
+            )
+            .await;
+        assert!(fb_ctl.get("isError").and_then(Value::as_bool) != Some(true));
+        assert!(fb_ctl["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Updated routing hint"));
+
+        // Emit a manual event via `srv_inbox(action="emit")`
+        let emitted = agy_mcp
+            .call_tool(
+                "srv_inbox",
+                json!({
+                    "host": "local-fb",
+                    "action": "emit",
+                    "session": child_id,
+                    "parent_session": parent_id,
+                    "kind": "question",
+                    "summary": "Need API key?",
+                }),
+            )
+            .await;
+        assert!(emitted.get("isError").and_then(Value::as_bool) != Some(true));
+
+        // Call normal `srv_sessions` over `handle_line_with_sink` -> MUST piggyback `_child_events`!
+        let mut out_buf = Vec::new();
+        let req_line = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"srv_sessions","arguments":{"host":"local-fb","compact":true}}}"#;
+        let ok = agy_mcp
+            .handle_line_with_sink(req_line, &mut out_buf, None)
+            .await;
+        assert!(ok);
+        let resp_v: Value = serde_json::from_slice(&out_buf).unwrap();
+        let inner_txt = resp_v["result"]["content"][0]["text"].as_str().unwrap();
+        let inner_v: Value = serde_json::from_str(inner_txt).unwrap();
+        assert_eq!(inner_v["_child_events"].as_array().unwrap().len(), 1);
+        assert_eq!(inner_v["_child_events"][0]["summary"], "Need API key?");
+        assert!(inner_v["_child_events_digest"]
+            .as_str()
+            .unwrap()
+            .contains("Updated routing hint"));
+
+        // Confirm `srv_sessions` compact view also exposes `last_event_kind` on child!
+        let child_row = inner_v["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"].as_str() == Some(child_id.as_str()))
+            .expect("child row present");
+        assert_eq!(child_row["parent_session"], parent_id);
+        assert_eq!(child_row["last_event_kind"], "question");
+
+        // 4. Real waitpid exit-code capture -> `error` event on non-zero child exit!
+        let crash_child = hub
+            .spawn_session(
+                crate::pty_worker::LaunchSpec {
+                    agent: "shell".into(),
+                    name: "crash-worker".into(),
+                    dir: tmp.to_string_lossy().into_owned(),
+                    parent_session: parent_id.clone(),
+                    feedback: "inbox".into(),
+                    args: vec!["/bin/sh".into(), "-c".into(), "exit 42".into()],
+                    ..Default::default()
+                },
+                String::new(),
+            )
+            .unwrap();
+        let crash_id = crash_child.id.clone();
+
+        let wait_res = agy_mcp
+            .call_tool(
+                "srv_inbox",
+                json!({
+                    "host": "local-fb",
+                    "action": "wait",
+                    "parent_session": parent_id,
+                    "child_ids": [crash_id],
+                    "after_seq": 0,
+                    "timeout_sec": 5,
+                }),
+            )
+            .await;
+        let wait_txt = wait_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            wait_txt.contains("\"exit_code\":42") && wait_txt.contains("\"kind\":\"error\""),
+            "expected waitpid exit_code 42 error event, got: {wait_txt}"
+        );
+
+        hub.close(&child_id);
+        hub.close(&crash_id);
+        hub.close(&parent_id);
+
+        // 5. Real Safe PTY Wake-Up proof: idle parent receives `[SRV CHILD FEEDBACK]` in its PTY
+        //    when no Claude channel subscriber is active!
+        let wake_parent = hub
+            .spawn_session(
+                crate::pty_worker::LaunchSpec {
+                    agent: "shell".into(),
+                    name: "wake-parent".into(),
+                    dir: tmp.to_string_lossy().into_owned(),
+                    args: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "printf '$ '; IFS= read -r line; printf 'WOKE:%s\\n' \"$line\"; sleep 2"
+                            .into(),
+                    ],
+                    ..Default::default()
+                },
+                String::new(),
+            )
+            .unwrap();
+        let wp_id = wake_parent.id.clone();
+        // Wait until shell prints `$ ` prompt
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let wake_child = hub
+            .spawn_session(
+                crate::pty_worker::LaunchSpec {
+                    agent: "shell".into(),
+                    name: "wake-child".into(),
+                    dir: tmp.to_string_lossy().into_owned(),
+                    parent_session: wp_id.clone(),
+                    feedback: "auto".into(),
+                    feedback_hint: "Auto-retry once".into(),
+                    args: vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
+                    ..Default::default()
+                },
+                String::new(),
+            )
+            .unwrap();
+        let wc_id = wake_child.id.clone();
+
+        // Wait up to 3.5s for 900ms debounce + safe PTY wake injection into wake_parent
+        let mut woke_ok = false;
+        for _ in 0..35 {
+            let txt = wake_parent.output_text(40);
+            if txt.contains("WOKE:[SRV CHILD FEEDBACK]") || txt.contains("[SRV CHILD FEEDBACK]") {
+                woke_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            woke_ok,
+            "idle parent PTY should receive Safe PTY Wake-Up digest, got:\n{}",
+            wake_parent.output_text(40)
+        );
+
+        hub.close(&wc_id);
+        hub.close(&wp_id);
+        wh.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

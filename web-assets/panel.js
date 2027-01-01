@@ -270,6 +270,9 @@ function syncOpenTabs() {
 function renderWorkspaceTabbar() {
   const bar = $('ws-tabbar');
   if (!bar) return;
+  if (window.SrvPerf && !window.SrvPerf.shouldRenderPanel('tabbar', { isMobile: isMobileViewport() })) {
+    return;
+  }
   syncOpenTabs();
   if (appMode !== 'terminal' || sessions.length === 0) {
     bar.hidden = true;
@@ -278,14 +281,23 @@ function renderWorkspaceTabbar() {
   }
   bar.hidden = false;
   const list = openTabs.length ? openTabs : sessions.slice(0, 8).map(s => s.id);
-  const sig = JSON.stringify([
-    active,
-    splitSessionId,
-    list.map(id => {
-      const s = sessions.find(x => x.id === id);
-      return s ? [id, title(s), status(s)] : null;
-    })
-  ]);
+  const byId = new Map(sessions.map(s => [s.id, s]));
+  let sig;
+  if (window.SrvPerf) {
+    let h = window.SrvPerf.fnv1aStr(2166136261 >>> 0, active || '');
+    h = window.SrvPerf.fnv1aStr(h, splitSessionId || '');
+    h = window.SrvPerf.fnv1aInt(h, list.length);
+    for (let i = 0; i < list.length; i++) {
+      const s = byId.get(list[i]);
+      if (!s) continue;
+      h = window.SrvPerf.fnv1aStr(h, s.id);
+      h = window.SrvPerf.fnv1aStr(h, title(s));
+      h = window.SrvPerf.fnv1aStr(h, status(s));
+    }
+    sig = h;
+  } else {
+    sig = JSON.stringify([active, splitSessionId, list.map(id => { const s = byId.get(id); return s ? [id, title(s), status(s)] : null; })]);
+  }
   if (sig === tabbarSignature) return;
   tabbarSignature = sig;
   const keepScroll = bar.scrollLeft;

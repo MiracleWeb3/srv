@@ -5465,11 +5465,11 @@ dependencies = [
 
 [[package]]
 name = "srv-arcade"
-version = "0.9.50"
+version = "0.9.51"
 
 [[package]]
 name = "srv-desktop"
-version = "0.9.50"
+version = "0.9.51"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5496,6 +5496,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+ "windows-registry 0.5.3",
  "x11rb",
 ]
 

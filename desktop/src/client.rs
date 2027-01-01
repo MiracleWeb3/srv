@@ -98,6 +98,20 @@ pub struct SessionInfo {
     pub waiting: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     pub revision: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub parent_session: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_event_kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_event_summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_event_ts: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub unread_child_events: usize,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub exit_signal: Option<i32>,
 }
 
 impl SessionInfo {
@@ -579,17 +593,17 @@ impl NodeClient {
             return Err(anyhow!("server {} is not an HTTPS node", server.host));
         }
         let http = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(300))
+            .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(8)
-            .tcp_keepalive(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(10))
             .tcp_nodelay(true)
             .http2_adaptive_window(true)
             .http2_initial_stream_window_size(Some(4 * 1024 * 1024))
             .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
-            .http2_keep_alive_interval(Some(Duration::from_secs(15)))
-            .http2_keep_alive_timeout(Duration::from_secs(8))
+            .http2_keep_alive_interval(Some(Duration::from_secs(8)))
+            .http2_keep_alive_timeout(Duration::from_secs(4))
             .http2_keep_alive_while_idle(true)
-            .connect_timeout(Duration::from_secs(8))
+            .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(30))
             .build()
             .context("failed to build HTTP/2 client")?;
@@ -765,20 +779,43 @@ impl NodeClient {
         let auth = self.auth_header();
         let mut last_err: Option<anyhow::Error> = None;
 
-        // 2 attempts: first uses the hot adaptive-window HTTP/2 pool; if a stale NAT/proxy
-        // socket resets mid-POST, immediately retry once on a fresh TCP/TLS connection.
+        // Attempt 0: hot warm HTTP/2 pool with a tight failover timeout so a half-dead VPN/NAT
+        // socket or congested H2 mux never stalls for 15–30s.
+        // Attempt 1: genuinely fresh non-pooled HTTP/1.1 TCP+TLS connection (never send forbidden
+        // `Connection: close` over the same pooled HTTP/2 connection!).
+        let fast_timeout = Duration::from_secs((5 + (bytes.len() as u64) / (128 * 1024)).clamp(5, 10));
+        let fallback_timeout =
+            Duration::from_secs((10 + (bytes.len() as u64) / (96 * 1024)).clamp(10, 16));
+
         for attempt in 0..2 {
-            let mut req = self
-                .http
-                .post(&endpoint)
-                .header(reqwest::header::AUTHORIZATION, &auth)
-                .header(reqwest::header::CONTENT_TYPE, content_type)
-                .timeout(Duration::from_secs(15))
-                .body(bytes.clone());
-            if attempt > 0 {
-                req = req.header(reqwest::header::CONNECTION, "close");
-            }
-            match req.send().await {
+            let send_res = if attempt == 0 {
+                self.http
+                    .post(&endpoint)
+                    .header(reqwest::header::AUTHORIZATION, &auth)
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .timeout(fast_timeout)
+                    .body(bytes.clone())
+                    .send()
+                    .await
+            } else {
+                let fresh = reqwest::Client::builder()
+                    .http1_only()
+                    .pool_max_idle_per_host(0)
+                    .tcp_nodelay(true)
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(fallback_timeout)
+                    .build()
+                    .context("failed to build fresh upload client")?;
+                fresh
+                    .post(&endpoint)
+                    .header(reqwest::header::AUTHORIZATION, &auth)
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .timeout(fallback_timeout)
+                    .body(bytes.clone())
+                    .send()
+                    .await
+            };
+            match send_res {
                 Ok(resp) => {
                     let resp = Self::check_error(resp).await?;
                     let out: Resp = resp.json().await?;
@@ -1473,6 +1510,28 @@ impl NodeClient {
                 "enabled": enabled,
                 "read_only": read_only,
             }))
+            .send()
+            .await?;
+        let resp = Self::check_error(resp).await?;
+        let parsed: SharesResp = resp.json().await?;
+        Ok(parsed.shares)
+    }
+
+    pub async fn set_session_shares(
+        &self,
+        session_id: &str,
+        shares: &[SessionShareEntry],
+    ) -> Result<Vec<SessionShareEntry>> {
+        #[derive(Deserialize)]
+        struct SharesResp {
+            #[serde(default)]
+            shares: Vec<SessionShareEntry>,
+        }
+        let resp = self
+            .http
+            .put(self.url(&format!("/api/admin/sessions/{session_id}/shares")))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(&serde_json::json!({ "shares": shares }))
             .send()
             .await?;
         let resp = Self::check_error(resp).await?;
@@ -2690,30 +2749,12 @@ pub fn spawn_join_server(
             return;
         };
 
-        let _ = tx.send(OnboardOutput::Line(format!(
-            "Verifying connection to {}...",
-            target.base_url
-        )));
         let server = Server {
             host: eff_alias.clone(),
             url: target.base_url.clone(),
             token: token.clone(),
             ..Default::default()
         };
-        let client = match NodeClient::new(&server) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tx.send(OnboardOutput::Finished(Err(e.to_string())));
-                return;
-            }
-        };
-        if let Err(e) = client.catalog().await {
-            let _ = tx.send(OnboardOutput::Finished(Err(format!(
-                "Connection check failed: {e}"
-            ))));
-            return;
-        }
-
         let cfg_path = crate::config::default_path();
         let mut cfg = match crate::config::load_or_empty(&cfg_path) {
             Ok(c) => c,
@@ -2724,13 +2765,27 @@ pub fn spawn_join_server(
         };
         if let Some(existing) = cfg.servers.iter_mut().find(|s| s.host == eff_alias) {
             existing.url = target.base_url.clone();
-            existing.token = token;
+            existing.token = token.clone();
         } else {
-            cfg.servers.push(server);
+            cfg.servers.push(server.clone());
         }
+        // Persist the claimed device token immediately so a transient post-claim catalog timeout
+        // never discards an already-authorized desktop credential.
         if let Err(e) = crate::config::save_atomic(&cfg_path, &cfg) {
             let _ = tx.send(OnboardOutput::Finished(Err(e.to_string())));
             return;
+        }
+
+        let _ = tx.send(OnboardOutput::Line(format!(
+            "Verifying connection to {}...",
+            target.base_url
+        )));
+        if let Ok(client) = NodeClient::new(&server) {
+            if let Err(e) = client.catalog().await {
+                let _ = tx.send(OnboardOutput::Line(format!(
+                    "Saved credentials; initial check warned: {e}"
+                )));
+            }
         }
         let _ = tx.send(OnboardOutput::Line(format!(
             "Connected: {eff_alias} ({})",
