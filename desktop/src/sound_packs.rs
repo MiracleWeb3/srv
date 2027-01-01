@@ -1469,7 +1469,13 @@ pub fn pick_voice_clip_in(
     kind: NotificationKind,
 ) -> Option<PickedVoiceClip> {
     let cue = AnnouncerCue::from_kind(kind);
-    pick_voice_clip_pooled_in(root, pack_id, cue.diversity_pool(), category_priority(kind))
+    pick_voice_clip_pooled_in(
+        root,
+        pack_id,
+        cue.diversity_pool(),
+        category_priority(kind),
+        true,
+    )
 }
 
 pub fn pick_voice_clip_for_cue(pack_id: &str, cue: AnnouncerCue) -> Option<PickedVoiceClip> {
@@ -1483,11 +1489,17 @@ pub fn pick_voice_clip_for_cue_in(
 ) -> Option<PickedVoiceClip> {
     let spice = cue.spice_categories();
     if !spice.is_empty() && (next_pseudo_rand() % 100) < 12 {
-        if let Some(clip) = pick_voice_clip_pooled_in(root, pack_id, spice, &[]) {
+        if let Some(clip) = pick_voice_clip_pooled_in(root, pack_id, spice, &[], false) {
             return Some(clip);
         }
     }
-    pick_voice_clip_pooled_in(root, pack_id, cue.diversity_pool(), cue.category_priority())
+    pick_voice_clip_pooled_in(
+        root,
+        pack_id,
+        cue.diversity_pool(),
+        cue.category_priority(),
+        true,
+    )
 }
 
 fn pick_voice_clip_pooled_in(
@@ -1495,6 +1507,7 @@ fn pick_voice_clip_pooled_in(
     pack_id: &str,
     pool_cats: &[&str],
     fallback_cats: &[&str],
+    allow_any_fallback: bool,
 ) -> Option<PickedVoiceClip> {
     let manifest = load_pack_manifest_cached_in(root, pack_id)?;
     let pack_dir = root.join(pack_id);
@@ -1549,8 +1562,9 @@ fn pick_voice_clip_pooled_in(
         }
     }
 
-    // 3. Final fallback: any playable clip in the pack.
-    if candidates.is_empty() {
+    // 3. Final fallback: any playable clip in the pack (skipped for optional spice probes so
+    // packs without `srv.sarcasm` fall through cleanly to their primary category shuffle-bag).
+    if candidates.is_empty() && allow_any_fallback {
         let mut keys: Vec<&String> = manifest.categories.keys().collect();
         keys.sort();
         for cat_name in keys {
